@@ -48,7 +48,8 @@ def _series_fields(data):
         "seasons": [
             {"number": row["season_number"], "tmdb_id": row.get("id"), "name": row.get("name") or "",
              "count": row["episode_count"], "date": row.get("air_date") or "",
-             "poster": _image(row.get("poster_path"))}
+             "poster": _image(row.get("poster_path")),
+             **({"overview": row["overview"]} if row.get("overview") else {})}
             for row in data["seasons"]
         ],
         "status": data.get("status") or "",
@@ -108,8 +109,14 @@ class Tmdb:
         return result
 
     async def search(self, kind, query, page):
-        data = await self.get(f"search/{kind}", query=query, page=page, include_adult="false")
-        return {"results": [_title(row, kind) for row in data["results"]],
+        data = await self.get(f"search/{'multi' if kind == 'all' else kind}",
+                              query=query, page=page, include_adult="false")
+        if kind == "all":
+            results = [_title(row, row["media_type"]) for row in data["results"]
+                       if row.get("media_type") in ("movie", "tv")]
+        else:
+            results = [_title(row, kind) for row in data["results"]]
+        return {"results": results,
                 "more": page < min(data["total_pages"], 500)}
 
     async def title(self, kind, media_id, collection=None, *, full_cast=False, preview=False):
@@ -288,6 +295,9 @@ class Tmdb:
     async def season(self, media_id, number):
         data = await self.get(f"tv/{media_id}/season/{number}")
         return [_episode(row) for row in data["episodes"]]
+
+    async def episode(self, media_id, season, number):
+        return _episode(await self.get(f"tv/{media_id}/season/{season}/episode/{number}"))
 
     async def sync_title(self, kind, media_id, region, start, end):
         """Bundle metadata, provider availability and recent TV change hints."""

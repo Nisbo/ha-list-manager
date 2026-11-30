@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from .scripts import ListScriptManager
     from .tandoor import TandoorClient
     from .watchlist_sync import WatchlistSync
+    from .tv_guide import TvGuide
 
 
 @dataclass(slots=True)
@@ -36,6 +37,7 @@ class HaListManagerRuntime:
     legacy_import: "LegacyImportManager | None" = None
     entity_history: "EntityHistoryManager | None" = None
     watchlist_sync: "WatchlistSync | None" = None
+    tv_guide: "TvGuide | None" = None
     tandoor: "TandoorClient | None" = None
     tandoor_config: tuple[str, str] | None = None
     tandoor_image_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))

@@ -157,6 +157,12 @@ Füge Filme, Filmreihen und Serien direkt in der Karte hinzu. Markiere Filme, St
 
 [Watchlist-Anleitung mit Screenshots und TV-Demo-Skript](https://github.com/Nisbo/ha-list-manager/wiki/Watchlist-DE)
 
+## TV-Programm
+
+Wähle unter **HA List Manager → TV-Programm** deine Sender und füge die Karte **TV-Programm** zum Dashboard hinzu. Durchsuche das geladene XMLTV-Programm und speichere persönliche TV-Favoriten. Über ein Home-Assistant-Skript kannst du einen Sender auf dem gewünschten Gerät öffnen.
+
+[Anleitung fürs TV-Programm mit Demo-Skript](https://github.com/Nisbo/ha-list-manager/wiki/TV-Guide-DE)
+
 ## Kategorien und Labels in allen drei Listenarten
 
 - **Kategorien** gliedern die Liste, etwa in Getränke, Backwaren oder Haushalt.

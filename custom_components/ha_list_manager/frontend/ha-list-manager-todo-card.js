@@ -88,7 +88,7 @@ function haListManagerTodoCardTextRequest(hass, message) {
 const HA_LM_API = "ha_list_manager";
 const HA_LM_ITEMS_EVENT = "ha_list_manager_items_changed";
 const HA_LM_LISTS_EVENT = "ha_list_manager_lists_changed";
-const CARD_VERSION = "1.1.0b7";
+const CARD_VERSION = "1.1.0b8";
 
 const esc = (value) => String(value ?? "").replace(/[&<>'"]/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;",
@@ -773,7 +773,24 @@ class HaListManagerTodoCard extends HTMLElement {
     }
   }
   _restartTimer() { clearInterval(this._refreshTimer); this._refreshTimer = setInterval(() => { if (document.visibilityState === "visible" && !this._dialog && !this._actionDialog) this._refreshDueText(); }, Math.max(1, Number(this._config.list_reload_time) || 10) * 1000); }
-  _refreshDueText() { this.shadowRoot?.querySelectorAll("[data-due-id]").forEach((node) => { const item = this._items.find((entry) => entry.id === node.dataset.dueId); if (item) node.innerHTML = this._dueHtml(item); }); }
+  _refreshDueText() {
+    const items = new Map(this._items.map((item) => [item.id, item]));
+    this.shadowRoot?.querySelectorAll("[data-due-id]").forEach((node) => {
+      const item = items.get(node.dataset.dueId);
+      const due = node.querySelector(".due");
+      if (!item || !due) return;
+
+      // Rebuilding the date markup can move the dashboard scroll position in WebKit.
+      const className = this._dueClass(item);
+      if (due.className !== className) due.className = className;
+      const remaining = due.querySelector(".due-remaining");
+      if (!remaining) return;
+      const text = this._remainingDue(item);
+      if (remaining.textContent === text) return;
+      if (remaining.firstChild?.nodeType === 3) remaining.firstChild.data = text;
+      else remaining.textContent = text;
+    });
+  }
 
   _watchConnection(connection = this._hass?.connection) {
     if (this._watchedConnection === connection) return;
@@ -930,10 +947,13 @@ class HaListManagerTodoCard extends HTMLElement {
   _formatChecked(item) {
     return this._formatDue({ due_at: item?.last_checked_at });
   }
+  _dueClass(item) {
+    return ["due", this._status(item), item.monitoring_paused ? "paused" : ""].filter(Boolean).join(" ");
+  }
   _dueHtml(item) {
     const checked = this._config.show_last_checked !== false && this._formatChecked(item);
     const showIcon = this._config.show_title_info_icon || checked;
-    const due = item.due_at ? `<span class="due ${this._status(item)}${item.monitoring_paused ? " paused" : ""}"><span class="due-date" title="${haListManagerTodoCardText("ui.due_date", {}, this._hass)}">${showIcon ? '<ha-icon class="task-date-icon" icon="mdi:calendar-clock"></ha-icon>' : ""}<span class="due-value">${esc(this._formatDue(item))}</span></span>${!item.monitoring_paused ? `<span class="due-remaining">${esc(this._remainingDue(item))}</span>` : ""}</span>` : "";
+    const due = item.due_at ? `<span class="${this._dueClass(item)}"><span class="due-date" title="${haListManagerTodoCardText("ui.due_date", {}, this._hass)}">${showIcon ? '<ha-icon class="task-date-icon" icon="mdi:calendar-clock"></ha-icon>' : ""}<span class="due-value">${esc(this._formatDue(item))}</span></span>${!item.monitoring_paused ? `<span class="due-remaining">${esc(this._remainingDue(item))}</span>` : ""}</span>` : "";
     const last = checked ? `<span class="last-checked" title="${haListManagerTodoCardText("todo.last_checked", {}, this._hass)}">${due && this._config.dates_inline ? '<span class="date-separator">·</span>' : ""}<ha-icon class="task-date-icon" icon="mdi:check"></ha-icon><span>${esc(checked)}</span></span>` : "";
     return due || last ? `<span class="task-dates ${this._config.dates_inline ? "inline" : ""}">${due}${last}</span>` : "";
   }

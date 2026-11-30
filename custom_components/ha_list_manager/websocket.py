@@ -33,6 +33,7 @@ from .const import (
     EVENT_LISTS_CHANGED,
     EVENT_SCAN_PROCESSED,
     EVENT_SCANNER_TARGET_CHANGED,
+    EVENT_TV_GUIDE_CHANGED,
     LIST_TYPES,
     SCANNER_ACTIONS,
     SCANNER_ROUTING,
@@ -324,17 +325,21 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_list_tandoor_categories)
     websocket_api.async_register_command(hass, websocket_search_tandoor_recipes)
     websocket_api.async_register_command(hass, websocket_get_tandoor_recipe)
-    for handler in (websocket_watchlist_state, websocket_watchlist_search,
+    for handler in (websocket_watchlist_state, websocket_watchlist_catalog, websocket_watchlist_search,
                     websocket_watchlist_title, websocket_watchlist_season,
                     websocket_watchlist_cast, websocket_watchlist_preview, websocket_watchlist_filmography,
                     websocket_watchlist_regions, websocket_watchlist_availability, websocket_watchlist_appearances,
                     websocket_watchlist_subscriptions_get, websocket_watchlist_subscriptions_save,
-                    websocket_watchlist_progress, websocket_watchlist_label,
+                    websocket_watchlist_progress, websocket_watchlist_resume_filter, websocket_watchlist_label,
                     websocket_watchlist_label_settings, websocket_watchlist_favorite,
                     websocket_watchlist_progress_mode, websocket_watchlist_continue,
                     websocket_watchlist_management, websocket_watchlist_management_save,
                     websocket_watchlist_sync, websocket_watchlist_play,
                     websocket_watchlist_orders, websocket_watchlist_order_save):
+        websocket_api.async_register_command(hass, handler)
+    for handler in (websocket_tv_guide_settings, websocket_tv_guide_save, websocket_tv_guide_custom, websocket_tv_guide_refresh,
+                    websocket_tv_guide_programme, websocket_tv_guide_search, websocket_tv_guide_playback_save, websocket_tv_guide_tune,
+                    websocket_tv_guide_favorites, websocket_tv_guide_favorite_timeline, websocket_tv_guide_favorite):
         websocket_api.async_register_command(hass, handler)
     websocket_api.async_register_command(hass, websocket_tandoor_library_info)
     websocket_api.async_register_command(hass, websocket_tandoor_library_browse)
@@ -523,6 +528,7 @@ async def websocket_legacy_import_apply(hass, connection, msg):
         EVENT_LISTS_CHANGED,
         EVENT_INVENTORY_CHANGED,
         EVENT_WATCHLIST_CHANGED,
+        EVENT_TV_GUIDE_CHANGED,
         EVENT_SCANNER_TARGET_CHANGED,
         EVENT_SCAN_PROCESSED,
     }),
@@ -920,7 +926,7 @@ async def websocket_set_favorite(
     """Add or remove one navigation favorite for the authenticated user."""
     allowed_sections = {
         "lists", "products", "categories", "labels", "chips", "dishes", "inventory",
-        "entity_history", "history", "notifications", "alexa", "watchlist", "settings", "backup", "statistics",
+        "entity_history", "history", "notifications", "alexa", "watchlist", "tv_guide", "settings", "backup", "statistics",
     }
     section = msg["section"].strip()
     if section not in allowed_sections:
@@ -5280,17 +5286,42 @@ _WATCHLIST_ITEM = {
 }
 
 
-async def _watchlist_state(hass, user_id=None):
+async def _watchlist_state(hass, user_id=None, resume_after=None):
     runtime = _runtime(hass)
     database = runtime.database
     result = await database._async_run(watchlist.state, database, user_id)
     options = runtime.config_entry.options
     region = streaming_region(hass, options)
     playback = watchlist.playback_settings(options)
+    cache = watchlist_cache(hass)
+    today = date.today().isoformat()
+    for title in result["titles"]:
+        next_episode = title.get("continue_watching")
+        if not next_episode or "title" in next_episode:
+            continue
+        season, number = next_episode["season"], next_episode["episode"]
+        key = f"resume:{title['id']}:{season}:{number}"
+        record = await cache.read(key, 24)
+        if (options.get("tmdb_token") and resume_after and resume_after[0] == title["id"]
+                and season != resume_after[1] and (record is None or record["stale"])):
+            try:
+                episode = await _watchlist_client(hass).episode(title["id"], season, number)
+                await cache.write(key, episode)
+            except (watchlist.WatchlistError, KeyError, TypeError, ValueError):
+                pass  # The progress update already succeeded; the series image is still usable.
+            # Progress or title details may have changed while TMDB was responding.
+            return await _watchlist_state(hass, user_id)
+        if record:
+            details = watchlist.resume_details(season, record["data"])
+            if details.get("date", "") > today:
+                del title["continue_watching"]
+            else:
+                next_episode.update(details)
     return {**result, "configured": bool(options.get("tmdb_token")), "region": region,
             "players": playback["players"] if playback["script"] else [],
             "local_sources": playback["local_sources"] if playback["script"] else [],
-            "availability": await watchlist_cache(hass).availability(region, result["titles"]) if region and result["titles"] else {},
+            "availability": await cache.availability(region, result["titles"]) if region and result["titles"] else {},
+            "dated_resume_only": await watchlist_subscriptions(hass).dated_resume_only(user_id) if user_id else False,
             "subscriptions": await _watchlist_subscription_view(hass, options, region, user_id)}
 
 
@@ -5328,9 +5359,18 @@ async def websocket_watchlist_state(hass, connection, msg):
     connection.send_result(msg["id"], await _watchlist_state(hass, connection.user.id))
 
 
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/resume_filter",
+                    probatio.Required("dated_only"): bool})
+async def websocket_watchlist_resume_filter(hass, connection, msg):
+    user_id = connection.user.id
+    await watchlist_subscriptions(hass).save_dated_resume_only(user_id, msg["dated_only"])
+    hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {"watchlist_private": True, "user_id": user_id})
+    connection.send_result(msg["id"], {"dated_resume_only": msg["dated_only"]})
+
+
 @localized_command({
     probatio.Required("type"): f"{DOMAIN}/watchlist/search",
-    probatio.Required("kind"): _WATCHLIST_KIND,
+    probatio.Required("kind"): probatio.In({"movie", "tv", "all"}),
     probatio.Required("query"): probatio.All(str, probatio.Length(min=1, max=200)),
     probatio.Optional("page", default=1): probatio.All(int, probatio.Range(min=1, max=500)),
 })
@@ -5342,6 +5382,20 @@ async def websocket_watchlist_search(hass, connection, msg):
         _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
         return
     connection.send_result(msg["id"], result)
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/catalog"})
+async def websocket_watchlist_catalog(hass, connection, msg):
+    runtime = _runtime(hass)
+    database = runtime.database
+    options = runtime.config_entry.options
+    region = streaming_region(hass, options)
+    connection.send_result(msg["id"], {
+        "configured": bool(options.get("tmdb_token")),
+        "region": region,
+        "subscriptions": await _watchlist_subscription_view(hass, options, region, connection.user.id),
+        "titles": await database._async_run(watchlist.catalog, database),
+    })
 
 
 @localized_command({
@@ -5374,12 +5428,15 @@ async def websocket_watchlist_title(hass, connection, msg):
             ]
             await database._async_run(watchlist.save_titles, database, titles)
         else:
-            client = _watchlist_client(hass)
             if action == "refresh":
                 saved = await database._async_run(watchlist.stored_title, database, kind, media_id)
+                client = _watchlist_client(hass)
                 title = await client.title(kind, media_id, full_cast=True) if "full_cast" in saved else await client.title(kind, media_id)
             else:
-                title = await client.title(kind, media_id)
+                if await database._async_run(watchlist.stored_title, database, kind, media_id, True) is not None:
+                    await _watchlist_changed(hass, connection, msg["id"])
+                    return
+                title = await _watchlist_client(hass).title(kind, media_id)
             await database._async_run(watchlist.save_titles, database, [title], action == "refresh")
     except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
         _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
@@ -5391,10 +5448,11 @@ def _watchlist_message(error):
     return error if isinstance(error, watchlist.WatchlistError) else localized_text("watchlist.remote")
 
 
-async def _watchlist_changed(hass, connection, msg_id, private=False):
+async def _watchlist_changed(hass, connection, msg_id, private=False, resume_after=None):
     event = {"watchlist_private": True, "user_id": connection.user.id} if private else {}
+    state = await _watchlist_state(hass, connection.user.id, resume_after)
     hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, event)
-    connection.send_result(msg_id, await _watchlist_state(hass, connection.user.id))
+    connection.send_result(msg_id, state)
 
 
 @localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/cast", **_WATCHLIST_MEDIA,
@@ -5634,7 +5692,8 @@ async def websocket_watchlist_progress(hass, connection, msg):
     except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
         _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
         return
-    await _watchlist_changed(hass, connection, msg["id"], private=mode == "personal")
+    resume_after = (media_id, number) if kind == "tv" and seen and number is not None else None
+    await _watchlist_changed(hass, connection, msg["id"], private=mode == "personal", resume_after=resume_after)
 
 
 @localized_command({
@@ -5993,3 +6052,195 @@ async def websocket_watchlist_order_save(hass, connection, msg):
         _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
         return
     await _watchlist_changed(hass, connection, msg["id"])
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/settings"})
+async def websocket_tv_guide_settings(hass, connection, msg):
+    connection.send_result(msg["id"], await _runtime(hass).tv_guide.load_settings())
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/playback_save",
+    probatio.Required("script"): probatio.All(str, probatio.Length(max=255)),
+    probatio.Required("players"): probatio.All(str, probatio.Length(max=4000)),
+})
+async def websocket_tv_guide_playback_save(hass, connection, msg):
+    script = msg["script"].strip()
+    players = list(dict.fromkeys(line.strip() for line in msg["players"].splitlines() if line.strip()))
+    if script and (not script.startswith("script.") or hass.states.get(script) is None):
+        _send_error(connection, msg["id"], "invalid_input", watchlist.watchlist_error("play_script_missing"))
+        return
+    if len(players) > 50 or any(len(player) > 100 for player in players):
+        _send_error(connection, msg["id"], "invalid_input", watchlist.watchlist_error("play_invalid_players"))
+        return
+    guide = _runtime(hass).tv_guide
+    await guide.save_playback(script, players)
+    connection.send_result(msg["id"], guide.playback_settings())
+
+
+def _tv_guide_play_script(hass, user, settings):
+    script = settings["script"]
+    if script and settings["players"] and hass.states.get(script) and user.permissions.check_entity(script, POLICY_CONTROL):
+        return script
+    return None
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/tune",
+    probatio.Required("player"): probatio.All(str, probatio.Length(min=1, max=100)),
+    probatio.Required("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("station_id"): probatio.All(str, probatio.Length(min=1, max=256)),
+    probatio.Required("start"): int,
+    probatio.Required("title"): probatio.All(str, probatio.Length(min=1, max=250)),
+})
+async def websocket_tv_guide_tune(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    settings = guide.playback_settings()
+    script = _tv_guide_play_script(hass, connection.user, settings)
+    if not script or msg["player"] not in settings["players"]:
+        _send_error(connection, msg["id"], "invalid_input", watchlist.watchlist_error("play_script_missing"))
+        return
+    try:
+        variables = guide.tune_payload(msg["player"], msg["feed_id"], msg["station_id"], msg["start"], msg["title"])
+    except ValueError:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.search_result_unavailable"))
+        return
+    try:
+        await hass.services.async_call("script", "turn_on", {"entity_id": script, "variables": variables},
+                                       blocking=True, context=Context(user_id=connection.user.id))
+    except HomeAssistantError:
+        _send_error(connection, msg["id"], "play_failed", watchlist.watchlist_error("play_failed"))
+        return
+    connection.send_result(msg["id"], {})
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/save",
+                    probatio.Required("feeds"): dict,
+                    probatio.Optional("hidden"): probatio.All([str], probatio.Length(max=150))})
+async def websocket_tv_guide_save(hass, connection, msg):
+    feeds = msg["feeds"]
+    if len(feeds) > 150 or any(
+        not isinstance(feed, str) or not isinstance(channels, list) or len(channels) > 1000
+        or any(not isinstance(channel, str) or not 0 < len(channel) <= 256 for channel in channels)
+        for feed, channels in feeds.items()
+    ):
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    try:
+        settings = await _runtime(hass).tv_guide.configure(feeds, hidden=msg.get("hidden"))
+    except ValueError:
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    connection.send_result(msg["id"], settings)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/custom",
+    probatio.Optional("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("name"): probatio.All(str, probatio.Length(min=1, max=100)),
+    probatio.Optional("country", default=""): probatio.All(str, probatio.Length(max=2)),
+    probatio.Optional("url", default=""): probatio.All(str, probatio.Length(max=4096)),
+})
+async def websocket_tv_guide_custom(hass, connection, msg):
+    try:
+        name = _clean_text(msg["name"], maximum=100, required=True)
+        country = msg["country"].upper()
+        if country and (len(country) != 2 or not country.isascii() or not country.isalpha()):
+            raise ValueError("Invalid country")
+        settings = await _runtime(hass).tv_guide.configure_custom(
+            msg.get("feed_id"), name, country, msg["url"].strip())
+    except ValueError:
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.custom_invalid"))
+        return
+    connection.send_result(msg["id"], settings)
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/refresh"})
+async def websocket_tv_guide_refresh(hass, connection, msg):
+    connection.send_result(msg["id"], await _runtime(hass).tv_guide.configure(None, refresh=True))
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/programme",
+                    probatio.Required("day"): str})
+async def websocket_tv_guide_programme(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    try:
+        day = date.fromisoformat(msg["day"])
+        if abs((day - date.today()).days) > 14:
+            first, last = guide.day_range()
+            if not first <= day <= last:
+                raise ValueError("Day outside the guide")
+    except ValueError:
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    settings = guide.playback_settings()
+    players = settings["players"] if _tv_guide_play_script(hass, connection.user, settings) else []
+    programme = await hass.async_add_executor_job(guide.programme, day)
+    connection.send_result(msg["id"], {**programme, "players": players})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/search",
+    probatio.Required("query"): probatio.All(str, probatio.Length(min=1, max=200)),
+    probatio.Optional("include_descriptions", default=False): bool,
+    probatio.Optional("include_past", default=False): bool,
+    probatio.Optional("offset"): probatio.All(int, probatio.Range(min=0, max=1000000)),
+    probatio.Optional("before"): probatio.All(int, probatio.Range(min=1, max=1000000)),
+    probatio.Optional("as_of"): probatio.All(int, probatio.Range(min=0)),
+})
+async def websocket_tv_guide_search(hass, connection, msg):
+    try:
+        query = _clean_text(msg["query"], maximum=200, required=True)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    guide = _runtime(hass).tv_guide
+    result = await hass.async_add_executor_job(
+        guide.search, query, msg["include_descriptions"], msg.get("offset"), msg["include_past"],
+        msg.get("as_of"), msg.get("before")
+    )
+    connection.send_result(msg["id"], result)
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/favorites"})
+async def websocket_tv_guide_favorites(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    favorites = await hass.async_add_executor_job(guide.favorite_programmes, connection.user.id)
+    connection.send_result(msg["id"], favorites)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/favorites_timeline",
+    probatio.Optional("offset", default=0): probatio.All(int, probatio.Range(min=0, max=1000000)),
+    probatio.Optional("as_of"): probatio.All(int, probatio.Range(min=0)),
+})
+async def websocket_tv_guide_favorite_timeline(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    result = await hass.async_add_executor_job(
+        guide.favorite_timeline, connection.user.id, msg["offset"], msg.get("as_of")
+    )
+    connection.send_result(msg["id"], result)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/favorite",
+    probatio.Required("title"): probatio.All(str, probatio.Length(min=1, max=250)),
+    probatio.Optional("favorite"): bool,
+    probatio.Optional("series", default=False): bool,
+})
+async def websocket_tv_guide_favorite(hass, connection, msg):
+    try:
+        title = _clean_text(msg["title"], maximum=250, required=True)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    guide = _runtime(hass).tv_guide
+    user_id = connection.user.id
+    favorite = (await guide.set_favorite(user_id, title, msg["favorite"], msg["series"])
+                if "favorite" in msg else guide.is_favorite(user_id, title, msg["series"]))
+    connection.send_result(msg["id"], {"favorite": favorite})

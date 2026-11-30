@@ -151,6 +151,12 @@ Add films, film collections and series directly in the card. Mark films, seasons
 
 [Watchlist guide with screenshots and a demo TV script](https://github.com/Nisbo/ha-list-manager/wiki/Watchlist)
 
+## TV Guide
+
+Set up your stations under **HA List Manager → TV Guide**, then add the **TV Guide** card to the dashboard. Browse XMLTV listings, search for broadcasts, and save personal TV favorites. A configurable Home Assistant script can open a station on your chosen device.
+
+[TV Guide documentation and script example](https://github.com/Nisbo/ha-list-manager/wiki/TV-Guide)
+
 ## Categories and labels across all three list types
 
 - **Categories** divide a list into sections such as Drinks, Bakery or Household.

@@ -293,6 +293,17 @@ def _collection_title(collection):
     }
 
 
+def catalog(database):
+    with database._connect() as connection:
+        return [dict(row) for row in connection.execute("""
+            SELECT kind, tmdb_id AS id, json_extract(metadata, '$.title') AS title,
+                   json_extract(metadata, '$.original_title') AS original_title,
+                   json_extract(metadata, '$.date') AS date,
+                   json_extract(metadata, '$.poster') AS poster
+            FROM watchlist_titles
+        """)]
+
+
 def state(database, user_id=None):
     with database._connect() as connection:
         connection.execute("BEGIN")
@@ -401,8 +412,13 @@ def _resume_episode(connection, title, position, today, last_points=()):
             return {"season": number, "episode": episode}
         for row in episodes or []:
             if row["number"] == episode and (row.get("date") or "") <= today:
-                return {"season": number, "episode": episode, "title": row.get("title") or "", "still": row.get("still")}
+                return resume_details(number, row)
     return _next_episode(connection, title, today, (number, episode))
+
+
+def resume_details(season, episode):
+    return {"season": season, "episode": episode["number"], "title": episode.get("title") or "",
+            "still": episode.get("still"), **({"date": episode["date"]} if episode.get("date") else {})}
 
 
 def _next_episode(connection, title, today, minimum=None, last_points=()):
@@ -421,7 +437,7 @@ def _next_episode(connection, title, today, minimum=None, last_points=()):
         start = order_points.index(minimum) if minimum else 0
         for point, item in zip(order_points[start:], ordered[start:]):
             if point not in watched and (item.get("date") or "") <= today:
-                return {"season": point[0], "episode": point[1], "title": item["title"], "still": item["still"]}
+                return resume_details(point[0], item)
         watched.update(order_points)
         if not last_points:
             minimum = None
@@ -436,8 +452,7 @@ def _next_episode(connection, title, today, minimum=None, last_points=()):
         episodes = _read_season(connection, title["id"], number) or []
         for episode in sorted(episodes, key=lambda item: item["number"]):
             if episode["number"] >= first and (number, episode["number"]) not in watched and (episode.get("date") or "") <= today:
-                return {"season": number, "episode": episode["number"],
-                        "title": episode.get("title") or "", "still": episode.get("still")}
+                return resume_details(number, episode)
         # A published season can be absent from the local cache (or can have
         # grown since it was cached). Resolve the exact episode when it opens.
         if len(episodes) < season["count"] and not any((item.get("date") or "") > today for item in episodes):

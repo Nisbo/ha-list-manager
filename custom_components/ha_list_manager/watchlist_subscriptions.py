@@ -6,6 +6,7 @@ import asyncio
 from .const import DOMAIN
 
 _PLAYBACK = "playback_sources"
+_DATED_RESUME = "dated_resume_only"
 
 
 class WatchlistSubscriptions:
@@ -44,6 +45,23 @@ class WatchlistSubscriptions:
         async with self._lock:
             await self._load()
             return self._records.get(_PLAYBACK, {}).get(user_id, {}).get(key)
+
+    async def dated_resume_only(self, user_id):
+        async with self._lock:
+            await self._load()
+            return self._records.get(_DATED_RESUME, {}).get(user_id, False)
+
+    async def save_dated_resume_only(self, user_id, enabled):
+        async with self._lock:
+            await self._load()
+            users = dict(self._records.get(_DATED_RESUME, {}))
+            if enabled:
+                users[user_id] = True
+            else:
+                users.pop(user_id, None)
+            records = {**self._records, _DATED_RESUME: users}
+            await self._store.async_save(records)
+            self._records = records
 
     async def remember_playback_source(self, user_id, kind, media_id, source):
         key = f"{kind}:{media_id}"

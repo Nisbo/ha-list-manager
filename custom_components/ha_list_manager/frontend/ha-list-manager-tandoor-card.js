@@ -1,4 +1,6 @@
 import "./ha-list-manager-frontend-refresh.js";
+import "./ha-list-manager-card-viewport.js";
+const tandoorViewport = globalThis.HaListManagerCardViewport;
 // Text is loaded and formatted by Home Assistant from translations/*.json.
 function haListManagerTandoorCardTextLocale(hass = null) {
   return String(hass?.locale?.language || hass?.language || "en").replace("_", "-");
@@ -92,8 +94,9 @@ class HaListManagerTandoorCard extends HTMLElement {
     this._visible=()=>{if(document.visibilityState==="hidden")this._save();};
     this._leave=()=>this._save();
     this._ready=()=>this._initialize();
-    this._fullChange=()=>{if(!document.fullscreenElement&&this._nativeFullscreen)this._setExpanded(false);};
+    this._fullChange=()=>{if(this._nativeFullscreen&&!this._ownsFullscreen())this._setExpanded(false);};
     this._layoutChanged=()=>this._queueLayout();
+    this._viewportScroll=()=>{if(this._large)this._queueLayout();};
     this._escape=event=>{if(event.key==="Escape"&&!this._selection){if(this._expanded)this._setExpanded(false);else if(this._large)this._setLarge(false);}};
   }
   static getStubConfig(){return {type:"custom:ha-list-manager-tandoor-card",layout:"auto",remember_position:true,show_expand:true,icon_expand:true,collapsible:true,height:740};}
@@ -132,6 +135,7 @@ class HaListManagerTandoorCard extends HTMLElement {
     globalThis.HaListManagerFrontendRefresh?.attach(this);this._connection?.addEventListener?.("ready",this._ready);
     document.addEventListener("visibilitychange",this._visible);window.addEventListener("pagehide",this._leave);document.addEventListener("fullscreenchange",this._fullChange);document.addEventListener("keydown",this._escape);
     window.addEventListener("resize",this._layoutChanged);window.visualViewport?.addEventListener("resize",this._layoutChanged);
+    window.visualViewport?.addEventListener("scroll",this._viewportScroll);
     if(typeof ResizeObserver!=="undefined"){this._resizeObserver=new ResizeObserver(this._layoutChanged);this._resizeObserver.observe(this);}
     this._applyLayout();if(this._hass?.callWS)this._initialize();else this._render();
   }
@@ -140,10 +144,12 @@ class HaListManagerTandoorCard extends HTMLElement {
     clearTimeout(this._searchTimer);clearTimeout(this._saveTimer);if(this._frame!==null)cancelAnimationFrame(this._frame);this._frame=null;
     this._selection?.remove();this._selection=null;this._dialog=null;this._setLarge(false,false);
     window.removeEventListener("resize",this._layoutChanged);window.visualViewport?.removeEventListener("resize",this._layoutChanged);this._resizeObserver?.disconnect();this._resizeObserver=null;
+    window.visualViewport?.removeEventListener("scroll",this._viewportScroll);
     if(this._layoutFrame!=null)cancelAnimationFrame(this._layoutFrame);this._layoutFrame=null;
     this._connection?.removeEventListener?.("ready",this._ready);globalThis.HaListManagerFrontendRefresh?.detach(this);
     document.removeEventListener("visibilitychange",this._visible);window.removeEventListener("pagehide",this._leave);document.removeEventListener("fullscreenchange",this._fullChange);document.removeEventListener("keydown",this._escape);
-    if(this._nativeFullscreen&&this._ownsFullscreen())document.exitFullscreen?.().catch(()=>{});this._nativeFullscreen=false;this._expanded=false;this.removeAttribute("data-expanded");
+    if(this._ownsFullscreen())document.exitFullscreen?.().catch(()=>{});
+    this._nativeFullscreen=false;this._expanded=false;this._fullscreenScroll=null;this.removeAttribute("data-expanded");
   }
   getCardSize(){return this._isCollapsed()?1:10;}
   getGridOptions(){return {columns:12,rows:"auto",min_columns:6,min_rows:1};}
@@ -174,38 +180,36 @@ class HaListManagerTandoorCard extends HTMLElement {
     try{localStorage.setItem(`${this._storageKey()}:collapsed`,this._collapsed?"1":"0");}catch{}
     this._render();
   }
-  _findLargeViewport(){
-    for(let node=this;node;node=node.parentElement||node.getRootNode?.().host){
-      if(node.matches?.("hui-view,hui-masonry-view,hui-sections-view,hui-panel-view"))return node;
-    }
-    return null;
-  }
   _updateLargeBounds(){
-    const rect=this._largeViewport?.getBoundingClientRect?.();
-    const top=rect?.width>0?Math.max(0,rect.top):56,left=rect?.width>0?Math.max(0,rect.left):0;
-    const right=rect?.width>0?Math.max(0,window.innerWidth-rect.right):0;
-    // A masonry view can be only one collapsed card high. Its content height
-    // must not constrain the expanded reading area below HA navigation.
-    const bottom=0;
-    for(const [side,value] of Object.entries({top,left,right,bottom}))this.style.setProperty(`--library-large-${side}`,`${value}px`);
+    for(const [side,value] of Object.entries(tandoorViewport.largeBounds(this._largeView)))this.style.setProperty(`--library-large-${side}`,`${value}px`);
   }
   _setLarge(active,render=true){
-    active=Boolean(active);if(active===this._large)return;this._save();this._large=active;this.toggleAttribute("data-large",active);
+    active=Boolean(active);if(active===this._large)return;this._save();
     if(active){
-      this._largeViewport=this._findLargeViewport();this._largeOverflow=document.body.style.overflow;document.body.style.overflow="hidden";
-      if(this._largeViewport&&typeof ResizeObserver!=="undefined"){this._largeObserver=new ResizeObserver(this._layoutChanged);this._largeObserver.observe(this._largeViewport);}
+      this._largeScroll=tandoorViewport.captureScroll(this);
+      this._largeView=tandoorViewport.largeView(this);
+      for(const node of Object.values(this._largeView))if(node)this._resizeObserver?.observe(node);
+      this._largeOverflow=document.body.style.overflow;document.body.style.overflow="hidden";
       document.addEventListener("transitionrun",this._layoutChanged,true);document.addEventListener("transitionend",this._layoutChanged,true);this._updateLargeBounds();
     }else{
-      this._largeObserver?.disconnect();this._largeObserver=null;this._largeViewport=null;
+      for(const node of Object.values(this._largeView))if(node)this._resizeObserver?.unobserve(node);
+      this._largeView=null;
       document.removeEventListener("transitionrun",this._layoutChanged,true);document.removeEventListener("transitionend",this._layoutChanged,true);
       document.body.style.overflow=this._largeOverflow||"";this._largeOverflow=null;
     }
-    if(render&&this.isConnected)this._render();this._queueLayout();
+    this._large=active;this.toggleAttribute("data-large",active);
+    if(render&&this.isConnected)this._render();
+    if(!active){
+      if(render&&this.isConnected)tandoorViewport.restoreScroll(this._largeScroll);
+      this._largeScroll=null;
+    }
+    this._queueLayout();
   }
   async _toggleIconView(){
     if(this._config.icon_expand===false)return;
+    const wasLarge=this._large;
     if(this._expanded)await this._setExpanded(false);
-    this._setLarge(!this._large);
+    if(this.isConnected&&!this._expanded&&this._large===wasLarge)this._setLarge(!wasLarge);
   }
   _applyLayout(){
     let panel=this._config.layout==="panel";
@@ -223,6 +227,8 @@ class HaListManagerTandoorCard extends HTMLElement {
   _ownsFullscreen(){return document.fullscreenElement===this||this.getRootNode?.().fullscreenElement===this;}
   async _setExpanded(active){
     const run=++this._fullscreenRun;
+    const pageScroll=this._fullscreenScroll;
+    this._fullscreenScroll=active?tandoorViewport.captureScroll(this):null;
     this._rememberScroll();this._expanded=Boolean(active);this.toggleAttribute("data-expanded",this._expanded);
     if(active&&this.requestFullscreen){
       try{
@@ -234,11 +240,14 @@ class HaListManagerTandoorCard extends HTMLElement {
         }
         this._nativeFullscreen=true;
       }catch{if(run===this._fullscreenRun)this._nativeFullscreen=false;}
-    }else if(!active&&this._nativeFullscreen){
+    }else if(!active){
       this._nativeFullscreen=false;
       if(this._ownsFullscreen())await document.exitFullscreen?.().catch(()=>{});
     }
-    if(run===this._fullscreenRun&&this.isConnected)this._render();
+    if(run===this._fullscreenRun&&this.isConnected){
+      this._render();
+      if(!active)tandoorViewport.restoreScroll(pageScroll);
+    }
   }
   async _initialize(){
     if(!this.isConnected||!this._hass?.callWS||this._hass.connection?.connected===false)return;
@@ -388,11 +397,13 @@ class HaListManagerTandoorCard extends HTMLElement {
 :host{display:block;min-width:0;font-family:var(--paper-font-body1_-_font-family,inherit);--cook-accent:#dba777;--cook-soft:color-mix(in srgb,var(--cook-accent) 12%,transparent);--cook-border:color-mix(in srgb,var(--primary-text-color) 11%,transparent)}
 *{box-sizing:border-box}ha-card{height:var(--library-height,740px);max-height:90dvh;overflow:hidden;background:var(--ha-card-background,var(--card-background-color,#1e1f21));color:var(--primary-text-color);box-shadow:var(--ha-card-box-shadow,none)}
 :host([data-panel]) ha-card{height:var(--library-panel-height,calc(100dvh - var(--header-height,56px) - 28px));max-height:none}
+/* HA animates card height by default, which can bleed into the fullscreen safe area. */
+ha-card{transition-property:box-shadow}
 /* Home Assistant places its card actions below the dashboard preview. */
 :host([data-panel][data-edit-preview]:not([data-collapsed],[data-large],[data-expanded])) ha-card{height:max(76px,calc(var(--library-panel-height,100dvh - var(--header-height,56px) - 28px) - 64px))}
-:host([data-large]){position:fixed!important;top:var(--library-large-top,56px)!important;left:var(--library-large-left,0)!important;right:var(--library-large-right,0)!important;bottom:var(--library-large-bottom,0)!important;z-index:9998;max-width:none!important;min-width:0!important;padding:16px;background:var(--primary-background-color,#111)}:host([data-large]) ha-card{height:100%;max-height:none;box-shadow:0 16px 48px #0007}:host([data-collapsed]) ha-card{height:76px!important;max-height:none}:host([data-collapsed]) .toolbar{height:74px;min-height:74px;max-height:74px;padding:12px 14px;border-bottom:0}:host([data-expanded]){position:fixed!important;inset:0!important;z-index:9999;width:100vw;height:100dvh;padding:0;background:var(--primary-background-color,#111)}
-:host([data-expanded]) ha-card{height:100dvh;max-height:none;border:0;border-radius:0}.frame{height:100%;display:flex;flex-direction:column;min-height:0}
-button,input,select{font:inherit}button{cursor:pointer;color:inherit;border:1px solid var(--cook-border);background:transparent;border-radius:12px;min-height:42px}button:disabled{opacity:.4;cursor:default}button:hover:not(:disabled){background:var(--cook-soft)}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--cook-accent);outline-offset:3px}
+:host([data-large]){position:fixed!important;top:var(--library-large-top,56px)!important;left:var(--library-large-left,0)!important;right:var(--library-large-right,0)!important;bottom:0!important;z-index:9998;max-width:none!important;min-width:0!important;padding:16px;background:var(--primary-background-color,#111)}:host([data-large]) ha-card{height:100%;max-height:none;box-shadow:0 16px 48px #0007}:host([data-collapsed]) ha-card{height:76px!important;max-height:none}:host([data-collapsed]) .toolbar{height:74px;min-height:74px;max-height:74px;padding:12px 14px;border-bottom:0}:host([data-expanded]){position:fixed!important;inset:0!important;z-index:9999;box-sizing:border-box;width:100vw;height:100dvh;padding:${tandoorViewport.safeAreaPadding};background:var(--primary-background-color,#111)}
+:host([data-expanded]) ha-card{height:100%;max-height:none;border:0;border-radius:0}.frame{height:100%;display:flex;flex-direction:column;min-height:0}
+button,input,select{font:inherit}button{cursor:pointer;color:inherit;border:1px solid var(--cook-border);background:transparent;border-radius:12px;min-height:42px}button:disabled{opacity:.4;cursor:default}@media (hover:hover) and (pointer:fine){button:hover:not(:disabled){background:var(--cook-soft)}}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--cook-accent);outline-offset:3px}
 [hidden]{display:none!important}ha-icon{--mdc-icon-size:20px;flex:0 0 20px}button,.brand,.meta,.toolbar-actions{display:flex;align-items:center;justify-content:center;gap:9px}
 .toolbar{flex:0 0 auto;min-height:74px;padding:12px 14px;display:flex;justify-content:space-between;align-items:center;gap:14px;border-bottom:1px solid var(--cook-border)}.brand{justify-content:flex-start;min-width:0;flex:1;gap:8px;min-height:50px}.brand>.brand-icon{display:grid;place-items:center;width:35px;height:35px;border-radius:50%;color:var(--cook-accent);background:transparent}.brand>.brand-icon ha-icon{--mdc-icon-size:25px}.brand>.brand-icon{border:0;padding:5px;min-height:0;flex:0 0 35px}.brand-title{min-width:0;justify-content:flex-start;border:0;background:none;padding:0;text-align:left}.brand strong{display:block;min-width:0;font-size:24px;font-weight:400;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.toolbar-actions{flex-shrink:0}.brand-title{overflow:hidden;flex:1}.results-progress{display:inline-flex;align-items:center;gap:7px;margin-left:auto}.results-progress ha-circular-progress{width:16px;height:16px}.toolbar-actions button{padding:0 12px;border-color:transparent}.toolbar-actions .icon{width:42px;padding:0}
 .body{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:28px clamp(18px,3vw,40px) 36px;flex:1 1 auto;outline:none}.body>*{max-width:1420px;margin-left:auto;margin-right:auto}h1,h2,h3,p{margin-top:0}h1{font-family:inherit;font-weight:400;letter-spacing:-1.3px;font-size:clamp(30px,3.8vw,52px);line-height:1.12;overflow-wrap:anywhere}h2{font-size:20px;font-weight:600;letter-spacing:-.3px}h3{font-size:17px;line-height:1.35}p{line-height:1.65;color:var(--secondary-text-color)}

@@ -21,6 +21,14 @@ def _updated_seasons(previous, title, changes, cached, recover):
     changed = {row["number"] for row in rows if row["count"] and row["count"] != old.get(row["number"], 0)}
     by_id = {row["tmdb_id"]: row["number"] for row in rows if row.get("tmdb_id")}
     valid = {row["number"] for row in rows}
+    # An undated placeholder may already be counted in TMDB's season summary.
+    # When a new episode airs, fetch its season even if that count stayed the same.
+    last = title.get("last_airing") or {}
+    previous_last = previous.get("last_airing") or {}
+    airing_keys = ("season", "number", "date")
+    if (last.get("date") and last.get("season") in valid
+            and any(last.get(key) != previous_last.get(key) for key in airing_keys)):
+        changed.add(last["season"])
     for change in changes:
         if change.get("key") not in {"season", "episode"}:
             continue

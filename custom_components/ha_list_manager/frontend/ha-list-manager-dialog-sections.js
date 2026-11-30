@@ -233,6 +233,17 @@
       .confirmation-icon ha-icon{--mdc-icon-size:31px}`;
   }
 
+  function confirmationDialogStyles(selector) {
+    return `${selector}{width:min(460px,calc(100% - 30px));padding:24px;border:0;border-radius:18px;
+      text-align:center;box-shadow:0 16px 50px #0007}
+      ${selector} h2{font-size:1.5rem}
+      ${selector} p{margin:16px 0 0;color:var(--secondary-text-color);line-height:1.5}
+      ${selector} footer{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin-top:20px}
+      ${selector} footer button{border-radius:999px;padding-inline:17px}
+      ${selector} footer .filled{color:#fff;background:var(--error-color,#db4437);border-color:transparent}
+      ${selector} footer .filled:hover:not(:disabled){background:color-mix(in srgb,var(--error-color,#db4437) 87%,black)}`;
+  }
+
   function styles() {
     return `[data-quick-section-body][hidden]{display:none!important}ha-card h3>button.quick-section-toggle{display:inline-flex;align-items:center;gap:5px;min-height:32px;padding:0;border:0;border-radius:0;background:transparent;color:inherit;font:inherit;cursor:pointer}ha-card h3>button.quick-section-toggle:focus-visible{outline:2px solid var(--primary-color)}.quick-section-toggle ha-icon{--mdc-icon-size:17px}.editor-section-wrap{margin-top:14px;min-width:0;border:1px solid var(--divider-color);border-radius:9px}.editor-section{min-width:0}.editor-section-wrap>[data-editor-notice]:not(:empty){padding:0 11px 11px}.editor-section-wrap>[data-editor-notice]>.field-help:first-child{margin-top:0}.editor-section>summary{display:flex;align-items:center;gap:7px;min-height:44px;padding:9px 11px;list-style:none;cursor:pointer;color:var(--primary-text-color);font-size:14px;font-weight:400}.editor-section>summary::-webkit-details-marker{display:none}.editor-section>summary:focus-visible{outline:2px solid var(--primary-color);outline-offset:2px;border-radius:9px}.editor-section-summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--secondary-text-color)}.editor-section>summary>ha-icon{flex:0 0 auto;margin-left:auto;--mdc-icon-size:20px;color:var(--secondary-text-color)}.editor-section[open]>summary>ha-icon{transform:rotate(180deg)}.editor-section-body{min-width:0;padding:0 11px 11px}.editor-section-body>.dialog-field,.editor-section-body>.label-selector{margin-top:0}.editor-section-body .selection-field-heading{display:none}`;
   }
@@ -254,5 +265,5 @@
     };
   }
 
-  globalThis.HaListManagerDialogSections = { stateKey, isOpen, render, bind, refresh, styles, removeConfirmation, confirmationIconStyles, bindQuick, labelMarker, renderLabelGroups, handleEnter, bindActionEnter, runAction, prepareAddFocus };
+  globalThis.HaListManagerDialogSections = { stateKey, isOpen, render, bind, refresh, styles, removeConfirmation, confirmationIconStyles, confirmationDialogStyles, bindQuick, labelMarker, renderLabelGroups, handleEnter, bindActionEnter, runAction, prepareAddFocus };
 })();

@@ -76,7 +76,7 @@ function haListManagerPanelTextRequest(hass, message) {
   return hass.callWS(message.type?.startsWith("ha_list_manager/") ? { ...message, language: haListManagerPanelTextLanguage(hass) } : message);
 }
 
-const PANEL_VERSION = "1.1.0b7";
+const PANEL_VERSION = "1.1.0b8";
 const GROUP_PICKER_RESULT_LIMIT = 100;
 const API = "ha_list_manager";
 const ITEMS_EVENT = "ha_list_manager_items_changed";
@@ -95,6 +95,7 @@ const SECTIONS = (hass = null) => ([
   ["notifications", haListManagerPanelText("ui.notifications", {}, hass), "mdi:bell-outline"],
   ["alexa", haListManagerPanelText("alexa.title", {}, hass), "mdi:microphone-message"],
   ["watchlist", haListManagerPanelText("watchlist.title", {}, hass), "mdi:filmstrip-box-multiple"],
+  ["tv_guide", haListManagerPanelText("tv_guide.title", {}, hass), "mdi:television-guide"],
   ["settings", haListManagerPanelText("ui.settings", {}, hass), "mdi:cog-outline"],
   ["backup", haListManagerPanelText("backup.title", {}, hass), "mdi:database-export-outline"],
   ["statistics", haListManagerPanelText("ui.statistics", {}, hass), "mdi:chart-box-outline"],
@@ -794,6 +795,7 @@ class HaListManagerPanel extends HTMLElement {
       if (this._loaded && this._activeSection === "backup") this._loadDataBackupInfo();
       if (this._loaded && this._activeSection === "alexa") this._loadAlexa();
       if (this._loaded && this._activeSection === "watchlist") void this._loadWatchlistManagement();
+      if (this._loaded && this._activeSection === "tv_guide") void this._loadTvGuide();
     }
   }
 
@@ -1328,6 +1330,7 @@ class HaListManagerPanel extends HTMLElement {
     if (this._activeSection === "notifications") return this._renderNotifications();
     if (this._activeSection === "alexa") return this._renderAlexa();
     if (this._activeSection === "watchlist") return this._renderWatchlistManagement();
+    if (this._activeSection === "tv_guide") return this._renderTvGuide();
     if (this._activeSection === "settings") return this._renderSettings();
     if (this._activeSection === "backup") return this._renderDataManagement();
     if (this._activeSection === "statistics") return this._renderStatistics();
@@ -1382,6 +1385,7 @@ class HaListManagerPanel extends HTMLElement {
     }
     const tabNames = { global: haListManagerPanelText("ui.global", {}, this._hass), shopping: haListManagerPanelText("ui.shopping_list", {}, this._hass), inventory: haListManagerPanelText("ui.inventory", {}, this._hass), todo: haListManagerPanelText("ui.todo", {}, this._hass), specific: haListManagerPanelText("ui.specific", {}, this._hass), dynamic: haListManagerPanelText("ui.dynamic", {}, this._hass), queue: haListManagerPanelText("ui.scan_queue", {}, this._hass), history: haListManagerPanelText("ui.history", {}, this._hass), devices: haListManagerPanelText("ui.devices", {}, this._hass), simulation: haListManagerPanelText("scanner.simulation", {}, this._hass), "script-qr": haListManagerPanelText("script_qr.title", {}, this._hass), profiles: haListManagerPanelText("ui.delivery_targets", {}, this._hass), assignments: haListManagerPanelText("ui.assign_lists", {}, this._hass) };
     const sections = {
+      tv_guide: [haListManagerPanelText("tv_guide.title", {}, this._hass), "mdi:television-guide"],
       lists: [haListManagerPanelText("ui.lists", {}, this._hass), "mdi:format-list-bulleted"], products: [haListManagerPanelText("ui.products", {}, this._hass), "mdi:barcode-scan"], categories: [haListManagerPanelText("ui.categories", {}, this._hass), "mdi:shape-outline"], labels: [haListManagerPanelText("ui.labels", {}, this._hass), "mdi:label-multiple-outline"], chips: [haListManagerPanelText("ui.chips_and_templates", {}, this._hass), "mdi:gesture-tap-button"], dishes: [haListManagerPanelText("recipes.dishes", {}, this._hass), "mdi:food-variant"], inventory: [haListManagerPanelText("ui.inventory", {}, this._hass), "mdi:package-variant-closed"], entity_history: [haListManagerPanelText("ui.entity_inventory", {}, this._hass), "mdi:database-clock-outline"], history: [haListManagerPanelText("ui.scanner", {}, this._hass), "mdi:barcode-scan"], notifications: [haListManagerPanelText("ui.notifications", {}, this._hass), "mdi:bell-outline"], alexa: [haListManagerPanelText("alexa.title", {}, this._hass), "mdi:microphone-message"], watchlist: [haListManagerPanelText("watchlist.title", {}, this._hass), "mdi:filmstrip-box-multiple"], settings: [haListManagerPanelText("ui.settings", {}, this._hass), "mdi:cog-outline"], backup: [haListManagerPanelText("backup.title", {}, this._hass), "mdi:database-export-outline"], statistics: [haListManagerPanelText("ui.statistics", {}, this._hass), "mdi:chart-box-outline"],
     };
     const [title, icon] = sections[section] || [section, "mdi:bookmark-outline"];
@@ -1475,6 +1479,7 @@ class HaListManagerPanel extends HTMLElement {
     }
     if (favorite.section === "alexa") this._loadAlexa();
     if (favorite.section === "watchlist") void this._loadWatchlistManagement();
+    if (favorite.section === "tv_guide") void this._loadTvGuide();
     if (favorite.section === "products" && !this._productsLoaded) this._loadProducts();
     if (favorite.section === "history") this._loadScannerSection();
     if (favorite.section === "backup") this._loadDataBackupInfo();
@@ -3742,7 +3747,8 @@ class HaListManagerPanel extends HTMLElement {
     try {
       const result = await haListManagerPanelTextRequest(this._hass, { type: `${API}/watchlist/sync`, force });
       if (this._watchlistStatusRequest !== request || this._activeSection !== "watchlist" || this._watchlistAdminTab === "settings" || !this.isConnected) return;
-      Object.assign(this._watchlistManagement, result);
+      const { running, progress, runs, retry_at, next } = result;
+      Object.assign(this._watchlistManagement, { running, progress, runs, retry_at, next });
       this._paintWatchlistStatus();
     } catch (error) {
       if (this._watchlistStatusRequest !== request || this._activeSection !== "watchlist" || this._watchlistAdminTab === "settings" || !this.isConnected) return;
@@ -3779,9 +3785,21 @@ class HaListManagerPanel extends HTMLElement {
     }
     const form = this.shadowRoot.querySelector("[data-watchlist-management]");
     if (!form) return;
-    form.addEventListener("submit", event => { event.preventDefault(); void this._saveWatchlistManagement(); });
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (this._watchlistAdminTab === "updates") {
+        const fields = form.elements;
+        this._watchlistManagement.settings = {
+          enabled: fields.namedItem("enabled").checked,
+          time: fields.namedItem("time").value,
+          active_days: fields.namedItem("active_days").valueAsNumber,
+          catalog_days: fields.namedItem("catalog_days").valueAsNumber,
+        };
+      }
+      void this._saveWatchlistManagement();
+    });
     if (this._watchlistAdminTab === "updates") {
-      for (const input of form.querySelectorAll("input[name]")) input.addEventListener("input", () => {
+      for (const input of form.querySelectorAll("input[name]")) input.addEventListener(input.type === "checkbox" ? "change" : "input", () => {
         this._watchlistManagement.settings[input.name] = input.type === "checkbox" ? input.checked
           : input.type === "number" ? input.valueAsNumber : input.value;
       });
@@ -3793,13 +3811,8 @@ class HaListManagerPanel extends HTMLElement {
     }
     const t = key => haListManagerPanelText(`watchlist.${key}`, {}, this._hass);
     const playback = this._watchlistManagement.playback;
-    const scripts = Object.values(this._hass.states || {}).filter(state => state.entity_id.startsWith("script."))
-      .map(state => ({ value: state.entity_id, label: state.attributes.friendly_name || state.entity_id }))
-      .sort((a, b) => a.label.localeCompare(b.label));
-    if (playback.script && !scripts.some(item => item.value === playback.script)) {
-      scripts.push({ value: playback.script, label: playback.script });
-    }
-    configureSelect("[data-watchlist-script]", t("play_script"), scripts, playback.script, value => { playback.script = value || ""; }, true);
+    configureSelect("[data-watchlist-script]", t("play_script"), this._scriptOptions(playback.script), playback.script,
+      value => { playback.script = value || ""; }, true);
     for (const field of ["players", "local_sources"]) {
       const input = form.elements.namedItem(field);
       input.addEventListener("input", () => { playback[field] = input.value.split("\n"); });
@@ -3855,6 +3868,298 @@ class HaListManagerPanel extends HTMLElement {
     });
   }
 
+  _tvGuideRegions(locale) {
+    const names = new Intl.DisplayNames([locale], { type: "region", fallback: "none" });
+    const regions = new Map();
+    for (const first of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") for (const second of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+      const code = first + second;
+      const name = names.of(code);
+      if (name && new Intl.Locale(`und-${code}`).region === code) regions.set(code, name);
+    }
+    return regions;
+  }
+
+  _tvGuideCountries(catalog) {
+    const translated = new Intl.DisplayNames([haListManagerPanelTextLocale(this._hass)], { type: "region" });
+    const aliases = { Bosnia: "BA", Czech: "CZ", Dominican: "DO", "Ivory Coast": "CI",
+      Korea: "KR", Macau: "MO", Macedonia: "MK", Trinidad: "TT", UAE: "AE" };
+    const codes = new Map([...this._tvGuideRegions("en")].map(([code, name]) => [name, code]));
+    const groups = new Map();
+    for (const feed of catalog) {
+      const country = feed.country;
+      if (!groups.has(country)) {
+        const code = aliases[country] || codes.get(country);
+        groups.set(country, { code, name: code ? translated.of(code) : country, feeds: [] });
+      }
+      groups.get(country).feeds.push(feed);
+    }
+    return [...groups.values()].sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  _renderTvGuide() {
+    const t = (key, values = {}) => this._escape(haListManagerPanelText(`tv_guide.${key}`, values, this._hass));
+    const w = key => this._escape(haListManagerPanelText(`watchlist.${key}`, {}, this._hass));
+    const header = `<div class="content-header"><div class="heading-wrap"><ha-icon icon="mdi:television-guide"></ha-icon>
+      <div><h2>${t("title")}</h2><p>${t("admin_intro")}</p></div></div></div>` + this._inlineError();
+    if (!this._tvGuide) return header;
+    const { catalog, feeds, home_country: home } = this._tvGuide;
+    const saving = this._tvGuidePending === "save";
+    const updating = this._tvGuidePending === "refresh";
+    const savingPlayback = this._tvGuidePending === "playback";
+    const playback = this._tvGuidePlaybackDraft || { ...this._tvGuide.playback, players: (this._tvGuide.playback?.players || []).join("\n") };
+    const countries = this._tvGuideCountries(catalog);
+    const choices = countries.filter(group => group.feeds.some(feed => !Object.hasOwn(this._tvGuideDraft, feed.id)));
+    const country = choices.find(group => group.name === this._tvGuideCountry) || choices.find(group => group.code === home) || choices[0];
+    const current = feed => this._tvGuideDraft[feed.id] || [];
+    const format = value => new Intl.DateTimeFormat(haListManagerPanelTextLocale(this._hass), {
+      dateStyle: "short", timeStyle: "short", timeZone: this._hass.config?.time_zone,
+    }).format(value);
+    const active = feeds.filter(feed => Object.hasOwn(this._tvGuideDraft, feed.id));
+    const regions = this._tvGuideRegions(haListManagerPanelTextLocale(this._hass));
+    const regionOptions = [...regions].sort((left, right) => left[1].localeCompare(right[1]));
+    const customForm = (feed = null) => {
+      const id = feed?.id || "";
+      const draft = this._tvGuideCustomDrafts?.get(id) || feed || {};
+      return `<form data-tv-custom="${this._escape(id)}"><fieldset ${this._busy ? "disabled" : ""}>
+        <label class="field"><span>${t("custom_name")}</span><input name="name" maxlength="100" required value="${this._escape(draft.name || "")}"></label>
+        <label class="field"><span>${t("custom_url")}</span><input type="url" name="url" maxlength="4096" ${feed ? "" : "required"}
+          autocomplete="off" value="${this._escape(draft.url || "")}" placeholder="${feed ? t("custom_url_saved") : "https://"}"></label>
+        <label class="field"><span>${t("custom_country")}</span><select name="country">
+          <option value="">${t("custom_no_country")}</option>
+          ${regionOptions.map(([code, name]) => `<option value="${code}" ${code === draft.country ? "selected" : ""}>${this._escape(name)}</option>`).join("")}
+        </select></label>
+        <button type="submit" class="ha-button">${t(this._tvGuidePending === `source:${id}` ? "updating" : feed ? "custom_save" : "custom_add")}</button>
+      </fieldset></form>`;
+    };
+    return `${header}<ha-card class="settings-card tv-guide-settings">
+      <div class="tv-guide-add">
+        <label class="field"><span>${t("country")}</span><select data-tv-country ${this._busy || !choices.length ? "disabled" : ""}>
+          ${choices.map(group => `<option value="${this._escape(group.name)}" ${group === country ? "selected" : ""}>${this._escape(group.name)}</option>`).join("")}
+        </select></label>
+        <label class="field" data-tv-source-choice hidden><span>${t("feed")}</span><select data-tv-feed ${this._busy || !choices.length ? "disabled" : ""}></select></label>
+        <button type="button" class="ha-button" data-tv-add ${this._busy || !choices.length ? "disabled" : ""}>${t("add_feed")}</button>
+      </div>
+      <details class="tv-guide-feed" data-tv-custom-section="" ${this._tvGuideCustomOpen?.has("") ? "open" : ""}>
+        <summary>${t("custom_feed")}</summary>${customForm()}</details>
+      ${active.map(feed => {
+        const group = countries.find(item => item.feeds.some(entry => entry.id === feed.id));
+        const label = feed.custom ? [feed.name, regions.get(feed.country)].filter(Boolean).join(" · ")
+          : group?.feeds.length === 1 ? group.name : catalog.find(item => item.id === feed.id)?.name || feed.id;
+        const marked = new Set(current(feed));
+        const hidden = this._tvGuideHidden.has(feed.id);
+        return `<details class="tv-guide-feed" data-tv-section="${this._escape(feed.id)}" ${this._tvGuideOpen?.has(feed.id) ? "open" : ""}>
+          <summary><strong>${this._escape(label)}</strong> · <span data-tv-count>${t("selected_count", { count: marked.size })}</span>
+            <small data-tv-hidden-status ${hidden ? "" : "hidden"}> · ${t("hidden")}</small></summary>
+          <label class="tv-guide-visibility"><input type="checkbox" data-tv-visible ${hidden ? "" : "checked"} ${this._busy ? "disabled" : ""}>
+            <span>${t("show_feed")}</span></label>
+          <p class="field-help">${t("visibility_help")}</p>
+          ${feed.failed ? `<p class="field-help" role="status">${t("download_failed")}</p>` : ""}
+          ${feed.checked_at ? `<p class="field-help">${t("checked_at", { date: format(new Date(feed.checked_at)) })}</p>` : ""}
+          ${feed.start && feed.end ? `<p class="field-help">${t("range", { start: format(feed.start * 1000), end: format(feed.end * 1000) })}</p>` : ""}
+          ${feed.channels?.length ? `<label class="field"><span>${t("search_stations")}</span><input type="search" data-tv-search></label>
+            <div class="tv-guide-stations">${feed.channels.map(channel => `<label class="tv-guide-channel" data-tv-name="${this._escape(channel.name.toLocaleLowerCase())}">
+              <input type="checkbox" value="${this._escape(channel.id)}" ${marked.has(channel.id) ? "checked" : ""} ${this._busy ? "disabled" : ""}>
+              ${channel.logo ? `<img src="${this._escape(channel.logo)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ""}
+              <span>${this._escape(channel.name)}${channel.has_guide ? "" : `<small>${t("no_programme")}</small>`}</span>
+            </label>`).join("")}</div>` : ""}
+          ${feed.custom ? `<details class="tv-guide-custom-edit" data-tv-custom-section="${this._escape(feed.id)}" ${this._tvGuideCustomOpen?.has(feed.id) ? "open" : ""}>
+            <summary>${t("custom_edit")}</summary>${customForm(feed)}</details>` : ""}
+          <button type="button" class="ha-button danger" data-tv-remove ${this._busy ? "disabled" : ""}>${t("remove_feed")}</button></details>`;
+      }).join("")}
+      <p class="field-help" role="status" ${this._busy && !savingPlayback ? "" : "hidden"}>${this._busy && !savingPlayback ? t(saving ? "saving" : "updating") : ""}</p>
+      <div class="settings-inline-actions">
+        <button type="button" class="ha-button primary" data-tv-save aria-busy="${saving}" ${this._busy || !this._tvGuideDirty ? "disabled" : ""}>${saving ? t("saving") : this._escape(haListManagerPanelText("ui.save_settings", {}, this._hass))}</button>
+        <button type="button" class="ha-button" data-tv-refresh aria-busy="${updating}" ${this._busy || !active.some(feed => !this._tvGuideHidden.has(feed.id)) || this._tvGuideDirty ? "disabled" : ""}>${t(updating ? "updating" : "refresh")}</button>
+      </div><p class="lookup-status success" data-tv-save-status role="status"${this._tvGuideSaved ? "" : " hidden"}>${this._tvGuideSaved
+        ? t(this._tvGuideSaved === "source" ? "custom_saved" : "saved") : ""}</p>
+      <p class="field-help">${t("daily")}</p>
+      <a target="_blank" rel="noopener noreferrer" href="https://www.open-epg.com/app/epgguide.php">Open-EPG</a>
+    </ha-card><ha-card class="settings-card"><h3>${t("live_open")}</h3>
+      <form data-tv-playback><fieldset ${this._busy ? "disabled" : ""}>
+        <ha-select data-tv-playback-script></ha-select>
+        <label class="field"><span>${w("play_players")}</span><textarea name="players" rows="4" maxlength="4000">${this._escape(playback.players)}</textarea>
+          <small>${w("play_players_help")}</small></label>
+        <button type="submit" class="ha-button primary" aria-busy="${savingPlayback}">
+          ${savingPlayback ? t("saving") : this._escape(haListManagerPanelText("ui.save_settings", {}, this._hass))}</button>
+        <p class="lookup-status success" role="status" data-tv-playback-status ${this._tvGuidePlaybackSaved ? "" : "hidden"}>${t("live_saved")}</p>
+      </fieldset></form>
+    </ha-card>`;
+  }
+
+  async _loadTvGuide() {
+    try {
+      const data = await haListManagerPanelTextRequest(this._hass, { type: `${API}/tv_guide/settings` });
+      this._applyTvGuide(data);
+    } catch (error) {
+      this._error = this._formatError(error);
+    }
+    if (this.isConnected && this._activeSection === "tv_guide") this._render();
+  }
+
+  _applyTvGuide(data, preserveDraft = false) {
+    const previous = this._tvGuideDraft;
+    const hidden = this._tvGuideHidden;
+    const keep = preserveDraft && this._tvGuideDirty;
+    this._tvGuide = data;
+    this._tvGuideOpen ??= new Set();
+    this._tvGuideCustomOpen ??= new Set();
+    this._tvGuideCustomDrafts ??= new Map();
+    this._tvGuideDraft = Object.fromEntries(data.feeds.map(feed => [feed.id, keep && Object.hasOwn(previous, feed.id) ? previous[feed.id] : [...feed.selected]]));
+    this._tvGuideHidden = new Set(data.feeds.filter(feed => keep && Object.hasOwn(previous, feed.id) ? hidden.has(feed.id) : feed.hidden).map(feed => feed.id));
+    this._tvGuideDirty = Boolean(keep);
+  }
+
+  _runTvGuideAction(action, work) {
+    if (this._busy) return;
+    if (action !== "playback") this._tvGuideSaved = false;
+    return this._runDialogAction(async () => {
+      this._tvGuidePending = action;
+      try {
+        this._render();
+        await work();
+      } finally {
+        this._tvGuidePending = null;
+      }
+    });
+  }
+
+  _scriptOptions(selected) {
+    const scripts = Object.values(this._hass.states || {}).filter(state => state.entity_id.startsWith("script."))
+      .map(state => ({ value: state.entity_id, label: state.attributes.friendly_name || state.entity_id }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+    if (selected && !scripts.some(item => item.value === selected)) scripts.push({ value: selected, label: selected });
+    return scripts;
+  }
+
+  _bindTvGuide(configureSelect) {
+    if (!this._tvGuide) return;
+    const root = this.shadowRoot;
+    const playback = root.querySelector("[data-tv-playback]");
+    const current = this._tvGuide.playback || { script: "", players: [] };
+    const draft = this._tvGuidePlaybackDraft || { script: current.script, players: current.players.join("\n") };
+    const changePlayback = () => {
+      this._tvGuidePlaybackDraft = draft;
+      this._tvGuidePlaybackSaved = false;
+      playback.querySelector("[data-tv-playback-status]").hidden = true;
+    };
+    const script = configureSelect("[data-tv-playback-script]", haListManagerPanelText("watchlist.play_script", {}, this._hass),
+      this._scriptOptions(draft.script), draft.script, value => { draft.script = value; changePlayback(); }, true);
+    script.disabled = this._busy;
+    playback.elements.namedItem("players").addEventListener("input", event => {
+      draft.players = event.target.value;
+      changePlayback();
+    });
+    playback.addEventListener("submit", event => {
+      event.preventDefault();
+      if (this._busy) return;
+      changePlayback();
+      void this._runTvGuideAction("playback", async () => {
+        this._tvGuide.playback = await haListManagerPanelTextRequest(this._hass, { type: `${API}/tv_guide/playback_save`, ...draft });
+        this._tvGuidePlaybackDraft = null;
+        this._tvGuidePlaybackSaved = true;
+      });
+    });
+    const countries = this._tvGuideCountries(this._tvGuide.catalog);
+    const country = root.querySelector("[data-tv-country]");
+    const feed = root.querySelector("[data-tv-feed]");
+    const field = root.querySelector("[data-tv-source-choice]");
+    const fillFeeds = () => {
+      const selected = countries.find(group => group.name === country.value);
+      this._tvGuideCountry = selected?.name || "";
+      feed.replaceChildren(...(selected?.feeds || []).filter(entry => !Object.hasOwn(this._tvGuideDraft, entry.id))
+        .map(entry => new Option(selected.feeds.length > 1 ? entry.name : selected.name, entry.id)));
+      field.hidden = feed.options.length <= 1;
+    };
+    country.addEventListener("change", fillFeeds);
+    fillFeeds();
+    const save = action => {
+      return this._runTvGuideAction(action, async () => {
+        this._applyTvGuide(await haListManagerPanelTextRequest(this._hass, {
+          type: `${API}/tv_guide/${action}`, ...(action === "save" ? { feeds: this._tvGuideDraft, hidden: [...this._tvGuideHidden] } : {}),
+        }));
+        this._tvGuideSaved = action === "save";
+      });
+    };
+    root.querySelector("[data-tv-add]").addEventListener("click", () => {
+      if (this._busy || !feed.value) return;
+      this._tvGuideDraft[feed.value] = [];
+      this._tvGuideOpen.add(feed.value);
+      void save("save");
+    });
+    root.querySelector("[data-tv-save]").addEventListener("click", () => void save("save"));
+    root.querySelector("[data-tv-refresh]").addEventListener("click", () => void save("refresh"));
+    for (const details of root.querySelectorAll("[data-tv-custom-section]")) {
+      const id = details.dataset.tvCustomSection;
+      details.addEventListener("toggle", () => {
+        if (details.open) this._tvGuideCustomOpen.add(id);
+        else this._tvGuideCustomOpen.delete(id);
+      });
+      const form = details.querySelector("form");
+      form.addEventListener("submit", event => {
+        event.preventDefault();
+        if (this._busy) return;
+        const fields = new FormData(form);
+        const draft = Object.fromEntries(fields);
+        this._tvGuideCustomDrafts.set(id, draft);
+        void this._runTvGuideAction(`source:${id}`, async () => {
+          const existing = new Set(this._tvGuide.feeds.map(feed => feed.id));
+          const data = await haListManagerPanelTextRequest(this._hass, {
+            type: `${API}/tv_guide/custom`, ...(id ? { feed_id: id } : {}), ...draft,
+          });
+          const added = data.feeds.find(feed => !existing.has(feed.id));
+          this._applyTvGuide(data, true);
+          this._tvGuideCustomDrafts.delete(id);
+          this._tvGuideCustomOpen.delete(id);
+          if (added) this._tvGuideOpen.add(added.id);
+          this._tvGuideSaved = "source";
+        });
+      });
+    }
+    const markDirty = () => {
+      this._tvGuideDirty = true;
+      this._tvGuideSaved = false;
+      root.querySelector("[data-tv-save-status]").hidden = true;
+      root.querySelector("[data-tv-save]").disabled = false;
+      root.querySelector("[data-tv-refresh]").disabled = true;
+    };
+    for (const section of root.querySelectorAll("[data-tv-section]")) {
+      const id = section.dataset.tvSection;
+      section.addEventListener("toggle", () => {
+        if (section.open) this._tvGuideOpen.add(id);
+        else this._tvGuideOpen.delete(id);
+      });
+      section.querySelector("[data-tv-remove]").addEventListener("click", () => {
+        if (this._busy) return;
+        delete this._tvGuideDraft[id];
+        this._tvGuideHidden.delete(id);
+        this._tvGuideOpen.delete(id);
+        this._tvGuideCustomDrafts.delete(id);
+        this._tvGuideCustomOpen.delete(id);
+        void save("save");
+      });
+      section.querySelector("[data-tv-visible]").addEventListener("change", ({ target }) => {
+        if (target.checked) this._tvGuideHidden.delete(id);
+        else this._tvGuideHidden.add(id);
+        section.querySelector("[data-tv-hidden-status]").hidden = target.checked;
+        markDirty();
+      });
+      const search = section.querySelector("[data-tv-search]");
+      search?.addEventListener("input", () => {
+        const query = search.value.trim().toLocaleLowerCase();
+        for (const row of section.querySelectorAll("[data-tv-name]")) row.hidden = !row.dataset.tvName.includes(query);
+      });
+      section.addEventListener("change", ({ target }) => {
+        if (!target.matches('.tv-guide-channel input[type="checkbox"]')) return;
+        const selected = new Set(this._tvGuideDraft[id]);
+        if (target.checked) selected.add(target.value);
+        else selected.delete(target.value);
+        this._tvGuideDraft[id] = [...selected];
+        section.querySelector("[data-tv-count]").textContent = haListManagerPanelText("tv_guide.selected_count", { count: selected.size }, this._hass);
+        markDirty();
+      });
+    }
+  }
+
   _renderWatchlistSettings() {
     const t = key => haListManagerPanelText(`watchlist.${key}`, {}, this._hass);
     const saved = this._settings.tmdb_token_configured && !this._settings.tmdbTokenRemove;
@@ -3867,7 +4172,7 @@ class HaListManagerPanel extends HTMLElement {
       ${this._settings.tmdb_token_configured ? `<label class="setting-row"><input type="checkbox" data-setting-tmdb-remove
         ${this._settings.tmdbTokenRemove ? "checked" : ""}> ${t("remove_token")}</label>` : ""}
       <label class="field"><span>${t("streaming_region")}</span><select data-watchlist-region></select>
-        <small class="field-help" data-watchlist-region-status>${t("region_help")}</small></label>
+        <small class="field-help" data-watchlist-region-status>${t(this._settings.tmdb_token_configured ? "region_help" : "region_save_token_first")}</small></label>
       <div class="setting-row"><div><strong>${t("share_subscriptions")}</strong><p class="field-help">${t("share_subscriptions_help")}</p></div>
         <ha-switch data-watchlist-share-subscriptions aria-label="${t("share_subscriptions")}"></ha-switch></div>
       <label class="field"><span>${t("default_progress")}</span><select data-watchlist-default-mode>
@@ -5028,6 +5333,7 @@ class HaListManagerPanel extends HTMLElement {
         else this._render();
       }
       else if (this._activeSection === "watchlist") void this._loadWatchlistManagement();
+      else if (this._activeSection === "tv_guide") { this._render(); void this._loadTvGuide(); }
       else if (this._activeSection === "alexa") this._loadAlexa();
       else if (this._activeSection === "backup") this._loadDataBackupInfo();
       else this._render();
@@ -5989,6 +6295,7 @@ class HaListManagerPanel extends HTMLElement {
       return;
     }
     if (this._activeSection === "watchlist" && !this._dialog) this._bindWatchlistManagement(configureSelect);
+    if (this._activeSection === "tv_guide" && !this._dialog) this._bindTvGuide(configureSelect);
     if (this._activeSection === "settings" && !this._dialog) {
       const brand = this.shadowRoot.querySelector("[data-setting-brand]");
       const quantity = this.shadowRoot.querySelector("[data-setting-quantity]");
@@ -9718,6 +10025,17 @@ class HaListManagerPanel extends HTMLElement {
     .alexa-rule-table{width:100%;border-collapse:collapse;margin:12px 0;table-layout:fixed}.alexa-rule-table th,.alexa-rule-table td{text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid var(--divider-color);overflow-wrap:anywhere}.alexa-rule-table th:first-child,.alexa-rule-table td:first-child{width:28%}.alexa-flow-table caption{text-align:left;font-weight:500;padding:12px 0 8px}.alexa-flow-table th:first-child,.alexa-flow-table td:first-child{width:40%}.alexa-flow-table td p{margin:0 0 8px}.alexa-flow-table td p:last-child{margin-bottom:0}.alexa-rule-results{overflow:visible}.alexa-rules-dialog>.alexa-rule-results{overflow:auto;overscroll-behavior:contain}.alexa-rule-search,.alexa-test-input-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:12px;margin:16px 0}.alexa-rule-search>.field,.alexa-test-input-row>.field{min-width:0;margin:0}.alexa-rule-search input,.alexa-test-input-row input,.alexa-rule-search>.ha-button,.alexa-test-input-row>.ha-button{height:48px;min-height:48px;box-sizing:border-box;margin:0}.alexa-rules-dialog{display:flex;flex-direction:column;max-height:calc(100dvh - 40px);overflow:hidden}.alexa-rules-dialog>.alexa-rule-results{flex:1 1 auto;min-height:0;max-height:none}.alexa-rules-dialog>:not(.alexa-rule-results){flex-shrink:0}.alexa-rules-dialog .dialog-title{display:flex;align-items:center;justify-content:space-between;gap:12px}.alexa-rules-dialog .dialog-title h2{margin:0}.alexa-confirm ha-checkbox{flex:0 0 auto}@media(max-width:600px){.alexa-rule-search,.alexa-test-input-row{grid-template-columns:minmax(0,1fr)}.alexa-rule-search>.ha-button,.alexa-test-input-row>.ha-button{justify-self:start}}
     .scanner-row.script-qr-row{grid-template-columns:auto minmax(0,1fr) auto}.script-qr-row .scanner-open{justify-content:center;overflow-wrap:anywhere}.script-qr-detail{overflow-wrap:anywhere}.script-qr-image{width:fit-content;max-width:100%;margin:12px auto;padding:24px;background:white;border-radius:8px}.script-qr-image canvas,.script-qr-image img{max-width:100%;height:auto}[data-script-qr-download]{text-decoration:none}[data-script-qr-download][hidden]{display:none}
     .product-source-example a{color:var(--primary-color);text-decoration:underline;text-underline-offset:2px}.product-source-example ha-icon{--mdc-icon-size:14px;vertical-align:middle;margin-inline-start:4px}.product-source-status.success{color:var(--success-color,#43a047)}.product-source-status.error{color:var(--error-color,#db4437)}.product-source-status[hidden]{display:none}.product-source-key{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.product-source-key input{flex:1 1 180px;min-width:0}.product-source-key .ha-button{margin:0;min-height:44px}.product-source-settings .field{min-width:0}.product-source-settings ha-select{width:100%;min-width:0}.product-source-settings .settings-inline-actions{flex-wrap:wrap}
+    .tv-guide-add{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:end}.tv-guide-add .field{margin:0}
+    .tv-guide-add:has([data-tv-source-choice]:not([hidden])){grid-template-columns:repeat(2,minmax(0,1fr)) auto}
+    .tv-guide-settings [hidden]{display:none}
+    .tv-guide-feed{margin-top:14px;padding:12px;border:1px solid var(--divider-color);border-radius:10px}.tv-guide-feed summary{cursor:pointer}
+    .tv-guide-feed form>fieldset,[data-tv-playback]>fieldset{border:0;margin:0;padding:0;min-width:0}
+    .tv-guide-visibility{display:flex;align-items:center;gap:8px;margin-top:12px}.tv-guide-visibility input{accent-color:var(--primary-color)}
+    .tv-guide-custom-edit{margin:10px 0}
+    .tv-guide-stations{margin:10px 0;max-height:340px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:4px}
+    .tv-guide-channel{display:flex;align-items:center;min-height:44px;gap:8px;padding:4px;cursor:pointer}.tv-guide-channel[hidden]{display:none}
+    .tv-guide-channel img{width:36px;height:24px;object-fit:contain}.tv-guide-channel small{display:block;color:var(--secondary-text-color)}
+    @media(max-width:640px){.tv-guide-settings .tv-guide-add{grid-template-columns:minmax(0,1fr)}}
     .alexa-card h3{display:flex;align-items:center;gap:10px}.alexa-card h3 ha-icon{color:var(--primary-color)}.alexa-card textarea{box-sizing:border-box;width:100%;max-width:100%;resize:vertical;font:inherit;line-height:1.5}.alexa-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.alexa-card .field,.alexa-card .setting-row{min-width:0}.alexa-card .field select{min-width:0;max-width:100%}.alexa-feedback{display:flex;align-items:flex-start;gap:10px;margin:14px 0 0;padding:12px;border-left:4px solid var(--success-color,#43a047);border-radius:7px;background:color-mix(in srgb,var(--success-color,#43a047) 10%,transparent);overflow-wrap:anywhere}.alexa-feedback ha-icon{flex:0 0 auto}.alexa-feedback.error{border-left-color:var(--error-color);background:color-mix(in srgb,var(--error-color) 10%,transparent)}.alexa-connection-status{display:flex;align-items:center;gap:10px;color:var(--secondary-text-color)}.alexa-connection-status.ready{color:var(--success-color,#43a047)}.alexa-status-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}.alexa-status-grid dt{color:var(--secondary-text-color)}.alexa-status-grid dd{margin:5px 0 0;overflow-wrap:anywhere}.alexa-speaking-help,.alexa-recent{margin-top:18px}.alexa-speaking-help summary,.alexa-recent summary{cursor:pointer;color:var(--primary-color)}.alexa-confirm{display:flex;gap:10px;align-items:flex-start;margin:16px 0}.alexa-import-preview{padding:16px;margin-top:15px;border:1px solid var(--divider-color);border-radius:9px}.alexa-preview-rows{max-height:360px;overflow:auto}.alexa-preview-row,.alexa-receipt{display:flex;gap:10px;padding:12px 0;border-bottom:1px solid var(--divider-color)}.alexa-preview-row>div,.alexa-receipt>div{display:flex;flex-direction:column;gap:5px;min-width:0;overflow-wrap:anywhere}.alexa-preview-row small,.alexa-receipt small{color:var(--secondary-text-color)}.alexa-receipt>ha-icon{color:var(--primary-color);flex:0 0 auto}.alexa-warning{color:var(--warning-color,#ffa600)}.alexa-card [hidden],.alexa-rules-dialog [hidden]{display:none!important}@media(max-width:600px){.alexa-grid,.alexa-status-grid{grid-template-columns:minmax(0,1fr)}.alexa-card .settings-inline-actions{align-items:stretch}.alexa-card .settings-inline-actions .ha-button{white-space:normal}}
     .notification-list-card{padding:0;overflow:hidden}.notification-list-toggle{display:flex;align-items:center;justify-content:space-between;gap:14px;width:100%;min-height:72px;padding:13px 16px;border:0;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.notification-list-toggle:hover{background:var(--secondary-background-color)}.notification-list-toggle>span{display:flex;flex-direction:column;gap:4px;min-width:0}.notification-list-toggle strong{font-size:17px}.notification-list-toggle small{color:var(--secondary-text-color)}.notification-list-toggle ha-icon{flex:0 0 auto;color:var(--secondary-text-color)}.notification-list-body[hidden]{display:none}.notification-list-body{padding:0 14px 14px;border-top:1px solid var(--divider-color)}.notification-list-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding-top:12px}.notification-assignment-heading{justify-content:space-between}.notification-assignment-identity{display:flex;align-items:center;gap:10px;min-width:0;cursor:pointer}.notification-assignment-identity>span{display:flex;flex-direction:column;min-width:0}.notification-assignment-identity small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.notification-settings-toggle{flex:0 0 auto}.notification-settings-toggle ha-icon{--mdc-icon-size:19px}
     @media(max-width:520px){.inventory-dialog-product-actions{align-items:stretch;flex-direction:column}.inventory-dialog-product-actions .ha-button{width:100%}.category-row.definition-row{grid-template-columns:auto minmax(0,1fr) auto}.category-row.definition-row>.category-symbol{grid-column:1;margin-left:10px}.category-row.definition-row>.category-open{grid-column:2;display:flex;min-width:0;flex-direction:column;align-items:flex-start;gap:4px;padding:10px 8px}.category-row.definition-row>.category-open strong,.category-row.definition-row>.category-open small{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.category-row.definition-row>.row-actions{grid-column:3;grid-row:1;padding-right:2px}.entity-history-add{grid-template-columns:1fr}.entity-history-add .ha-button{width:100%}.entity-history-row{grid-template-columns:44px minmax(0,1fr);align-items:start;padding:12px}.entity-history-details{grid-column:2;min-width:0}.entity-history-actions{grid-column:1/3;display:flex;flex-wrap:wrap;justify-content:flex-end;width:100%;padding-top:8px}.entity-history-actions .ha-button{flex:1 1 auto}.notification-profile-row{grid-template-columns:48px minmax(0,1fr);align-items:start;padding:10px 8px}.notification-profile-icon{margin-left:0}.notification-profile-main{min-width:0;padding:4px 10px}.notification-profile-main small,.notification-profile-main span{overflow-wrap:anywhere}.notification-profile-row>.row-actions{grid-column:1/3;justify-content:flex-end;width:100%;padding:4px 0 0}.category-page-actions{flex-direction:column}.category-page-actions .ha-button{width:100%}.category-specific-picker{grid-template-columns:minmax(0,1fr)}.inventory-detail-stats{grid-template-columns:1fr 1fr}.section-heading{flex-direction:column}.list-scope-card .section-heading,.dashboard-usage-card .section-heading{display:grid;grid-template-columns:minmax(0,1fr) 42px;align-items:start;width:100%}.list-scope-card .section-heading>div,.dashboard-usage-card .section-heading>div{min-width:0;text-align:left}.list-scope-card .section-heading>.icon-button,.dashboard-usage-card .section-heading>.icon-button{grid-column:2;grid-row:1;justify-self:end;margin:0}.section-heading .ha-button{width:100%}.category-rule-quick{grid-template-columns:1fr}.category-rule-quick .ha-button{width:100%}.content-header.with-action{display:block}.content-header.with-action>.ha-button,.content-header.with-action>.header-actions{width:100%;margin-top:14px}.header-actions .ha-button{width:100%}.category-product-page-header{grid-template-columns:auto minmax(0,1fr)}.category-product-page-header>.ha-button{grid-column:1/3;width:100%}.category-product-page-row{grid-template-columns:48px minmax(0,1fr)}.category-product-page-row>.ha-button{grid-column:2;justify-self:start}.dialog{padding:20px}.dialog-actions .ha-button{flex:1}.field-grid,.scanner-default-grid,.scanner-route-fields,.product-grid,.color-field,.product-dialog-top,.dynamic-category-field,.product-filters,.inventory-group-fields,.simulation-grid,.notification-automatic-grid{grid-template-columns:1fr}.active-target{align-items:flex-start;flex-wrap:wrap}.active-target .ha-button{width:100%}.scanner-row{grid-template-columns:auto minmax(0,1fr) auto}.scanner-state{grid-column:2}.scanner-row>.row-actions{grid-column:3;grid-row:1/3}.history-row{grid-template-columns:auto minmax(0,1fr)}.history-row>code{grid-column:2}.product-preview{grid-row:1;width:100%;height:150px}.dynamic-category-field .ha-button{width:100%;margin-bottom:0}.list-open{padding-left:12px}.row-actions{padding-right:2px}.item-check{width:46px}.product-image{width:48px;height:48px;margin-left:8px}.product-open{padding-left:10px}.category-row{grid-template-columns:minmax(0,1fr) auto}.category-row>.color-swatch{display:none}.category-row>.row-actions{grid-column:2}.dynamic-category-row{align-items:flex-start;flex-direction:column}.dynamic-category-row .ha-button{width:100%}.inventory-toolbar{grid-template-columns:1fr}.inventory-row{grid-template-columns:auto minmax(0,1fr) auto}.inventory-stock{grid-column:2;justify-content:start}.inventory-row>.row-actions{grid-column:3;grid-row:1/3}.inventory-image{width:44px;height:44px;margin-left:8px}.inventory-open{padding-left:8px}.category-order-row{grid-template-columns:34px 48px minmax(0,1fr) 76px}.category-order-row .category-symbol{width:38px;height:38px}.category-position-field input{width:68px}.category-order-arrows{grid-column:3/5;justify-content:flex-end;padding:0 6px 6px}.category-order-actions .ha-button{flex:1}.todo-due-fields{grid-template-columns:minmax(130px,1fr) minmax(90px,.65fr)}.todo-recurrence-fields{grid-template-columns:minmax(90px,1fr) minmax(110px,1fr)}}
