@@ -10,6 +10,8 @@ sequence:
       message: |-
         **Action:** {{ action | default('–', true) }}
         **Destination:** {{ player | default('–', true) }}
+        **Test:** {{ 'Yes' if test | default(false) else 'No' }}
+        **Mapped value:** {{ station_value | default('–', true) }}
         **Station:** {{ station_name | default('–', true) }} ({{ station_id | default('–', true) }})
         **Feed:** {{ feed_name | default('–', true) }} ({{ feed_id | default('–', true) }})
         **Programme:** {{ title | default('–', true) }}

@@ -60,10 +60,8 @@
   }
   function point(card, session) {
     const row = card.shadowRoot.elementFromPoint(session.x, session.y)?.closest("[data-item-id]");
-    const source = card._items.find(item => item.id === session.id);
-    const target = card._visibleItems().find(item => item.id === row?.dataset.itemId);
     session.target?.classList.remove("sort-before", "sort-after");
-    session.target = compatible(card, source, target) ? row : null;
+    session.target = row && session.canMove(session.id, row.dataset.itemId) ? row : null;
     if (session.target) {
       const box = row.getBoundingClientRect();
       session.after = session.y > box.top + box.height / 2;
@@ -81,28 +79,42 @@
     session.frame = requestAnimationFrame(() => tick(card, session));
   }
   function bind(card, root) {
+    bindGrips(card, root, {
+      listen: (grip, type, handler) => card._listen(grip, type, handler),
+      enabled: () => !card._busy && enabled(card),
+      canMove: (sourceId, targetId) => compatible(card, card._items.find(item => item.id === sourceId),
+        card._visibleItems().find(item => item.id === targetId)),
+      siblings: sourceId => {
+        const source = card._items.find(item => item.id === sourceId);
+        return card._visibleItems().filter(item => item.id === source?.id || compatible(card, source, item))
+          .map(item => item.id);
+      },
+      move: (source, target, after) => move(card, source, target, after),
+    });
+  }
+  function bindGrips(card, root, actions) {
+    const { listen, enabled: canSort, canMove, siblings, move: moveRow } = actions;
     root.querySelectorAll("[data-sort-grip]").forEach(grip => {
-      card._listen(grip, "click", event => { event.preventDefault(); event.stopPropagation(); });
-      card._listen(grip, "keydown", event => {
+      listen(grip, "click", event => { event.preventDefault(); event.stopPropagation(); });
+      listen(grip, "keydown", event => {
         if (event.key === "Escape") { cancel(card); event.preventDefault(); return; }
-        if (!["ArrowUp", "ArrowDown"].includes(event.key) || event.repeat || card._busy || !enabled(card)) return;
+        if (!["ArrowUp", "ArrowDown"].includes(event.key) || event.repeat || !canSort()) return;
         event.preventDefault(); event.stopPropagation();
-        const source = card._items.find(item => item.id === grip.dataset.sortGrip);
-        const siblings = card._visibleItems().filter(item => item.id === source?.id || compatible(card, source, item));
-        const index = siblings.findIndex(item => item.id === source?.id);
-        const target = siblings[index + (event.key === "ArrowUp" ? -1 : 1)];
-        if (source && target) move(card, source.id, target.id, event.key === "ArrowDown");
+        const source = grip.dataset.sortGrip, order = siblings(source);
+        const index = order.indexOf(source);
+        const target = order[index + (event.key === "ArrowUp" ? -1 : 1)];
+        if (index !== -1 && target) moveRow(source, target, event.key === "ArrowDown");
       });
-      card._listen(grip, "pointerdown", event => {
-        if (event.button !== 0 || !event.isPrimary || card._busy || !enabled(card)) return;
+      listen(grip, "pointerdown", event => {
+        if (event.button !== 0 || !event.isPrimary || !canSort()) return;
         event.preventDefault(); event.stopPropagation(); cancel(card);
         grip.focus({preventScroll:true});
         const row = grip.closest("[data-item-id]");
-        const session = {grip, row, id:grip.dataset.sortGrip, pointer:event.pointerId, x:event.clientX, y:event.clientY, startX:event.clientX, startY:event.clientY, scroll:scrollParent(row), active:false};
+        const session = {grip, row, canMove, id:grip.dataset.sortGrip, pointer:event.pointerId, x:event.clientX, y:event.clientY, startX:event.clientX, startY:event.clientY, scroll:scrollParent(row), active:false};
         sessions.set(card, session); grip.setPointerCapture(event.pointerId);
         session.frame = requestAnimationFrame(() => tick(card, session));
       });
-      card._listen(grip, "pointermove", event => {
+      listen(grip, "pointermove", event => {
         const session = sessions.get(card); if (!session || session.pointer !== event.pointerId) return;
         session.x = event.clientX; session.y = event.clientY;
         if (!session.active && Math.hypot(session.x-session.startX, session.y-session.startY) >= 6) {
@@ -110,15 +122,15 @@
         }
         if (session.active) { event.preventDefault(); point(card, session); }
       });
-      card._listen(grip, "pointerup", event => {
+      listen(grip, "pointerup", event => {
         const session = sessions.get(card); if (!session || session.pointer !== event.pointerId) return;
         const targetId = session.active && session.target?.dataset.itemId, after = session.after;
         cancel(card);
-        if (targetId) move(card, session.id, targetId, after);
+        if (targetId && canSort()) moveRow(session.id, targetId, after);
       });
-      for (const type of ["pointercancel", "lostpointercapture"]) card._listen(grip, type, () => cancel(card));
+      for (const type of ["pointercancel", "lostpointercapture"]) listen(grip, type, () => cancel(card));
     });
   }
   const styles = () => `.item.manual-sort:not(.with-image):not(.without-image){grid-template-columns:30px auto minmax(0,1fr)}.item.with-image.manual-sort{grid-template-columns:30px 38px 46px minmax(0,1fr) auto}.item.without-image.manual-sort{grid-template-columns:30px 38px minmax(0,1fr) auto}.item>.sort-grip{width:28px;min-height:44px;padding:0;border:0;background:transparent;color:var(--secondary-text-color);cursor:grab;touch-action:none;user-select:none}.sort-grip ha-icon{--mdc-icon-size:22px;pointer-events:none}.item.sort-dragging{opacity:.45}.item.sort-before{box-shadow:inset 0 3px var(--primary-color)}.item.sort-after{box-shadow:inset 0 -3px var(--primary-color)}.sort-grip:focus-visible{outline:2px solid var(--primary-color);border-radius:4px}`;
-  globalThis.HaListManagerItemSort = {enabled, compatible, move, bind, cancel, detach, styles};
+  globalThis.HaListManagerItemSort = {enabled, compatible, move, bind, bindGrips, cancel, detach, styles};
 })();

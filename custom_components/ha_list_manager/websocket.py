@@ -24,6 +24,13 @@ from .localization import (
     system_language,
     text as localized_text,
 )
+from .tv_playback import (
+    control_requests as tv_control_requests,
+    service_request as tv_service_request,
+    station_key as tv_station_key,
+    station_resolver as tv_station_resolver,
+    station_value as tv_station_value,
+)
 from .const import (
     DATABASE_SCHEMA_VERSION,
     DATA_WEBSOCKET_REGISTERED,
@@ -337,8 +344,11 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
                     websocket_watchlist_sync, websocket_watchlist_play,
                     websocket_watchlist_orders, websocket_watchlist_order_save):
         websocket_api.async_register_command(hass, handler)
-    for handler in (websocket_tv_guide_settings, websocket_tv_guide_save, websocket_tv_guide_custom, websocket_tv_guide_refresh,
-                    websocket_tv_guide_programme, websocket_tv_guide_search, websocket_tv_guide_playback_save, websocket_tv_guide_tune,
+    for handler in (websocket_tv_guide_settings, websocket_tv_guide_save, websocket_tv_guide_custom, websocket_tv_guide_remove_feed, websocket_tv_guide_refresh,
+                    websocket_tv_guide_programme, websocket_tv_guide_search, websocket_tv_guide_playback_save,
+                    websocket_tv_guide_playback_change, websocket_tv_guide_action_change,
+                    websocket_tv_guide_playback_test, websocket_tv_guide_tune,
+                    websocket_tv_remote_catalog, websocket_tv_remote_tune, websocket_tv_remote_control,
                     websocket_tv_guide_favorites, websocket_tv_guide_favorite_timeline, websocket_tv_guide_favorite):
         websocket_api.async_register_command(hass, handler)
     websocket_api.async_register_command(hass, websocket_tandoor_library_info)
@@ -542,7 +552,7 @@ async def websocket_subscribe(
     @callback
     def forward_event(event) -> None:
         data = event.as_dict().get("data", {})
-        if (data.get("label_filters") or data.get("watchlist_private")) and data.get("user_id") != connection.user.id:
+        if (data.get("label_filters") or data.get("watchlist_private") or data.get("tv_guide_favorites")) and data.get("user_id") != connection.user.id:
             return
         connection.send_message(websocket_api.event_message(msg["id"], event.as_dict()))
 
@@ -6087,6 +6097,84 @@ def _tv_guide_play_script(hass, user, settings):
     return None
 
 
+def _tv_guide_target_available(hass, user, target):
+    entity = target["entity"]
+    state = hass.states.get(entity)
+    return state is not None and getattr(state, "state", None) != "unavailable" and user.permissions.check_entity(entity, POLICY_CONTROL)
+
+
+async def _tv_guide_service(hass, connection, msg, request, *, failure=None):
+    domain, action, data = request
+    try:
+        await hass.services.async_call(domain, action, data, blocking=True, context=Context(user_id=connection.user.id))
+    except HomeAssistantError:
+        _send_error(connection, msg["id"], "play_failed", failure or watchlist.watchlist_error("play_failed"))
+        return False
+    return True
+
+
+async def _tv_guide_call(hass, connection, msg, request, *, failure=None):
+    if await _tv_guide_service(hass, connection, msg, request, failure=failure):
+        connection.send_result(msg["id"], {})
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/playback_change",
+    probatio.Required("kind"): probatio.In(("targets", "mappings")),
+    probatio.Optional("record_id", default=""): probatio.All(str, probatio.Length(max=64)),
+    probatio.Optional("record"): dict,
+})
+async def websocket_tv_guide_playback_change(hass, connection, msg):
+    try:
+        result = await _runtime(hass).tv_guide.change_playback(msg["kind"], msg["record_id"], msg.get("record"))
+    except ValueError as error:
+        code = {"pattern": "invalid_pattern", "name": "invalid_name", "limit": "limit"}.get(str(error), "invalid")
+        _send_error(connection, msg["id"], "invalid_input", localized_text(f"tvguide.playback_{code}"))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/action_change",
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Optional("action_id", default=""): probatio.All(str, probatio.Length(max=32)),
+    probatio.Optional("record"): dict,
+})
+async def websocket_tv_guide_action_change(hass, connection, msg):
+    try:
+        result = await _runtime(hass).tv_guide.change_remote_action(msg["target_id"], msg["action_id"], msg.get("record"))
+    except ValueError:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_invalid"))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/playback_test",
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("value"): probatio.All(str, probatio.Length(min=1, max=512)),
+    probatio.Required("station_name"): probatio.All(str, probatio.Length(min=1, max=160)),
+    probatio.Optional("feed_id", default=""): probatio.All(str, probatio.Length(max=64)),
+    probatio.Optional("station_id", default=""): probatio.All(str, probatio.Length(max=256)),
+})
+async def websocket_tv_guide_playback_test(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    target = guide.playback_settings()["targets"].get(msg["target_id"])
+    if not target or not _tv_guide_target_available(hass, connection.user, target):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_unavailable"))
+        return
+    value = msg["value"].strip()
+    if not value or any(ord(char) < 32 for char in value):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_invalid"))
+        return
+    variables = {"action": "tune", "player": target["name"], "test": True,
+                 **{key: msg.get(key, "") for key in ("station_name", "station_id", "feed_id")}}
+    await _tv_guide_call(hass, connection, msg, tv_service_request(target, value, variables))
+
+
 @localized_command({
     probatio.Required("type"): f"{DOMAIN}/tv_guide/tune",
     probatio.Required("player"): probatio.All(str, probatio.Length(min=1, max=100)),
@@ -6098,8 +6186,12 @@ def _tv_guide_play_script(hass, user, settings):
 async def websocket_tv_guide_tune(hass, connection, msg):
     guide = _runtime(hass).tv_guide
     settings = guide.playback_settings()
-    script = _tv_guide_play_script(hass, connection.user, settings)
-    if not script or msg["player"] not in settings["players"]:
+    target = next((target for target in settings.get("targets", {}).values() if target["name"] == msg["player"]), None)
+    script = None if target else _tv_guide_play_script(hass, connection.user, settings)
+    if target and not _tv_guide_target_available(hass, connection.user, target):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_unavailable"))
+        return
+    if not target and (not script or msg["player"] not in settings["players"]):
         _send_error(connection, msg["id"], "invalid_input", watchlist.watchlist_error("play_script_missing"))
         return
     try:
@@ -6107,33 +6199,170 @@ async def websocket_tv_guide_tune(hass, connection, msg):
     except ValueError:
         _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.search_result_unavailable"))
         return
+    if target:
+        try:
+            value = tv_station_value(settings, target, msg["feed_id"], msg["station_id"], variables["station_name"])
+            request = tv_service_request(target, value, variables)
+        except ValueError:
+            _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_missing_value"))
+            return
+    else:
+        request = "script", "turn_on", {"entity_id": script, "variables": variables}
+    await _tv_guide_call(hass, connection, msg, request)
+
+
+def _tv_remote_controls(user, target):
+    permissions = user.permissions
+    requests = tv_control_requests(target)
+    if not requests:
+        return {}
+    allowed = {
+        command: entity if permissions.check_entity(entity, POLICY_READ) else ""
+        for command, (_, _, data) in requests.items()
+        if permissions.check_entity(entity := data["entity_id"], POLICY_CONTROL)
+    }
+    power = target.get("power", {})
+    status = power.get("status") or power.get("entity")
+    return {
+        "power_status": status if status and permissions.check_entity(status, POLICY_READ) else "",
+        "power": {command: allowed[command] for command in ("on", "off") if command in allowed},
+        "actions": [
+            {"id": action["id"], "name": action["name"], "kind": action["kind"], "icon": action["icon"],
+             "entity": allowed[action["id"]]}
+            for action in target.get("actions", ()) if action["id"] in allowed
+        ],
+    }
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_remote/catalog"})
+async def websocket_tv_remote_catalog(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    settings = guide.playback_settings()
+    user = connection.user
+    channels = guide.remote_channels()
+    targets = []
+    stations_by_mapping = {}
+    visible = set()
+    for identifier, target in settings["targets"].items():
+        if not user.permissions.check_entity(target["entity"], POLICY_CONTROL):
+            continue
+        mapping = target["mapping"]
+        if mapping not in stations_by_mapping:
+            resolve = tv_station_resolver(settings, target)
+            stations = {}
+            station_keys = {}
+            for index, row in enumerate(channels):
+                value = resolve(row["feed"], row["id"], row["name"])
+                if value:
+                    key = tv_station_key(row["name"]), value
+                    station_keys[row["feed"], row["id"]] = key
+                    if key not in stations or (not channels[stations[key]].get("logo") and row.get("logo")):
+                        stations[key] = index
+            stations_by_mapping[mapping] = (list(stations.values()), stations, station_keys)
+        indices, representatives, station_keys = stations_by_mapping[mapping]
+        visible.update(indices)
+        marker = guide.remote_last_requested(identifier)
+        if marker and (key := station_keys.get((marker["feed"], marker["station"]))) is not None:
+            row = channels[representatives[key]]
+            marker = {"feed": row["feed"], "station": row["id"]}
+        targets.append({"id": identifier, "name": target["name"], "stations": indices, "entity": target["entity"],
+                        "available": _tv_guide_target_available(hass, user, target),
+                        **({"last_requested": marker} if marker else {}),
+                        **_tv_remote_controls(user, target)})
+    connection.send_result(msg["id"], {"targets": targets, "stations": {str(index): channels[index] for index in visible}})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_remote/tune",
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("station_id"): probatio.All(str, probatio.Length(min=1, max=256)),
+})
+async def websocket_tv_remote_tune(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    settings = guide.playback_settings()
+    target = settings["targets"].get(msg["target_id"])
+    if not target or not _tv_guide_target_available(hass, connection.user, target):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_unavailable"))
+        return
     try:
-        await hass.services.async_call("script", "turn_on", {"entity_id": script, "variables": variables},
-                                       blocking=True, context=Context(user_id=connection.user.id))
-    except HomeAssistantError:
-        _send_error(connection, msg["id"], "play_failed", watchlist.watchlist_error("play_failed"))
+        variables = guide.remote_tune_payload(target["name"], msg["feed_id"], msg["station_id"])
+    except ValueError:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvremote.station_unavailable"))
+        return
+    value = tv_station_value(settings, target, msg["feed_id"], msg["station_id"], variables["station_name"])
+    if not value:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_missing_value"))
+        return
+    sequence = next(guide.remote_tune_requests)
+    if not await _tv_guide_service(hass, connection, msg, tv_service_request(target, value, variables)):
+        return
+    try:
+        await guide.record_remote_tune(msg["target_id"], target["entity"], msg["feed_id"], msg["station_id"], sequence)
+    except (OSError, HomeAssistantError):
+        _LOGGER.exception("Could not save the requested TV station")
+        _send_error(connection, msg["id"], "save_failed", localized_text("tvremote.station_save_failed"))
         return
     connection.send_result(msg["id"], {})
 
 
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_remote/control",
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("command"): probatio.All(str, probatio.Length(min=1, max=32)),
+})
+async def websocket_tv_remote_control(hass, connection, msg):
+    target = _runtime(hass).tv_guide.playback_settings()["targets"].get(msg["target_id"])
+    user = connection.user
+    request = None
+    if target and user.permissions.check_entity(target["entity"], POLICY_CONTROL):
+        request = tv_control_requests(target).get(msg["command"])
+    entity = request[2]["entity_id"] if request else None
+    if not entity or not _tv_guide_target_available(hass, user, {"entity": entity}):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvremote.control_unavailable"))
+        return
+    await _tv_guide_call(hass, connection, msg, request, failure=localized_text("tvremote.control_failed"))
+
+
 @websocket_api.require_admin
 @localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/save",
-                    probatio.Required("feeds"): dict,
-                    probatio.Optional("hidden"): probatio.All([str], probatio.Length(max=150))})
+                    probatio.Optional("feeds"): dict,
+                    probatio.Optional("hidden"): probatio.All([str], probatio.Length(max=150)),
+                    probatio.Optional("refresh_time"): str,
+                    probatio.Optional("station_order"): probatio.All([
+                        probatio.All([probatio.All(str, probatio.Length(min=1, max=256))],
+                                     probatio.Length(min=2, max=2)),
+                    ], probatio.Length(max=150_000))})
 async def websocket_tv_guide_save(hass, connection, msg):
-    feeds = msg["feeds"]
-    if len(feeds) > 150 or any(
+    feeds = msg.get("feeds")
+    if feeds is None and ("station_order" not in msg or "hidden" in msg or "refresh_time" in msg):
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    if feeds is not None and (len(feeds) > 150 or any(
         not isinstance(feed, str) or not isinstance(channels, list) or len(channels) > 1000
         or any(not isinstance(channel, str) or not 0 < len(channel) <= 256 for channel in channels)
         for feed, channels in feeds.items()
-    ):
+    )):
         _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
         return
     try:
-        settings = await _runtime(hass).tv_guide.configure(feeds, hidden=msg.get("hidden"))
+        settings = await _runtime(hass).tv_guide.configure(
+            feeds, hidden=msg.get("hidden"), station_order=msg.get("station_order"),
+            refresh_time=msg.get("refresh_time"),
+        )
     except ValueError:
         _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
         return
+    connection.send_result(msg["id"], settings)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/remove_feed",
+    probatio.Required("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+})
+async def websocket_tv_guide_remove_feed(hass, connection, msg):
+    settings = await _runtime(hass).tv_guide.configure(None, remove_feed=msg["feed_id"])
     connection.send_result(msg["id"], settings)
 
 
@@ -6179,8 +6408,11 @@ async def websocket_tv_guide_programme(hass, connection, msg):
         _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
         return
     settings = guide.playback_settings()
-    players = settings["players"] if _tv_guide_play_script(hass, connection.user, settings) else []
-    programme = await hass.async_add_executor_job(guide.programme, day)
+    targets = {target["name"]: target for target in settings.get("targets", {}).values()}
+    players = [name for name, target in targets.items() if _tv_guide_target_available(hass, connection.user, target)]
+    if _tv_guide_play_script(hass, connection.user, settings):
+        players.extend(name for name in settings["players"] if name not in targets)
+    programme = await hass.async_add_executor_job(guide.programme, day, connection.user.id)
     connection.send_result(msg["id"], {**programme, "players": players})
 
 
@@ -6202,7 +6434,7 @@ async def websocket_tv_guide_search(hass, connection, msg):
     guide = _runtime(hass).tv_guide
     result = await hass.async_add_executor_job(
         guide.search, query, msg["include_descriptions"], msg.get("offset"), msg["include_past"],
-        msg.get("as_of"), msg.get("before")
+        msg.get("as_of"), msg.get("before"), connection.user.id
     )
     connection.send_result(msg["id"], result)
 
@@ -6243,4 +6475,10 @@ async def websocket_tv_guide_favorite(hass, connection, msg):
     user_id = connection.user.id
     favorite = (await guide.set_favorite(user_id, title, msg["favorite"], msg["series"])
                 if "favorite" in msg else guide.is_favorite(user_id, title, msg["series"]))
-    connection.send_result(msg["id"], {"favorite": favorite})
+    result = {"favorite": favorite}
+    if "favorite" in msg:
+        result["favorite_rules"] = guide.favorite_rules(user_id)
+        hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED, {
+            "tv_guide_favorites": True, "user_id": user_id, "favorite_rules": result["favorite_rules"],
+        })
+    connection.send_result(msg["id"], result)

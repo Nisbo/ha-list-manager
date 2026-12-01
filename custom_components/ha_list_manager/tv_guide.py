@@ -7,6 +7,7 @@ import gzip
 from heapq import nsmallest
 from ipaddress import ip_address
 from io import BytesIO
+from itertools import count
 import json
 import logging
 import re
@@ -22,6 +23,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, EVENT_TV_GUIDE_CHANGED
+from .tv_playback import clean_controls, clean_mapping, clean_target
 
 _CATALOG_URL = "https://www.open-epg.com/app/epgfetch.php"
 _FEED_URL = "https://www.open-epg.com/files/"
@@ -59,9 +61,9 @@ def _feed_url(value):
     return url, url.port or (443 if url.scheme == "https" else 80)
 
 
-def _latest_slot(now):
-    slot = datetime.combine(now.date(), _REFRESH_TIME, _PROVIDER_ZONE)
-    return slot if slot <= now else slot - timedelta(days=1)
+def _latest_slot(now, refresh_time=_REFRESH_TIME):
+    slot = datetime.combine(now.date(), refresh_time, now.tzinfo)
+    return slot if slot.timestamp() <= now.timestamp() else slot - timedelta(days=1)
 
 
 def _text(element, name, limit):
@@ -222,11 +224,20 @@ class TvGuide:
         self.hass = hass
         self.entry = entry
         self.store = Store(hass, 1, f"{DOMAIN}.tv_guide")
+        self.order_store = Store(hass, 1, f"{DOMAIN}.tv_guide_order")
+        self.playback_store = Store(hass, 1, f"{DOMAIN}.tv_guide_playback")
+        self.station_order = None
+        self.playback_config = {"targets": {}, "mappings": {}}
+        self.remote_tune_requests = count(1)
+        self.remote_tune_sequences = {}
         self.favorite_store = Store(hass, 1, f"{DOMAIN}.tv_guide_favorites")
         self.records = {}
         self.favorites = {}
         self.favorite_lock = asyncio.Lock()
         self.lock = asyncio.Lock()
+        self.order_lock = asyncio.Lock()
+        self.playback_lock = asyncio.Lock()
+        self.schedule_changed = asyncio.Event()
         self.task = None
         self.requests = set()
         self.stopped = False
@@ -234,6 +245,8 @@ class TvGuide:
 
     async def async_start(self):
         self.records = await self.store.async_load() or {}
+        self.station_order = (await self.order_store.async_load() or {}).get("station_order")
+        self.playback_config.update(await self.playback_store.async_load() or {})
         self.favorites = await self.favorite_store.async_load() or {}
         self.task = self.entry.async_create_background_task(self.hass, self._worker(), "HA List Manager TV programme")
 
@@ -254,25 +267,140 @@ class TvGuide:
         self.records = records
 
     def playback_settings(self):
-        return {"script": "", "players": [], **self.records.get("playback", {})}
+        return {"script": "", "players": [], **self.records.get("playback", {}),
+                "targets": self.playback_config["targets"], "mappings": self.playback_config["mappings"]}
+
+    def remote_last_requested(self, identifier):
+        return self.playback_config.get("last_requested", {}).get(identifier)
+
+    async def record_remote_tune(self, identifier, entity, feed, station, sequence):
+        async with self.playback_lock:
+            target = self.playback_config["targets"].get(identifier)
+            if not target or target["entity"] != entity or sequence <= self.remote_tune_sequences.get(identifier, 0):
+                return
+            self.remote_tune_sequences[identifier] = sequence
+            marker = {"feed": feed, "station": station}
+            if self.remote_last_requested(identifier) == marker:
+                return
+            markers = {**self.playback_config.get("last_requested", {}), identifier: marker}
+            playback = {**self.playback_config, "last_requested": markers}
+            await self.playback_store.async_save(playback)
+            self.playback_config = playback
+        self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED, {"tv_remote_tuned": True})
 
     async def save_playback(self, script, players):
         async with self.lock:
             await self._write(playback={"script": script, "players": players})
         self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED)
 
-    def tune_payload(self, player, feed, station_id, start, title):
+    async def change_playback(self, kind, identifier, record):
+        async with self.playback_lock:
+            playback = dict(self.playback_config)
+            collection = dict(playback[kind])
+            if identifier and identifier not in collection:
+                raise ValueError("id")
+            identifier = identifier or uuid4().hex
+            if record is None and identifier not in collection:
+                raise ValueError("id")
+            if record is None:
+                del collection[identifier]
+                if kind == "mappings":
+                    playback["targets"] = {
+                        key: {**target, "mapping": ""} if target["mapping"] == identifier else target
+                        for key, target in playback["targets"].items()
+                    }
+            else:
+                if kind == "targets":
+                    previous = collection.get(identifier, {})
+                    # A dashboard with a cached editor can still save the older target fields.
+                    controls = {key: previous[key] for key in ("power", "actions") if key in previous}
+                    clean = clean_target({**controls, **record}, playback["mappings"])
+                else:
+                    clean = clean_mapping(record)
+                if any(key != identifier and item["name"].casefold() == clean["name"].casefold()
+                       for key, item in collection.items()):
+                    raise ValueError("name")
+                if len(collection) >= 50 and identifier not in collection:
+                    raise ValueError("limit")
+                collection[identifier] = clean
+            playback[kind] = collection
+            target_changed = kind == "targets" and (
+                record is None or collection[identifier]["entity"] != self.playback_config["targets"].get(identifier, {}).get("entity")
+            )
+            if target_changed and identifier in playback.get("last_requested", {}):
+                playback["last_requested"] = {key: value for key, value in playback["last_requested"].items() if key != identifier}
+            await self.playback_store.async_save(playback)
+            self.playback_config = playback
+            if target_changed:
+                if record is None:
+                    self.remote_tune_sequences.pop(identifier, None)
+                else:
+                    self.remote_tune_sequences[identifier] = next(self.remote_tune_requests)
+        self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED)
+        return {"id": identifier, "playback": self.playback_settings()}
+
+    async def change_remote_action(self, target_id, action_id, record):
+        async with self.playback_lock:
+            targets = self.playback_config["targets"]
+            if target_id not in targets:
+                raise ValueError("target")
+            target = targets[target_id]
+            actions = list(target.get("actions", ()))
+            if action_id:
+                index = next((index for index, action in enumerate(actions) if action["id"] == action_id), None)
+                if index is None:
+                    raise ValueError("action")
+                if record is None:
+                    del actions[index]
+                else:
+                    actions[index] = {**record, "id": action_id}
+            elif record is not None:
+                actions.append({**record, "id": ""})
+            else:
+                raise ValueError("action")
+            controls = clean_controls({"actions": actions})
+            target = dict(target)
+            target.pop("actions", None)
+            target.update(controls)
+            playback = {**self.playback_config, "targets": {**targets, target_id: target}}
+            await self.playback_store.async_save(playback)
+            self.playback_config = playback
+        self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED)
+        saved = controls.get("actions", [])
+        return {"actions": saved, "id": action_id or saved[-1]["id"]}
+
+    def _tune_station(self, player, feed, station_id):
         records = self.records
         if station_id not in self._visible_feeds(records).get(feed, ()):
             raise ValueError("Station no longer selected")
         snapshot = records.get("snapshots", {}).get(feed, {})
         station = next((row for row in snapshot.get("channels", ()) if row["id"] == station_id), None)
-        programme = next((row for row in snapshot.get("programmes", {}).get(station_id, ())
-                          if row["start"] == start and row["title"] == title), None)
-        if not station or not programme:
+        if not station:
             raise ValueError("Programme no longer available")
-        feed_name = records.get("custom_feeds", {}).get(feed, {}).get("name") or next(
+        return {
+            "action": "tune", "player": player, "station_id": station_id, "station_name": station["name"],
+            "feed_id": feed, "feed_name": self._feed_name(records, feed),
+        }, snapshot.get("programmes", {}).get(station_id, ())
+
+    @staticmethod
+    def _feed_name(records, feed):
+        return records.get("custom_feeds", {}).get(feed, {}).get("name") or next(
             (row["name"] for row in records.get("catalog", _CATALOG_FALLBACK) if row["id"] == feed), feed)
+
+    def tune_payload(self, player, feed, station_id, start, title):
+        payload, programmes = self._tune_station(player, feed, station_id)
+        programme = next((row for row in programmes if row["start"] == start and row["title"] == title), None)
+        if not programme:
+            raise ValueError("Programme no longer available")
+        return {**payload, **self._tune_programme(programme)}
+
+    def remote_tune_payload(self, player, feed, station_id):
+        payload, programmes = self._tune_station(player, feed, station_id)
+        now = datetime.now(UTC).timestamp()
+        programme = next((row for row in programmes if row["start"] <= now < row["end"]), None)
+        return {**payload, **(self._tune_programme(programme) if programme else {"is_live": False})}
+
+    def _tune_programme(self, programme):
         zone = ZoneInfo(self.hass.config.time_zone)
         now = datetime.now(UTC).timestamp()
         if now < programme["start"]:
@@ -282,8 +410,6 @@ class TvGuide:
         else:
             airing_status = "past"
         return {
-            "action": "tune", "player": player,
-            "station_id": station_id, "station_name": station["name"], "feed_id": feed, "feed_name": feed_name,
             "title": programme["title"], "subtitle": programme.get("subtitle"), "episode": programme.get("episode"),
             "start": datetime.fromtimestamp(programme["start"], zone).isoformat(),
             "end": datetime.fromtimestamp(programme["end"], zone).isoformat(),
@@ -338,6 +464,7 @@ class TvGuide:
         await self._write(catalog=feeds, catalog_at=today.isoformat())
 
     def settings(self):
+        """Return source configuration for the administrator-only settings commands."""
         feeds = self.records.get("feeds", {})
         snapshots = self.records.get("snapshots", {})
         custom = self.records.get("custom_feeds", {})
@@ -346,9 +473,12 @@ class TvGuide:
             "home_country": getattr(self.hass.config, "country", None),
             "playback": self.playback_settings(),
             "catalog": self.records.get("catalog", _CATALOG_FALLBACK),
+            "refresh_time": self.refresh_time.isoformat(timespec="minutes"),
+            "station_order": self._station_order(feeds, self._saved_station_order(self.records)),
             "feeds": [
                 {"id": identifier, "selected": selected, "hidden": identifier in hidden,
-                 **({"custom": True, "name": custom[identifier]["name"], "country": custom[identifier]["country"]}
+                 **({"custom": True, "name": custom[identifier]["name"], "country": custom[identifier]["country"],
+                     "url": custom[identifier]["url"]}
                     if identifier in custom else {}),
                  **{key: snapshots.get(identifier, {}).get(key) for key in ("channels", "checked_at", "start", "end", "failed")}}
                 for identifier, selected in feeds.items()
@@ -366,14 +496,50 @@ class TvGuide:
                 self.requests.discard(task)
         return self.settings()
 
-    async def configure(self, feeds, refresh=False, hidden=None):
+    @staticmethod
+    def _station_order(feeds, order):
+        selected = dict.fromkeys((feed, channel) for feed, channels in feeds.items() for channel in channels)
+        ordered = dict.fromkeys(pair for pair in map(tuple, order) if pair in selected)
+        return list(ordered | selected)
+
+    def _saved_station_order(self, records):
+        # Older installations keep their order in the EPG cache until the next save.
+        return records.get("station_order", ()) if self.station_order is None else self.station_order
+
+    async def _save_station_order(self, order):
+        await self.order_store.async_save({"station_order": order})
+        self.station_order = order
+
+    @property
+    def refresh_time(self):
+        return time.fromisoformat(self.records.get("refresh_time", _REFRESH_TIME.isoformat()))
+
+    def _refresh_slot(self):
+        zone = ZoneInfo(self.hass.config.time_zone)
+        return _latest_slot(datetime.now(zone), self.refresh_time)
+
+    async def configure(self, feeds, refresh=False, hidden=None, station_order=None, refresh_time=None, *, remove_feed=None):
+        if refresh_time is not None and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", refresh_time):
+            raise ValueError("Invalid TV guide refresh time")
         if self.stopped:
             return self.settings()
         task = asyncio.current_task()
         self.requests.add(task)
         try:
+            if feeds is None and station_order is not None:
+                async with self.order_lock:
+                    existing = self.records.get("feeds", {})
+                    order = self._station_order(existing, station_order)
+                    if order != self._station_order(existing, self._saved_station_order(self.records)):
+                        await self._save_station_order(order)
+                        self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED)
+                return self.settings()
             async with self.lock:
                 existing = self.records.get("feeds", {})
+                if remove_feed is not None:
+                    if remove_feed not in existing:
+                        return self.settings()
+                    feeds = {identifier: selected for identifier, selected in existing.items() if identifier != remove_feed}
                 old_hidden = set(self.records.get("hidden_feeds", ()))
                 custom = self.records.get("custom_feeds", {})
                 if feeds is not None:
@@ -383,6 +549,7 @@ class TvGuide:
                     feeds = {identifier: list(dict.fromkeys(channels)) for identifier, channels in feeds.items()}
                     if hidden is not None and not set(hidden) <= feeds.keys():
                         raise ValueError("Unknown hidden TV feed")
+                    schedule_changed = refresh_time is not None and time.fromisoformat(refresh_time) != self.refresh_time
                     snapshots = {}
                     for identifier, snapshot in self.records.get("snapshots", {}).items():
                         if identifier not in feeds:
@@ -396,18 +563,26 @@ class TvGuide:
                             "programmes": {channel: rows for channel, rows in snapshot.get("programmes", {}).items()
                                            if channel in wanted},
                         }
-                    await self._write(feeds=feeds, snapshots=snapshots,
-                                      hidden_feeds=sorted((old_hidden if hidden is None else set(hidden)) & feeds.keys()),
-                                      custom_feeds={key: value for key, value in custom.items() if key in feeds})
+                    async with self.order_lock:
+                        saved_order = self._saved_station_order(self.records)
+                        order = self._station_order(feeds, saved_order if station_order is None else station_order)
+                        await self._write(feeds=feeds, snapshots=snapshots,
+                                          hidden_feeds=sorted((old_hidden if hidden is None else set(hidden)) & feeds.keys()),
+                                          custom_feeds={key: value for key, value in custom.items() if key in feeds},
+                                          **({"refresh_time": refresh_time} if schedule_changed else {}))
+                        if schedule_changed:
+                            self.schedule_changed.set()
+                        if station_order is not None or (saved_order and list(map(tuple, saved_order)) != order):
+                            await self._save_station_order(order)
                     if self.custom_payload and self.custom_payload[0] not in feeds:
                         self.custom_payload = None
-                current_slot = _latest_slot(datetime.now(_PROVIDER_ZONE)).date().isoformat()
+                current_slot = self._refresh_slot().date().isoformat()
                 for identifier, channels in self.records.get("feeds", {}).items():
                     if identifier in self.records.get("hidden_feeds", ()):
                         continue
                     snapshot = self.records.get("snapshots", {}).get(identifier, {})
                     newly_visible = identifier in old_hidden and (
-                        snapshot.get("failed") or snapshot.get("slot") != current_slot
+                        snapshot.get("failed") or (snapshot.get("slot") or "") < current_slot
                         or set(snapshot.get("selected", ())) != set(channels)
                     )
                     if refresh or (feeds is not None and
@@ -442,7 +617,7 @@ class TvGuide:
                 _feed_url(url)
                 cached_payload = None
                 if previous is None or url != previous["url"] or identifier not in snapshots:
-                    slot = _latest_slot(datetime.now(_PROVIDER_ZONE)).date().isoformat()
+                    slot = self._refresh_slot().date().isoformat()
                     try:
                         payload = await self._download(url, _MAX_DOWNLOAD, custom=True)
                         snapshot = await self.hass.async_add_executor_job(parse_xmltv, payload, set(selected), url)
@@ -463,7 +638,7 @@ class TvGuide:
     async def _refresh(self, identifier, channels, slot=None, *, reuse_payload=False):
         snapshots = self.records.get("snapshots", {})
         old = snapshots.get(identifier, {})
-        slot = slot or _latest_slot(datetime.now(_PROVIDER_ZONE)).date().isoformat()
+        slot = slot or self._refresh_slot().date().isoformat()
         custom = self.records.get("custom_feeds", {}).get(identifier)
         try:
             if custom:
@@ -491,20 +666,25 @@ class TvGuide:
 
     async def _worker(self):
         while True:
-            now = datetime.now(_PROVIDER_ZONE)
-            slot = _latest_slot(now)
-            key = slot.date().isoformat()
             async with self.lock:
+                self.schedule_changed.clear()
+                slot = self._refresh_slot()
+                key = slot.date().isoformat()
                 for identifier, channels in self.records.get("feeds", {}).items():
                     if identifier in self.records.get("hidden_feeds", ()):
                         continue
-                    if self.records.get("snapshots", {}).get(identifier, {}).get("slot") != key:
+                    recorded = self.records.get("snapshots", {}).get(identifier, {}).get("slot") or ""
+                    if recorded < key:
                         try:
                             await self._refresh(identifier, channels, key)
                         except OSError:
                             _LOGGER.exception("Could not save TV guide feed %s", identifier)
             next_slot = slot + timedelta(days=1)
-            await asyncio.sleep(max(0, next_slot.timestamp() - datetime.now(UTC).timestamp()))
+            try:
+                await asyncio.wait_for(self.schedule_changed.wait(),
+                                       timeout=max(0, next_slot.timestamp() - datetime.now(UTC).timestamp()))
+            except TimeoutError:
+                pass
 
     @staticmethod
     def _visible_feeds(records):
@@ -525,6 +705,15 @@ class TvGuide:
         entry = self.favorites.get(user_id, {}).get(_favorite_key(title))
         return isinstance(entry, dict) if series else entry is not None
 
+    def favorite_rules(self, user_id):
+        return {key: isinstance(entry, dict) for key, entry in self.favorites.get(user_id, {}).items()}
+
+    @staticmethod
+    def _programme_for_user(programme, user_id):
+        if user_id is None:
+            return programme
+        return {**programme, "favorite_key": _favorite_key(_favorite_title(programme))}
+
     async def set_favorite(self, user_id, title, favorite, series=False):
         key = _favorite_key(title)
         async with self.favorite_lock:
@@ -544,7 +733,7 @@ class TvGuide:
 
     def _favorite_broadcasts(self, entries, since):
         for programme, feed, channel in self._selected_programmes(self.records):
-            if programme["start"] < since:
+            if programme["end"] <= since:
                 continue
             key = _favorite_key(_favorite_title(programme))
             keys = [key] if key in entries else []
@@ -609,7 +798,7 @@ class TvGuide:
                 last = max(last, datetime.fromtimestamp(snapshot["end"] - 1, zone).date())
         return first, last
 
-    def search(self, query, include_descriptions, offset=None, include_past=False, as_of=None, before=None):
+    def search(self, query, include_descriptions, offset=None, include_past=False, as_of=None, before=None, user_id=None):
         """Search a single local snapshot without contacting the feed provider."""
         terms = query.casefold().split()
         if as_of is None:
@@ -639,28 +828,38 @@ class TvGuide:
             start = min(offset, len(rows))
             end = min(start + _SEARCH_PAGE_SIZE, len(rows))
         return {"results": [
-            self._programme_hit(programme, feed, station, zone)
+            self._programme_hit(self._programme_for_user(programme, user_id), feed, station, zone)
             for programme, feed, station in rows[start:end]
         ], "offset": start, "next_offset": end if end < len(rows) else None,
-            "previous_before": start or None, "as_of": as_of}
+            "previous_before": start or None, "as_of": as_of, "favorite_rules": self.favorite_rules(user_id)}
 
-    def programme(self, day):
+    def _ordered_channels(self, records, snapshots):
+        feeds = self._visible_feeds(records)
+        channels = {(feed, channel["id"]): channel for feed in feeds
+                    for channel in snapshots.get(feed, {}).get("channels", [])}
+        for feed, channel_id in self._station_order(feeds, self._saved_station_order(records)):
+            channel = channels.get((feed, channel_id))
+            if channel is not None:
+                yield feed, channel
+
+    def remote_channels(self):
+        records = self.records
+        return [{**channel, "feed": feed, "source": self._feed_name(records, feed)}
+                for feed, channel in self._ordered_channels(records, records.get("snapshots", {}))]
+
+    def programme(self, day, user_id=None):
         zone = ZoneInfo(self.hass.config.time_zone)
         start = int(datetime.combine(day, time.min, zone).timestamp())
         end = int(datetime.combine(day + timedelta(days=1), time.min, zone).timestamp())
         records = self.records
         snapshots = records.get("snapshots", {})
-        stations = []
         feeds = self._visible_feeds(records)
-        for identifier, selected in feeds.items():
-            snapshot = snapshots.get(identifier, {})
-            channels = {channel["id"]: channel for channel in snapshot.get("channels", [])}
-            for channel_id in selected:
-                if channel_id in channels:
-                    stations.append({**channels[channel_id], "feed": identifier,
-                                     "programmes": [row for row in snapshot.get("programmes", {}).get(channel_id, [])
-                                                    if row["start"] < end and row["end"] > start]})
+        stations = [{**channel, "feed": feed,
+                                 "programmes": [self._programme_for_user(row, user_id)
+                                                for row in snapshots[feed].get("programmes", {}).get(channel["id"], [])
+                                                if row["start"] < end and row["end"] > start]}
+                    for feed, channel in self._ordered_channels(records, snapshots)]
         first, last = self._day_range(records, datetime.now(zone).date(), zone)
         return {"stations": stations, "start": start, "end": end,
                 "first_day": first.isoformat(), "last_day": last.isoformat(),
-                "configured": bool(feeds), "selected": any(feeds.values())}
+                "configured": bool(feeds), "selected": any(feeds.values()), "favorite_rules": self.favorite_rules(user_id)}

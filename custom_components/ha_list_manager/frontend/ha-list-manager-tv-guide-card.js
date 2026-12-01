@@ -81,8 +81,10 @@ const ELEMENT = "ha-list-manager-tv-guide-card";
 const API = "ha_list_manager";
 const ICON = "mdi:television-guide";
 const WATCHLIST_CARD = "ha-list-manager-watchlist-card";
+const FAVORITE_RGB = [234, 181, 74];
 const DEFAULTS = { collapsible: true, start_collapsed: false, show_expand: true, icon_expand: true,
-  hide_header_in_panel_and_fullscreen: false, title_icon: ICON, station_display: "logo_name", alternate_row_colors: true };
+  hide_header_in_panel_and_fullscreen: false, title_icon: ICON, station_display: "logo_name", alternate_row_colors: true,
+  highlight_favorites: true };
 const STATION_DISPLAYS = ["logo_name", "logo", "name"];
 const HOUR_WIDTHS = [112, 176, 264, 396, 594];
 const TEXT_SCALES = [0.875, 1, 1.125, 1.25, 1.5];
@@ -148,6 +150,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
           mode: "dropdown", options: STATION_DISPLAYS.map(value => ({ value, label: text(`station_${value}`) || value })),
         } } },
         { name: "alternate_row_colors", selector: { boolean: {} }, default: DEFAULTS.alternate_row_colors },
+        { name: "highlight_favorites", selector: { boolean: {} }, default: DEFAULTS.highlight_favorites },
+        { name: "favorite_color_rgb", selector: { color_rgb: {} }, default: FAVORITE_RGB },
         { name: "primetime_start", selector: { time: { no_second: true } } },
         { name: "primetime_end", selector: { time: { no_second: true } } },
         { name: "primetime_color_rgb", selector: { color_rgb: {} } },
@@ -168,20 +172,39 @@ class HaListManagerTvGuideCard extends HTMLElement {
 
   setConfig(config) {
     if (this.view === "evening" && config.primetime_start !== this.config.primetime_start) this.pendingJump = true;
+    const restoreCollapse = this.collapsed === undefined || config.title !== this.config.title
+      || Boolean(config.start_collapsed) !== this.config.start_collapsed;
     this.config = { ...DEFAULTS, ...config };
     this.toggleAttribute("data-hide-header", this.config.hide_header_in_panel_and_fullscreen === true);
     this.toggleAttribute("data-striped-rows", this.config.alternate_row_colors !== false);
-    if (!this.frame) this.collapsed = this.config.start_collapsed;
+    this.toggleAttribute("data-highlight-favorites", this.config.highlight_favorites !== false);
+    if (restoreCollapse) this.restoreCollapse();
     if (this.large && !this.config.icon_expand) this.setLarge(false, false);
     this._render();
   }
 
   set preview(active) { this.toggleAttribute("data-edit-preview", Boolean(active)); }
 
+  get collapseKey() {
+    return `${ELEMENT}:${this._hass?.user?.id || ""}:${location.pathname}:${this.config.title || ""}:collapsed`;
+  }
+
+  restoreCollapse() {
+    this.collapsed = Boolean(this.config.start_collapsed);
+    if (!this._hass) return;
+    try {
+      const saved = localStorage.getItem(this.collapseKey);
+      if (saved === "0" || saved === "1") this.collapsed = saved === "1";
+    } catch { /* Browser storage is optional. */ }
+  }
+
   set hass(hass) {
     const previous = this._hass;
     this._hass = hass;
+    const userChanged = !previous || previous.user?.id !== hass.user?.id;
+    if (userChanged) this.restoreCollapse();
     if (previous && (previous.connection !== hass.connection || previous.user?.id !== hass.user?.id)) {
+      this.favoriteRules = null;
       this.dialog?.close();
       this.searchDialog?.close();
       this.favoritesDialog?.close();
@@ -193,7 +216,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     if (this.isConnected && (previous?.connection !== hass.connection || previous?.user?.id !== hass.user?.id)) {
       this.data = null;
       this.start();
-    } else if (translated) this._render();
+    } else if (translated || userChanged) this._render();
   }
 
   connectedCallback() {
@@ -398,7 +421,11 @@ class HaListManagerTvGuideCard extends HTMLElement {
     globalThis.HaListManagerFrontendRefresh?.attach(this);
     this.day = this.day || this.today();
     try {
-      const unsubscribe = await this.connection?.subscribeMessage?.(() => this.load(), {
+      const unsubscribe = await this.connection?.subscribeMessage?.(event => {
+        if (token !== this.subscriptionToken) return;
+        if (event?.data?.tv_guide_favorites) this.updateFavoriteRules(event.data.favorite_rules);
+        else if (!event?.data?.tv_remote_tuned) void this.load();
+      }, {
         type: `${API}/subscribe`, event_type: `${API}_tv_guide_changed`,
       });
       if (this.isConnected && token === this.subscriptionToken) {
@@ -411,11 +438,13 @@ class HaListManagerTvGuideCard extends HTMLElement {
   async load(keepPosition = false) {
     const request = ++this.request;
     const day = this.day;
+    const favoriteRules = this.favoriteRules;
     this.error = "";
     try {
       const data = await this._hass.callWS({ type: `${API}/tv_guide/programme`, day,
         language: this._hass.locale?.language || this._hass.language || "en" });
       if (this.isConnected && request === this.request) {
+        if (this.favoriteRules === favoriteRules) this.updateFavoriteRules(data.favorite_rules);
         this.data = data;
         this.dataDay = day;
         this.players = data.players || [];
@@ -433,6 +462,14 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const minute = Math.floor(now / 60);
     const minuteChanged = this.clockMinute !== minute;
     this.clockMinute = minute;
+    if (this.searchDialog?.open && this.guideSearch?.timingUntil <= now) this.updateSearchTiming(now);
+    if (this.favoritesDialog?.open && this.guideFavorites?.timingUntil <= now) {
+      const state = this.guideFavorites;
+      if (this.updateGuideFavoritesTiming(state, now) && !state.request && !state.saving) {
+        state.timingUntil = Math.min(state.timingUntil, now + 30);
+        void this.loadGuideFavorites(state, false, true);
+      }
+    }
     if (minuteChanged && this.view !== "day") {
       const today = this.today();
       if (this.day !== today) {
@@ -517,6 +554,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const { action, view, station, show } = node.dataset;
     if (action === "collapse") {
       this.collapsed = !this.collapsed;
+      if (this._hass && !this.hasAttribute("data-edit-preview")) {
+        try { localStorage.setItem(this.collapseKey, this.collapsed ? "1" : "0"); }
+        catch { /* Browser storage is optional. */ }
+      }
       if (this.collapsed) this._render();
       else this.select("now", this.today());
     } else if (action === "fullscreen") {
@@ -768,10 +809,12 @@ class HaListManagerTvGuideCard extends HTMLElement {
       <div class="programme-heading-copy"><p class="meta">${escape(channel.name)} ·
         ${showDate ? `<span class="programme-airdate">${escape(airDate)}</span> · ` : ""}<span class="programme-airtime">${escape(this.range(programme))}</span></p>
       <div class="programme-title-row"><h3 id="tv-programme-title">${escape(programme.title)}</h3>
-        <button type="button" class="square programme-title-search" data-action="guide-search-title"
-          title="${t("search_broadcasts")}" aria-label="${t("search_broadcasts")}">${icon("mdi:magnify")}</button>
-        <button type="button" class="square programme-title-search" data-action="guide-favorite-toggle" disabled
-          title="${t("favorite_add")}" aria-label="${t("favorite_add")}" aria-pressed="false">${icon("mdi:star-outline")}</button>
+        <div class="programme-title-actions">
+          <button type="button" class="square programme-title-search" data-action="guide-search-title"
+            title="${t("search_broadcasts")}" aria-label="${t("search_broadcasts")}">${icon("mdi:magnify")}</button>
+          <button type="button" class="square programme-title-search" data-action="guide-favorite-toggle" disabled
+            title="${t("favorite_add")}" aria-label="${t("favorite_add")}" aria-pressed="false">${icon("mdi:star-outline")}</button>
+        </div>
       </div></div></div>
       <button type="button" data-action="watchlist-back" class="square" aria-label="${w("back")}" title="${w("back")}" hidden>${icon("mdi:arrow-left")}</button>
       <h3 id="tv-watchlist-page" tabindex="-1" hidden></h3>
@@ -907,9 +950,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
     try {
       const options = target ? [target] : state.favoriteOptions;
       await Promise.all(options.map(async option => {
-        const { favorite } = await this._hass.callWS({ type: `${API}/tv_guide/favorite`, language: this.language,
+        const { favorite, favorite_rules: rules } = await this._hass.callWS({ type: `${API}/tv_guide/favorite`, language: this.language,
           title: option.title, series: option.series, ...(target ? { favorite: !option.favorite } : {}) });
         option.favorite = favorite;
+        if (target && this.activeWatchlist(state)) this.updateFavoriteRules(rules);
       }));
       if (target && this.guideFavorites) this.guideFavorites.dirty = true;
     } catch (error) {
@@ -979,7 +1023,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     void this.loadGuideFavorites(state);
   }
 
-  async loadGuideFavorites(state, more = false) {
+  async loadGuideFavorites(state, more = false, keepPosition = false) {
     if (!state || (more && (state.request || state.saving || state.next === null))) return;
     const dialog = this.favoritesDialog;
     const status = dialog.querySelector(".guide-favorite-status");
@@ -988,7 +1032,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const request = state.request = {};
     const isCurrent = () => this.guideFavorites === state && dialog.open && state.request === request;
     moreButton.disabled = true;
-    status.textContent = this.t("loading");
+    if (!keepPosition) status.textContent = this.t("loading");
     try {
       const command = timeline ? "favorites_timeline" : "favorites";
       const page = more ? { offset: state.next, as_of: state.asOf } : {};
@@ -999,8 +1043,16 @@ class HaListManagerTvGuideCard extends HTMLElement {
       state.asOf = timeline ? response.as_of : null;
       const offset = more ? state.rows.length : 0;
       const rows = timeline ? response.results : response;
+      const top = dialog.scrollTop;
+      const focused = keepPosition && dialog.contains(this.shadowRoot.activeElement) ? this.shadowRoot.activeElement : null;
+      const focusedTitle = focused?.dataset.index != null ? state.rows[Number(focused.dataset.index)]?.title : null;
       state.rows = more ? state.rows.concat(rows) : rows;
       this.renderGuideFavorites(state, offset);
+      if (keepPosition) {
+        dialog.scrollTop = top;
+        const index = focusedTitle == null ? -1 : state.rows.findIndex(row => row.title === focusedTitle);
+        if (index >= 0) dialog.querySelector(`[data-action="${focused.dataset.action}"][data-index="${index}"]`)?.focus({ preventScroll: true });
+      }
       if (more && rows.length) {
         dialog.querySelector(`[data-action=guide-favorite-details][data-index="${offset}"]`)?.focus({ preventScroll: true });
       }
@@ -1029,14 +1081,14 @@ class HaListManagerTvGuideCard extends HTMLElement {
     results.insertAdjacentHTML("beforeend", state.rows.slice(offset).map(({ title, next }, position) => {
       const index = offset + position;
       const dayHeading = timeline && next && next.day !== state.rows[index - 1]?.next?.day
-        ? `<h4 class="guide-favorite-day">${next.day === today ? t("today") : escape(dayFormat.format(next.programme.start * 1000))}</h4>` : "";
-      return `${dayHeading}<article class="guide-favorite-card">
+        ? `<h4 class="guide-favorite-day" data-favorite-day>${next.day === today ? t("today") : escape(dayFormat.format(next.programme.start * 1000))}</h4>` : "";
+      return `${dayHeading}<article class="guide-favorite-card" data-favorite-row="${index}">
         <div class="guide-favorite-station">${next ? this.station(next.station) : ""}</div>
         ${next ? `<button type="button" class="guide-favorite-title" data-action="guide-favorite-details" data-index="${index}">
           <strong>${escape(next.programme.title)}</strong>
           ${timeline && next.programme.subtitle && next.programme.subtitle !== next.programme.title
             ? `<span>${escape(next.programme.subtitle)}</span>` : ""}
-          <small>${escape(timeline ? this.range(next.programme) : `${this.formatDate(next.programme.start)} · ${this.range(next.programme)}`)}</small>
+          <small>${escape(timeline ? this.range(next.programme) : `${this.formatDate(next.programme.start)} · ${this.range(next.programme)}`)}<span class="guide-favorite-timing"></span></small>
         </button>` : `<div class="guide-favorite-title"><strong>${escape(title)}</strong><small>${t("favorite_no_broadcast")}</small></div>`}
         <div class="guide-favorite-actions">
         <button type="button" class="square" data-action="guide-favorite-search" data-index="${index}"
@@ -1047,6 +1099,39 @@ class HaListManagerTvGuideCard extends HTMLElement {
           aria-label="${t("favorite_remove")}" title="${t("favorite_remove")}">${icon("mdi:star")}</button>
         </div></article>`;
     }).join(""));
+    this.updateGuideFavoritesTiming(state);
+  }
+
+  updateGuideFavoritesTiming(state, now = Date.now() / 1000) {
+    const timeline = state.view === "timeline";
+    const results = this.favoritesDialog.querySelector(".guide-favorites-results");
+    let heading, shown = 0, expired = false;
+    state.timingUntil = Infinity;
+    for (const element of results.children) {
+      if (element.hasAttribute("data-favorite-day")) {
+        heading = element;
+        heading.hidden = true;
+        continue;
+      }
+      const programme = state.rows[Number(element.dataset.favoriteRow)]?.next?.programme;
+      const ended = programme && programme.end <= now;
+      const live = programme && !ended && programme.start <= now;
+      if (programme && !ended) state.timingUntil = Math.min(state.timingUntil, live ? programme.end : programme.start);
+      if (ended && !timeline) expired = true;
+      element.hidden = Boolean(timeline && ended);
+      element.toggleAttribute("data-airing-now", Boolean(live));
+      const label = element.querySelector(".guide-favorite-timing");
+      if (label) label.textContent = live ? ` · ${this.t("search_live")}` : "";
+      if (!element.hidden) {
+        shown++;
+        if (heading) heading.hidden = false;
+      }
+    }
+    if (expired) state.timingUntil = Math.min(state.timingUntil, now + 1);
+    if (timeline && !shown && state.next === null) {
+      this.favoritesDialog.querySelector(".guide-favorite-status").textContent = this.t("favorites_timeline_empty");
+    }
+    return expired;
   }
 
   confirmFavoriteRemoval(title, trigger) {
@@ -1086,8 +1171,9 @@ class HaListManagerTvGuideCard extends HTMLElement {
       state.saving = true;
       node.disabled = true;
       try {
-        await this._hass.callWS({ type: `${API}/tv_guide/favorite`, language: this.language, title: row.title, favorite: false });
+        const { favorite_rules: rules } = await this._hass.callWS({ type: `${API}/tv_guide/favorite`, language: this.language, title: row.title, favorite: false });
         if (this.guideFavorites !== state || !this.favoritesDialog.open) return;
+        this.updateFavoriteRules(rules);
         const index = state.rows.indexOf(row);
         if (state.view === "timeline") {
           await this.loadGuideFavorites(state);
@@ -1168,6 +1254,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
       query: form.elements.query.value.trim(), include_descriptions: form.elements.include_descriptions.checked,
       include_past: true,
     };
+    if (direction === "current") delete fields.as_of;
     if (!fields.query) return;
 
     const status = this.searchDialog.querySelector(".guide-search-status");
@@ -1187,14 +1274,16 @@ class HaListManagerTvGuideCard extends HTMLElement {
       scroll.scrollTop = 0;
     }
     const request = state.request = {};
+    const favoriteRules = this.favoriteRules;
     const isCurrent = () => this.guideSearch === state && state.request === request && this.searchDialog.open;
     submit.disabled = moreButton.disabled = olderButton.disabled = true;
     status.textContent = this.t("search_pending");
     try {
       const response = await this._hass.callWS({ type: `${API}/tv_guide/search`, language: this.language, ...fields });
       if (!isCurrent()) return;
+      if (this.favoriteRules === favoriteRules) this.updateFavoriteRules(response.favorite_rules);
       const { as_of: asOf, offset, results: items } = response;
-      if (!direction) state.fields = { ...fields, as_of: asOf };
+      if (centered) state.fields = { ...fields, as_of: asOf };
       if (first || centered) {
         state.results.clear();
         results.replaceChildren();
@@ -1206,23 +1295,16 @@ class HaListManagerTvGuideCard extends HTMLElement {
       olderButton.hidden = state.previous == null;
       status.textContent = items.length || state.results.size ? "" : this.t("search_empty");
 
-      const current = centered ? items.findIndex(hit => hit.programme.end > asOf) : -1;
-      const index = older || (centered && current < 0) ? items.length - 1 : Math.max(0, current);
-      if (centered) {
-        state.anchor = items.length ? offset + index : null;
-        state.anchorLabel = current < 0 ? "search_jump_latest"
-          : items[current].programme.start <= asOf ? "search_jump_live" : "search_jump_next";
-      }
+      const index = older ? items.length - 1 : 0;
       // Absolute result indexes keep both action buttons bound to the same hit when prepending.
       const markup = items.map((hit, index) => {
         const resultIndex = offset + index;
         state.results.set(resultIndex, hit);
-        return this.searchResult(hit, resultIndex, hit.programme.start <= asOf && hit.programme.end > asOf,
-          resultIndex === state.anchor && state.anchorLabel !== "search_jump_latest");
+        return this.searchResult(hit, resultIndex);
       }).join("");
       results.insertAdjacentHTML(older ? "afterbegin" : "beforeend", markup);
-      this.updateSearchPositionButton();
-      const target = items.length && this.scrollToSearchResult(offset + index);
+      this.updateSearchTiming(Date.now() / 1000);
+      const target = items.length && this.scrollToSearchResult(centered ? state.anchor : offset + index);
       if (target && focusedPager) target.focus({ preventScroll: true });
       this.updateSearchPositionButton();
     } catch (error) {
@@ -1245,6 +1327,37 @@ class HaListManagerTvGuideCard extends HTMLElement {
     return target;
   }
 
+  updateSearchTiming(now) {
+    const state = this.guideSearch;
+    let first = Infinity;
+    let last = null;
+    state.timingUntil = Infinity;
+    for (const [index, { programme }] of state.results) {
+      if (programme.start > now) state.timingUntil = Math.min(state.timingUntil, programme.start);
+      if (programme.end > now) {
+        state.timingUntil = Math.min(state.timingUntil, programme.end);
+        first = Math.min(first, index);
+      }
+      last = Math.max(last ?? index, index);
+    }
+    state.anchor = first < Infinity ? first : state.next == null ? last : null;
+    const current = state.results.get(first)?.programme;
+    state.anchorLabel = current?.start <= now ? "search_jump_live"
+      : current || state.next != null ? "search_jump_next" : "search_jump_latest";
+    for (const button of this.searchDialog.querySelectorAll(".guide-search-details")) {
+      const index = Number(button.dataset.index);
+      const { programme } = state.results.get(index);
+      const anchor = index === first;
+      const live = programme.start <= now && now < programme.end;
+      button.closest(".guide-search-result").toggleAttribute("data-search-anchor", anchor);
+      if (anchor) button.setAttribute("aria-current", "true");
+      else button.removeAttribute("aria-current");
+      const timing = live ? this.t("search_live") : anchor ? this.t("search_next") : "";
+      button.querySelector(".guide-search-timing").textContent = timing ? ` · ${timing}` : "";
+    }
+    this.updateSearchPositionButton();
+  }
+
   updateSearchPositionButton() {
     const state = this.guideSearch;
     if (!state) return;
@@ -1253,7 +1366,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const anchor = state.anchor == null ? null : scroll.querySelector(`.guide-search-details[data-index="${state.anchor}"]`);
     const anchorAbove = anchor && anchor.closest(".guide-search-result").getBoundingClientRect().bottom
       <= scroll.getBoundingClientRect().top + 2;
-    button.hidden = !state.anchor && !anchorAbove;
+    button.hidden = !state.results.size;
     if (button.hidden) return;
     const atFirst = state.results.has(0) && (scroll.scrollHeight > scroll.clientHeight + 1
       ? scroll.scrollTop <= 2 : state.atFirst);
@@ -1268,15 +1381,14 @@ class HaListManagerTvGuideCard extends HTMLElement {
     if (text.textContent !== label) text.textContent = label;
   }
 
-  searchResult({ programme, station }, index, live, anchor) {
+  searchResult({ programme, station }, index) {
     const date = this.formatDate(programme.start);
-    const timing = live ? this.t("search_live") : anchor ? this.t("search_next") : "";
-    return `<article class="guide-search-result"${anchor ? " data-search-anchor" : ""}>
-      <button type="button" class="guide-search-details" data-action="guide-search-details" data-index="${index}"${anchor ? ' aria-current="true"' : ""}>
+    return `<article class="guide-search-result">
+      <button type="button" class="guide-search-details" data-action="guide-search-details" data-index="${index}">
         ${station.logo ? `<img src="${escape(station.logo)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : icon("mdi:television")}
-        <span><strong>${escape(programme.title)}</strong>
+        <span><strong>${escape(programme.title)}${this.favoriteStar(programme)}</strong>
           ${programme.subtitle ? `<span>${escape(programme.subtitle)}</span>` : ""}
-          <small>${escape(`${station.name} · ${date} · ${this.range(programme)}${timing ? ` · ${timing}` : ""}`)}</small></span>
+          <small>${escape(`${station.name} · ${date} · ${this.range(programme)}`)}<span class="guide-search-timing"></span></small></span>
       </button>
       <button type="button" data-action="guide-search-jump" data-index="${index}">${escape(this.t("show_in_programme"))}</button>
     </article>`;
@@ -1722,9 +1834,35 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const range = this.range(programme);
     const label = `${range} · ${programme.title}`;
     return `<button type="button" class="programme" data-station="${station}" data-show="${index}"
+        ${this.isMarkedFavorite(programme.favorite_key) ? "data-favorite-programme" : ""}
         data-start="${programme.start}" data-end="${programme.end}"
         title="${escape(label)}" ${geometry}>
-      <small>${escape(range)}</small><strong>${escape(programme.title)}</strong></button>`;
+      <small>${escape(range)}</small><strong>${escape(programme.title)}${this.favoriteStar(programme)}</strong></button>`;
+  }
+
+  isMarkedFavorite(key) {
+    const rules = this.favoriteRules;
+    if (!rules || !key) return false;
+    if (Object.hasOwn(rules, key)) return true;
+    const divider = key.indexOf(":");
+    return divider > 0 && Boolean(key.slice(divider + 1).trim()) && rules[key.slice(0, divider).trim()] === true;
+  }
+
+  updateFavoriteRules(rules) {
+    if (!rules) return;
+    this.favoriteRules = rules;
+    for (const star of this.shadowRoot.querySelectorAll("[data-favorite-key]")) {
+      const favorite = this.isMarkedFavorite(star.dataset.favoriteKey);
+      star.hidden = !favorite;
+      star.closest(".programme")?.toggleAttribute("data-favorite-programme", favorite);
+    }
+  }
+
+  favoriteStar(programme) {
+    const key = programme.favorite_key;
+    if (!key) return "";
+    return `<span class="programme-favorite-star" data-favorite-key="${escape(key)}" role="img"
+      aria-label="${escape(this.t("favorite_marker"))}"${this.isMarkedFavorite(key) ? "" : " hidden"}>★</span>`;
   }
 
   renderProgramme() {
@@ -1810,7 +1948,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const minDay = this.day < firstDay ? this.day : firstDay;
     const maxDay = this.day > lastDay ? this.day : lastDay;
     for (const [property, rgb] of [["--tv-header-accent", this.config.title_icon_color_rgb],
-      ["--tv-primetime-color", this.config.primetime_color_rgb]]) {
+      ["--tv-primetime-color", this.config.primetime_color_rgb],
+      ["--tv-favorite-color", this.config.favorite_color_rgb]]) {
       if (Array.isArray(rgb) && rgb.length === 3 && rgb.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
         this.frame.style.setProperty(property, `rgb(${rgb.join(", ")})`);
       } else this.frame.style.removeProperty(property);
@@ -1877,6 +2016,7 @@ const STYLE = `
     --tv-safe-left:max(env(safe-area-inset-left,0px),var(--safe-area-inset-left,0px));
     --tv-border:var(--divider-color);--tv-surface:var(--ha-card-background,var(--card-background-color,#1c1c1c));
     --tv-active:color-mix(in srgb,var(--tv-accent) 16%,var(--tv-surface));
+    --tv-favorite-yellow:rgb(${FAVORITE_RGB.join(", ")});
     --tv-highlight:color-mix(in srgb,var(--tv-accent) 23%,var(--tv-surface))}
   :host([data-large]:not([data-fullscreen])){position:fixed!important;
     inset:max(var(--tv-large-top,0px),var(--tv-safe-top)) max(var(--tv-large-right,0px),var(--tv-safe-right))
@@ -1957,13 +2097,22 @@ const STYLE = `
     background:repeating-linear-gradient(90deg,transparent 0 calc(var(--hour) - 1px),var(--hour-line) calc(var(--hour) - 1px) var(--hour)) var(--tv-row-surface,var(--tv-surface))}
   .programme{min-width:0;display:grid;align-content:center;gap:2px;text-align:start;padding:4px 7px;overflow:hidden;background:var(--tv-row-surface,var(--tv-surface))}
   .track .programme{position:absolute;top:3px;bottom:3px;border:0;border-inline-end:1px solid transparent;border-radius:6px;
-    background-color:color-mix(in srgb,var(--primary-text-color,#fff) 5%,var(--tv-row-surface,var(--tv-surface)));background-clip:padding-box}
+    --tv-programme-surface:color-mix(in srgb,var(--primary-text-color,#fff) 5%,var(--tv-row-surface,var(--tv-surface)));
+    background-color:var(--tv-programme-surface);background-clip:padding-box}
   .track .programme.live{background-color:var(--tv-active)}
+  :host([data-highlight-favorites]) .track .programme[data-favorite-programme]{
+    border:1px solid var(--tv-favorite-color,var(--tv-favorite-yellow))}
+  :host([data-highlight-favorites]) .track .programme[data-favorite-programme]:not(.live){
+    background-color:color-mix(in srgb,var(--tv-favorite-color,var(--tv-favorite-yellow)) 10%,var(--tv-programme-surface))}
   .track .programme:focus-visible{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--tv-accent) 55%,transparent)}
   @media (hover:hover) and (pointer:fine){
     .track .programme:hover{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--tv-accent) 55%,transparent)}
   }
   .programme strong,.programme small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .programme-favorite-star,
+  :is([data-action=guide-favorite-toggle],[data-action=guide-favorite-choice],[data-action=guide-favorite-remove]) ha-icon[icon="mdi:star"]{color:var(--tv-favorite-yellow)}
+  .programme-favorite-star{margin-inline-start:.15em;font-size:1.6em;line-height:0;pointer-events:none}
+  .programme-favorite-star[hidden]{display:none}
   .track .programme strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;line-height:1.15;overflow-wrap:anywhere}
   .programme strong{font-size:calc(.9rem * var(--tv-text-scale,1))}.programme small{font-size:calc(.74rem * var(--tv-text-scale,1))}.programme.live{background:var(--tv-active);border-color:var(--tv-accent)}
   dialog{width:min(560px,calc(100vw - 24px));max-height:80vh;color:inherit;background:var(--tv-surface);border:1px solid var(--tv-border);border-radius:14px;padding:0;font-size:calc(1rem * var(--tv-text-scale,1));overflow:auto;overscroll-behavior:contain}
@@ -1973,8 +2122,13 @@ const STYLE = `
   .programme-airdate,.programme-airtime{white-space:nowrap}
   .programme-title-row{display:flex;align-items:center;gap:6px}
   .programme-title-row h3{min-width:0}
-  .programme-title-search{width:34px;min-height:30px;border-radius:50%;border-color:transparent}
-  .programme-title-search ha-icon{--mdc-icon-size:18px}
+  .programme-title-actions{display:flex;align-items:center;flex:none}
+  .programme-title-search{width:34px;height:34px;min-height:34px;border-radius:50%;border-color:transparent}
+  .programme-title-search ha-icon{display:grid;place-items:center;width:18px;height:18px;--mdc-icon-size:18px}
+  .programme-title-search[data-action=guide-favorite-toggle][aria-pressed=true]{background:transparent}
+  @media (hover:hover) and (pointer:fine){
+    .programme-title-search[data-action=guide-favorite-toggle]:enabled:hover{background:var(--tv-active)}
+  }
   .programme-actions,.programme-actions>[data-action=guide-live]:not([hidden]),.guide-live-form>button{display:flex;align-items:center;gap:8px}
   .programme-actions{flex:none}
   .programme-actions>[data-action=guide-live]{justify-content:center;white-space:nowrap}
@@ -2033,7 +2187,7 @@ const STYLE = `
   }
   .guide-search-result{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;
     border:1px solid var(--tv-border);border-radius:10px;padding:6px}
-  .guide-search-result[data-search-anchor]{background:var(--tv-active);border-color:color-mix(in srgb,var(--tv-accent) 55%,transparent)}
+  .guide-search-result[data-search-anchor],.guide-favorite-card[data-airing-now]{background:var(--tv-active);border-color:color-mix(in srgb,var(--tv-accent) 55%,transparent)}
   .guide-search-details{display:grid;grid-template-columns:32px minmax(0,1fr);align-items:center;gap:8px;text-align:start;border:0}
   .guide-search-details img{width:32px;height:28px;object-fit:contain}
   .guide-search-details>span{display:grid;gap:2px;overflow-wrap:anywhere}
