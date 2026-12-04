@@ -86,7 +86,7 @@ function haListManagerPanelTextRequest(hass, message) {
   return hass.callWS(message.type?.startsWith("ha_list_manager/") ? { ...message, language: haListManagerPanelTextLanguage(hass) } : message);
 }
 
-const PANEL_VERSION = "1.1.0b9";
+const PANEL_VERSION = "1.1.0b10";
 const GROUP_PICKER_RESULT_LIMIT = 100;
 const API = "ha_list_manager";
 const ITEMS_EVENT = "ha_list_manager_items_changed";
@@ -3979,7 +3979,8 @@ class HaListManagerPanel extends HTMLElement {
       aria-labelledby="tv-tab-${id}" ${this._tvGuideTab === id ? "" : "hidden"}>`;
     const saveButton = `<button type="button" class="ha-button primary" data-tv-save aria-busy="${saving}"
       ${this._busy || !this._tvGuideDirty ? "disabled" : ""}>${saving ? t("saving") : this._escape(haListManagerPanelText("ui.save_settings", {}, this._hass))}</button>`;
-    const savedStatus = `<p class="lookup-status success" data-tv-save-status role="status" tabindex="-1"${this._tvGuideSaved ? "" : " hidden"}>
+    const savedCustomSource = this._tvGuideSaved === "source" && this._tvGuideSavedSource;
+    const savedStatus = `<p class="lookup-status success" data-tv-save-status role="status" tabindex="-1"${this._tvGuideSaved && !savedCustomSource ? "" : " hidden"}>
       ${t(this._tvGuideSaved === "source" ? "custom_saved" : "saved")}</p>`;
     const removeButton = `<button type="button" class="ha-button destructive" data-tv-remove ${this._busy ? "disabled" : ""}>${t("remove_feed")}</button>`;
     const customForm = (feed = null) => {
@@ -3997,6 +3998,7 @@ class HaListManagerPanel extends HTMLElement {
           <button type="submit" class="ha-button primary">${t(this._tvGuidePending === `source:${id}` ? "updating" : feed ? "custom_save" : "custom_add")}</button>
           ${feed ? removeButton : ""}
         </div>
+        ${feed ? `<p class="lookup-status success" role="status" data-tv-custom-saved ${savedCustomSource === id ? "" : "hidden"}>${t("custom_saved")}</p>` : ""}
       </fieldset></form>`;
     };
     const openEpgLink = '<a target="_blank" rel="noopener noreferrer" href="https://www.open-epg.com/app/epgguide.php">Open-EPG</a>';
@@ -4105,19 +4107,14 @@ class HaListManagerPanel extends HTMLElement {
   _renderTvTargetControls(draft, t) {
     const power = draft.power || {};
     const actions = this._tvExtraActions(draft.id) || [];
-    const options = (keys, selected, prefix) => keys.map(key =>
-      `<option value="${key}" ${key === selected ? "selected" : ""}>${t(prefix + (key || "none"))}</option>`).join("");
-    const picker = key => `<ha-entity-picker class="field" data-tv-power-entity="${key}"></ha-entity-picker>`;
     return `<details class="tv-guide-feed" data-tv-power-settings ${power.mode || draft.powerSettingsOpen ? "open" : ""}>
       <summary>${t("power_title")}</summary>
       <p class="field-help">${t("power_help")}</p>
       <label class="field"><span>${t("power_mode")}</span><select name="power_mode">
-        ${options(["", "entity", "scripts"], power.mode || "", "power_")}
+        ${["", "entity", "scripts"].map(mode =>
+          `<option value="${mode}" ${mode === (power.mode || "") ? "selected" : ""}>${t("power_" + (mode || "none"))}</option>`).join("")}
       </select></label>
-      ${power.mode === "entity" ? picker("entity") : ""}
-      ${power.mode === "scripts" ? `
-        ${picker("on")}${picker("off")}${picker("status")}
-        <p class="field-help">${t("power_status_help")}</p>` : ""}
+      <div data-tv-power-fields>${this._renderTvPowerFields(power, t)}</div>
     </details>
     <details class="tv-guide-feed" data-tv-extra-settings ${actions.length || draft.extraSettingsOpen ? "open" : ""}>
       <summary>${t("extra_title")}</summary>
@@ -4127,6 +4124,21 @@ class HaListManagerPanel extends HTMLElement {
         <ha-icon icon="mdi:plus"></ha-icon>${t("extra_add")}
       </button></div>
     </details>`;
+  }
+
+  _renderTvPowerFields(power, t) {
+    if (!power.mode) return "";
+    const picker = key => `<ha-entity-picker class="field" data-tv-power-entity="${key}"></ha-entity-picker>`;
+    return `${power.mode === "entity" ? picker("entity") : picker("on") + picker("off")}
+      ${picker("status")}<p class="field-help">${t("power_status_help")}</p>
+      <label class="field"><span>${t("power_startup")}</span><select name="power_startup">
+        ${["none", "ask", "auto"].map(mode =>
+          `<option value="${mode}" ${mode === (power.startup || "none") ? "selected" : ""}>${t("power_startup_" + mode)}</option>`).join("")}
+      </select><small>${t("power_startup_help")}</small></label>
+      <label class="field"><span>${t("power_start_delay")}</span>
+        <input type="number" name="power_start_delay" min="0" max="300" step="1" required value="${power.start_delay ?? 5}">
+        <small>${t("power_start_delay_help")}</small>
+      </label>`;
   }
 
   _renderTvExtraRows(actions) {
@@ -4523,8 +4535,74 @@ class HaListManagerPanel extends HTMLElement {
       event.preventDefault();
       if (this._busy) return;
       const record = readRecord();
-      if (record) void this._runTvGuideAction("playback", () => this._changeTvPlayback(kind, draft.id, record));
+      if (!record) return;
+      if (kind === "targets" && draft.id) void this._saveExistingTvTarget(form, draft, record);
+      else void this._runTvGuideAction("playback", () => this._changeTvPlayback(kind, draft.id, record)).then(() => {
+        if (kind === "targets" && this._tvGuideTab === "targets" && this._tvPlaybackSaved === kind) {
+          this.shadowRoot.querySelector("[data-tv-target-editor] [data-tv-config-status]")?.scrollIntoView({ block: "nearest", behavior: "instant" });
+        }
+      });
     });
+  }
+
+  async _saveExistingTvTarget(form, draft, record) {
+    const status = form.querySelector("[data-tv-config-status]");
+    const submit = form.querySelector("button[type=submit]");
+    const fields = [...form.querySelectorAll("input, select, ha-entity-picker, button")].filter(field => field !== submit && !field.disabled);
+    this._busy = true;
+    this._tvGuidePending = "playback";
+    this._error = "";
+    submit.setAttribute("aria-busy", "true");
+    status.textContent = haListManagerPanelText("ui.save_pending", {}, this._hass);
+    for (const field of fields) field.disabled = true;
+    try {
+      await this._tvGuideOrderSave;
+      await this._changeTvPlayback("targets", draft.id, record);
+      if (!form.isConnected) return;
+      const saved = this._tvPlaybackDrafts.targets;
+      // The form's listeners keep the draft and its power settings by reference.
+      const power = draft.power;
+      for (const key of Object.keys(power)) delete power[key];
+      Object.assign(power, saved.power || {});
+      Object.assign(draft, saved, { power });
+      this._setTvPlaybackDraft("targets", draft);
+      for (const key of ["name", "pattern", "source", "mapping"]) {
+        const input = form.elements.namedItem(key);
+        if (input) input.value = saved[key] || "";
+      }
+      this._updateTvExtraList(draft.id);
+      const testTarget = this.shadowRoot.querySelector("[data-tv-mapping-editor] select[name=test_target]");
+      const option = testTarget && [...testTarget.options].find(item => item.value === draft.id);
+      if (option) option.textContent = draft.name;
+      if (testTarget?.value === draft.id) {
+        const available = this._tvTestTargetAvailable(draft);
+        testTarget.nextElementSibling.textContent = this._tvPlaybackText(available ? "test_help" : "target_unavailable");
+        for (const button of this.shadowRoot.querySelectorAll("[data-tv-test-station]")) {
+          if (available) button.removeAttribute("aria-haspopup");
+          else button.setAttribute("aria-haspopup", "dialog");
+        }
+      }
+      status.textContent = this._tvPlaybackText("live_saved");
+    } catch (error) {
+      status.classList.remove("success");
+      status.classList.add("error");
+      status.textContent = this._formatError(error);
+      if (!form.isConnected) this._error = status.textContent;
+    } finally {
+      this._busy = false;
+      this._tvGuidePending = null;
+      submit.removeAttribute("aria-busy");
+      for (const field of fields) if (field.isConnected) field.disabled = false;
+      const add = form.querySelector("[data-tv-extra-add]");
+      if (add) add.disabled = (this._tvExtraActions(draft.id)?.length || 0) >= 12;
+      if (!form.isConnected) this._render();
+      else requestAnimationFrame(() => {
+        const button = submit.getBoundingClientRect();
+        if (submit.isConnected && button.bottom > 0 && button.top < window.innerHeight && button.height) {
+          status.scrollIntoView({ block: "nearest", behavior: "instant" });
+        }
+      });
+    }
   }
 
   _bindTvTargets() {
@@ -4570,7 +4648,10 @@ class HaListManagerPanel extends HTMLElement {
       this._setTvPlaybackDraft("targets", draft);
       this._tvPlaybackEditsFor("targets").set(draft.id, draft);
       this._tvPlaybackSaved = "";
-      form.querySelector("[data-tv-config-status]").textContent = "";
+      const status = form.querySelector("[data-tv-config-status]");
+      status.classList.remove("error");
+      status.classList.add("success");
+      status.textContent = "";
     };
     picker.addEventListener("value-changed", event => {
       draft.entity = event.detail?.value || "";
@@ -4602,43 +4683,52 @@ class HaListManagerPanel extends HTMLElement {
 
   _bindTvTargetControls(form, draft, keep) {
     const powerMode = form.elements.namedItem("power_mode");
+    const fields = form.querySelector("[data-tv-power-fields]");
     const powerDomains = ["switch", "media_player", "remote", "input_boolean"];
-    const required = [];
-    const setupPicker = (picker, record, key, domains, label, isRequired = true) => {
-      picker.hass = this._hass;
-      picker.includeDomains = domains;
-      picker.label = label;
-      picker.value = record[key] || "";
-      picker.disabled = this._busy;
-      if (isRequired) required.push([picker, record, key]);
-      picker.addEventListener("value-changed", event => {
-        record[key] = event.detail?.value || "";
-        keep();
-      });
-    };
     const power = draft.power ??= {};
-    for (const picker of form.querySelectorAll("[data-tv-power-entity]")) {
-      const key = picker.dataset.tvPowerEntity;
-      const domains = key === "entity" ? powerDomains : key === "status" ? [...powerDomains, "binary_sensor", "light"] : ["script"];
-      setupPicker(picker, power, key, domains, this._tvPlaybackText("power_" + key), key !== "status");
-    }
-    const rerender = selector => {
-      keep();
-      this._render();
-      this.shadowRoot.querySelector(selector)?.focus({ preventScroll: true });
+    const bindFields = () => {
+      for (const picker of fields.querySelectorAll("[data-tv-power-entity]")) {
+        const key = picker.dataset.tvPowerEntity;
+        picker.hass = this._hass;
+        picker.includeDomains = key === "entity" ? powerDomains : key === "status" ? [...powerDomains, "binary_sensor", "light"] : ["script"];
+        picker.label = this._tvPlaybackText("power_" + key);
+        picker.value = power[key] || "";
+        picker.disabled = this._busy;
+        picker.addEventListener("value-changed", event => {
+          power[key] = event.detail?.value || "";
+          keep();
+        });
+      }
     };
+    bindFields();
     powerMode.addEventListener("change", () => {
       power.mode = powerMode.value;
       draft.powerSettingsOpen = true;
-      rerender("[name=power_mode]");
+      fields.innerHTML = this._renderTvPowerFields(power, key => this._escape(this._tvPlaybackText(key)));
+      bindFields();
+      keep();
+    });
+    fields.addEventListener("change", ({ target }) => {
+      if (target.name === "power_startup") { power.startup = target.value; keep(); }
+    });
+    fields.addEventListener("input", ({ target }) => {
+      if (target.name === "power_start_delay" && target.validity.valid) { power.start_delay = target.valueAsNumber; keep(); }
     });
     this._bindTvExtraList(form, draft, keep);
     return () => {
-      const missing = required.find(([, record, key]) => !record[key]);
+      const missing = [...fields.querySelectorAll("[data-tv-power-entity]:not([data-tv-power-entity=status])")]
+        .find(picker => !power[picker.dataset.tvPowerEntity]);
       if (missing) {
-        missing[0].closest("details").open = true;
-        missing[0].focus?.();
+        missing.closest("details").open = true;
+        missing.focus?.();
         form.querySelector("[data-tv-config-status]").textContent = this._tvPlaybackText("choose_target_entity");
+        return null;
+      }
+      if (power.mode === "scripts" && (power.startup || "none") !== "none" && !power.status) {
+        const status = form.querySelector("[data-tv-power-entity=status]");
+        status.closest("details").open = true;
+        status.focus?.();
+        form.querySelector("[data-tv-config-status]").textContent = this._tvPlaybackText("power_startup_need_status");
         return null;
       }
       return power;
@@ -5005,19 +5095,29 @@ class HaListManagerPanel extends HTMLElement {
       this._tvGuideHidden.has(feed.id) !== Boolean(feed.hidden) || changedSelection(feed, this._tvGuideDraft[feed.id]));
   }
 
-  _runTvGuideAction(action, work) {
+  async _runTvGuideAction(action, work, sourceButton) {
     if (this._busy) return;
     if (action !== "playback") this._tvGuideSaved = false;
-    return this._runDialogAction(async () => {
+    await this._runDialogAction(async () => {
       this._tvGuidePending = action;
       try {
-        this._render();
+        if (sourceButton) {
+          const sources = sourceButton.closest("[data-tv-tab-panel]");
+          sourceButton.setAttribute("aria-busy", "true");
+          sources.querySelectorAll("button, input, select").forEach(control => { control.disabled = true; });
+        } else this._render();
         await this._tvGuideOrderSave;
         await work();
       } finally {
         this._tvGuidePending = null;
       }
     });
+    if (sourceButton && this._activeSection === "tv_guide" && this._tvGuideTab === "sources" && this._tvGuideSaved) {
+      const status = this.shadowRoot.querySelector(":is([data-tv-custom-saved],[data-tv-save-status]):not([hidden])");
+      requestAnimationFrame(() => {
+        if (status?.isConnected && !status.closest("[hidden]")) status.scrollIntoView({ block: "nearest", behavior: "instant" });
+      });
+    }
   }
 
   _scriptOptions(selected) {
@@ -5221,7 +5321,7 @@ class HaListManagerPanel extends HTMLElement {
     };
     country.addEventListener("change", fillFeeds);
     fillFeeds();
-    const save = action => {
+    const save = (action, sourceButton) => {
       if (action === "save" && !refreshTime.reportValidity()) return;
       return this._runTvGuideAction(action, async () => {
         this._applyTvGuide(await haListManagerPanelTextRequest(this._hass, {
@@ -5230,7 +5330,7 @@ class HaListManagerPanel extends HTMLElement {
           } : {}),
         }));
         this._tvGuideSaved = action === "save";
-      });
+      }, sourceButton);
     };
     root.querySelector("[data-tv-add]").addEventListener("click", () => {
       if (this._busy || !feed.value || !refreshTime.reportValidity()) return;
@@ -5238,7 +5338,7 @@ class HaListManagerPanel extends HTMLElement {
       this._tvGuideOpen.add(feed.value);
       void save("save");
     });
-    saveButton.addEventListener("click", () => void save("save"));
+    saveButton.addEventListener("click", () => void save("save", saveButton));
     root.querySelector("[data-tv-refresh]").addEventListener("click", () => void save("refresh"));
     for (const details of root.querySelectorAll("[data-tv-custom-section]")) {
       const id = details.dataset.tvCustomSection;
@@ -5247,7 +5347,12 @@ class HaListManagerPanel extends HTMLElement {
         else this._tvGuideCustomOpen.delete(id);
       });
       const form = details.querySelector("form");
-      form.addEventListener("input", () => this._tvGuideCustomDrafts.set(id, Object.fromEntries(new FormData(form))));
+      form.addEventListener("input", () => {
+        this._tvGuideCustomDrafts.set(id, Object.fromEntries(new FormData(form)));
+        const status = form.querySelector("[data-tv-custom-saved]");
+        if (status) status.hidden = true;
+        if (this._tvGuideSavedSource === id) this._tvGuideSaved = false;
+      });
       form.addEventListener("submit", event => {
         event.preventDefault();
         if (this._busy) return;
@@ -5262,10 +5367,12 @@ class HaListManagerPanel extends HTMLElement {
           const added = data.feeds.find(feed => !existing.has(feed.id));
           this._applyTvGuide(data, true);
           this._tvGuideCustomDrafts.delete(id);
-          this._tvGuideCustomOpen.delete(id);
+          if (id) this._tvGuideCustomOpen.add(id);
+          else this._tvGuideCustomOpen.delete(id);
           if (added) this._tvGuideOpen.add(added.id);
           this._tvGuideSaved = "source";
-        });
+          this._tvGuideSavedSource = id;
+        }, id ? event.submitter || form.querySelector('[type="submit"]') : undefined);
       });
     }
     const markDirty = () => {

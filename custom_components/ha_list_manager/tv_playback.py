@@ -71,6 +71,8 @@ def clean_controls(record):
     mode = power.get("mode", "")
     if mode == "entity":
         result["power"] = {"mode": mode, "entity": _entity(power, "entity", POWER_DOMAINS)}
+        if status := _entity(power, "status", POWER_DOMAINS | {"binary_sensor", "light"}, False):
+            result["power"]["status"] = status
     elif mode == "scripts":
         result["power"] = {
             "mode": mode, "on": _entity(power, "on", {"script"}), "off": _entity(power, "off", {"script"}),
@@ -78,6 +80,15 @@ def clean_controls(record):
         }
     elif mode:
         raise ValueError("power")
+    startup = power.get("startup", "none")
+    delay = power.get("start_delay", 5)
+    if startup not in ("none", "ask", "auto") or type(delay) is not int or not 0 <= delay <= 300:
+        raise ValueError("power")
+    if mode:
+        if startup != "none" and not (result["power"].get("status") or result["power"].get("entity")):
+            raise ValueError("power")
+        if startup != "none" or delay != 5:
+            result["power"].update(startup=startup, start_delay=delay)
 
     actions = record.get("actions", [])
     if not isinstance(actions, list) or len(actions) > MAX_ACTIONS:

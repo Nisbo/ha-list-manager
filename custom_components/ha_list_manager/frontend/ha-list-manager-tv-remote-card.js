@@ -1,4 +1,5 @@
 import "./ha-list-manager-frontend-refresh.js";
+import "./ha-list-manager-tv-startup.js";
 
 // Text is loaded and formatted by Home Assistant from translations/*.json.
 function haListManagerTvRemoteCardTextLocale(hass = null) {
@@ -134,6 +135,7 @@ class HaListManagerTvRemoteCard extends HTMLElement {
     this.shadowRoot.addEventListener("click", event => this.handleClick(event));
     this.shadowRoot.addEventListener("change", event => {
       if (!event.target.matches("[data-target]")) return;
+      this.pending?.controller?.abort();
       this.selected = event.target.value;
       this.notice = null;
       this._render();
@@ -203,6 +205,7 @@ class HaListManagerTvRemoteCard extends HTMLElement {
     const previous = this.config;
     this.config = { ...DEFAULTS, ...config };
     if (previous.target !== this.config.target || previous.target_mode !== this.config.target_mode) {
+      this.pending?.controller?.abort();
       this.selected = this.notice = null;
     }
     if (this.collapsed === undefined || previous.start_collapsed !== this.config.start_collapsed
@@ -234,13 +237,17 @@ class HaListManagerTvRemoteCard extends HTMLElement {
     this._hass = this.constructor.editorHass = hass;
     const contextChanged = !previous || previous.connection !== hass.connection || previous.user?.id !== hass.user?.id;
     if (contextChanged) {
+      this.pending?.controller?.abort();
       this.restoreCollapse();
       this.selected = this.pending = this.notice = null;
       this.catalog = EMPTY;
       this.loadError = "";
       if (this.isConnected) this.start();
-    } else if (this.catalog.targets.some(target =>
-      available(previous.states?.[target.entity]) !== available(hass.states?.[target.entity]))) {
+    } else if (this.catalog.targets.some(target => {
+      const online = available(hass.states?.[target.entity]);
+      return available(previous.states?.[target.entity]) !== online ||
+        (!online && powerState(previous, target.power_status) !== powerState(hass, target.power_status));
+    })) {
       void this.load();
     }
     const target = this.target;
@@ -259,6 +266,7 @@ class HaListManagerTvRemoteCard extends HTMLElement {
   }
 
   t(key, values) { return haListManagerTvRemoteCardText(`tv_remote.${key}`, values, this._hass); }
+  startupText(key, values) { return haListManagerTvRemoteCardText(`tv_guide.startup_${key}`, values, this._hass); }
 
   connectedCallback() {
     if (!this.frame) {
@@ -281,6 +289,7 @@ class HaListManagerTvRemoteCard extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this.pending?.controller?.abort();
     this.stop();
     this.pending = this._nativeTranslationState = null;
     globalThis.HaListManagerFrontendRefresh?.detach(this);
@@ -317,6 +326,7 @@ class HaListManagerTvRemoteCard extends HTMLElement {
     try {
       const data = await getCatalog(this._hass, revision);
       if (this.loadToken !== token) return;
+      if (this.pending?.controller && !data.targets.some(target => target.id === this.pending.target)) this.pending.controller.abort();
       this.catalog = data;
       this.loadError = "";
     } catch (error) {
@@ -328,6 +338,8 @@ class HaListManagerTvRemoteCard extends HTMLElement {
 
   get target() {
     const { targets } = this.catalog;
+    const pending = this.pending?.controller && targets.find(target => target.id === this.pending.target);
+    if (pending) return pending;
     const named = targets.find(target => target.id === this.config.target)
       || targets.find(target => target.name === this.config.target);
     if (this.config.target_mode === "fixed") return named;
@@ -346,6 +358,7 @@ class HaListManagerTvRemoteCard extends HTMLElement {
     const button = event.target.closest("button");
     if (!button || button.disabled || button.hidden) return;
     if (button.hasAttribute("data-collapse")) {
+      this.pending?.controller?.abort();
       this.collapsed = !this.collapsed;
       try { if (!this.isPreview) localStorage.setItem(this.collapseKey, this.collapsed ? "1" : "0"); }
       catch {
@@ -356,32 +369,52 @@ class HaListManagerTvRemoteCard extends HTMLElement {
       return;
     }
     if (button.hasAttribute("data-retry")) { void this.load(); return; }
+    if (button.hasAttribute("data-startup-accept")) { this.pending?.accept?.(); return; }
+    if (button.hasAttribute("data-startup-cancel")) { this.pending?.controller?.abort(); return; }
     const target = this.target;
     if (!target || this.pending || this.isPreview) return;
     const command = button.dataset.control;
     const key = Number(button.dataset.station);
     const station = !command && target.available && target.stations.includes(key) && this.catalog.stations[key];
     if (!command && !station) return;
-    const pending = this.pending = { target: target.id, feed: station?.feed, station: station?.id, command };
+    const controller = station ? new AbortController() : null;
+    const pending = this.pending = { target: target.id, feed: station?.feed, station: station?.id, command, controller };
     this.notice = { target: target.id, message: station ? this.t("sending", { name: station.name }) : this.t("control_sending") };
     this.syncControls();
     try {
-      await this._hass.callWS({
+      const request = {
         type: `${API}/tv_remote/${command ? "control" : "tune"}`, target_id: target.id,
         ...(command ? { command } : { feed_id: station.feed, station_id: station.id }),
         language: language(this._hass),
-      });
+      };
+      if (station) {
+        await globalThis.HaListManagerTvStartup(
+          phase => this._hass.callWS({ ...request, startup: phase || "check" }),
+          (phase, { accept, seconds } = {}) => {
+            pending.accept = accept;
+            pending.startup = phase !== "sending";
+            this.notice = { target: target.id, message: pending.startup
+              ? this.startupText(phase, { target: target.name, seconds }) : this.t("sending", { name: station.name }) };
+            this.syncControls();
+          }, controller.signal,
+        );
+        controller.signal.throwIfAborted();
+      } else await this._hass.callWS(request);
       if (this.pending !== pending) return;
       if (station) void this.load(Symbol());
       this.notice = { target: target.id, message: station ? this.t("sent", { name: station.name }) : this.t("control_sent") };
     } catch (error) {
       if (this.pending !== pending) return;
-      this.notice = { target: target.id, error: true, message: error?.message || this.t(command ? "control_failed" : "tune_failed") };
-      void this.load();
+      if (controller?.signal.aborted) this.notice = { target: target.id, message: this.startupText("cancelled") };
+      else {
+        this.notice = { target: target.id, error: true, message: error?.message || this.t(command ? "control_failed" : "tune_failed") };
+        void this.load();
+      }
     } finally {
       if (this.pending === pending) {
         this.pending = null;
-        this.syncControls();
+        if (this.target?.id === pending.target) this.syncControls();
+        else this._render();
       }
     }
   }
@@ -469,12 +502,21 @@ class HaListManagerTvRemoteCard extends HTMLElement {
       setState(button, "aria-disabled", pending ? "true" : "");
     }
     if (keyboardFocus && focus.hidden) powerGroup?.querySelector("button:not([hidden]):enabled")?.focus({ preventScroll: true });
+    const startup = this.frame.querySelector(".startup-actions");
+    const starting = Boolean(startup && this.pending?.startup && this.pending.target === target?.id);
+    const status = this.notice?.target === target?.id ? this.notice : null;
     const feedback = this.frame.querySelector(".feedback");
     if (feedback) {
-      const status = this.notice?.target === target?.id ? this.notice : null;
-      const message = status?.message || "";
+      const message = starting ? "" : status?.message || "";
       if (feedback.textContent !== message) feedback.textContent = message;
       feedback.classList.toggle("error", Boolean(status?.error));
+    }
+    if (startup) {
+      startup.hidden = !starting;
+      const progress = startup.querySelector("[role=status]");
+      if (progress.textContent !== (status?.message || "")) progress.textContent = status?.message || "";
+      progress.classList.toggle("error", Boolean(this.pending?.accept));
+      startup.querySelector("[data-startup-accept]").hidden = !this.pending?.accept;
     }
     const warning = this.frame.querySelector(".message");
     if (warning) {
@@ -529,6 +571,13 @@ class HaListManagerTvRemoteCard extends HTMLElement {
     </header><div class="body" id="remote-body" ${collapsed ? "hidden" : ""}>${collapsed ? "" : `
       ${canChooseTarget && !showTarget ? `<label class="target-controls">${t("target_label")}${targetControl}</label>` : ""}
       ${bodyPower || topActions ? `<div class="controls-row top-controls">${bodyPower}${topActions}</div>` : ""}
+      <div class="startup-actions" hidden>
+        <p class="startup-progress" role="status"></p>
+        <div class="controls-row">
+          <button type="button" class="remote-control" data-startup-accept>${escape(this.startupText("accept"))}</button>
+          <button type="button" class="remote-control" data-startup-cancel>${escape(this.startupText("cancel"))}</button>
+        </div>
+      </div>
       ${stations.length ? `<div class="stations">${stations.map(([key, row]) => {
         const showLogo = row.logo && config.station_display !== "name";
         const showName = config.station_display !== "logo" || !showLogo;
@@ -614,6 +663,8 @@ const STYLE = `
   .remote-control[aria-pressed=true]{
     border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))}
   .remote-control[aria-busy=true]{border-style:dashed}
+  [data-startup-accept]{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 32%,var(--card-background-color))}
+  .startup-progress.error{color:var(--error-color,#db4437)}
   @media (hover:hover) and (pointer:fine){.remote-control:hover:not(:disabled){
     box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--primary-text-color,currentColor) 24%,transparent)}}
   .remote-control:disabled{opacity:.52;cursor:default}
