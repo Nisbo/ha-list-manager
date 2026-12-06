@@ -86,7 +86,7 @@ function haListManagerPanelTextRequest(hass, message) {
   return hass.callWS(message.type?.startsWith("ha_list_manager/") ? { ...message, language: haListManagerPanelTextLanguage(hass) } : message);
 }
 
-const PANEL_VERSION = "1.1.0b10";
+const PANEL_VERSION = "1.1.0b11";
 const GROUP_PICKER_RESULT_LIMIT = 100;
 const API = "ha_list_manager";
 const ITEMS_EVENT = "ha_list_manager_items_changed";
@@ -291,6 +291,8 @@ class HaListManagerPanel extends HTMLElement {
 
   set hass(value) {
     if (this._hass && (this._hass.connection !== value?.connection || this._hass.user?.id !== value?.user?.id)) {
+      this._closeTvDetection(false);
+      this._stopTvProgrammeUpdate();
       this._scriptQr = {codes: [], loading: false};
       this._productSourceRequest = null;
       this._productKeyVisible = false;
@@ -302,6 +304,7 @@ class HaListManagerPanel extends HTMLElement {
     globalThis.HaListManagerFrontendRefresh.attach(this);
     const translationsChanged = haListManagerPanelTextUpdateTranslations(this, this._hass);
     if (this.isConnected) {
+      this._updateTvDetection();
       this._ensureLoaded();
       this._ensureLovelaceSubscription();
       this._ensureItemsSubscription();
@@ -316,6 +319,8 @@ class HaListManagerPanel extends HTMLElement {
     this._route = value;
     const changed = this._applyRouteSection();
     if (changed && this.isConnected) {
+      this._closeTvDetection(false);
+      this._stopTvProgrammeUpdate();
       if (this._activeSection === "products" && !this._productsLoaded) this._loadProducts();
       else if (this._activeSection === "alexa") this._loadAlexa();
       else if (this._activeSection === "watchlist" && this._loaded) void this._loadWatchlistManagement();
@@ -349,6 +354,8 @@ class HaListManagerPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this._closeTvDetection(false);
+    this._stopTvProgrammeUpdate();
     globalThis.HaListManagerItemSort?.cancel(this);
     clearTimeout(this._watchlistStatusTimer);
     this._watchlistStatusTimer = null;
@@ -1267,6 +1274,11 @@ class HaListManagerPanel extends HTMLElement {
     const language = String(this._hass?.language || haListManagerPanelTextLocale(this._hass));
     const languageChanged = this._renderedLanguage !== language;
     this._renderedLanguage = language;
+    if (this._tvDetection && !languageChanged && this._activeSection === "tv_guide" && this._tvGuideTab === "sources") {
+      this._tvDetection.renderPending = true;
+      return;
+    }
+    this._closeTvDetection(false);
     if (!languageChanged && this._activeSection === "tv_guide" && this._isTvExtraDialog()
         && this.shadowRoot.querySelector("[data-tv-extra-overlay]")) {
       this._renderTvExtraOverlay();
@@ -3980,8 +3992,9 @@ class HaListManagerPanel extends HTMLElement {
     const saveButton = `<button type="button" class="ha-button primary" data-tv-save aria-busy="${saving}"
       ${this._busy || !this._tvGuideDirty ? "disabled" : ""}>${saving ? t("saving") : this._escape(haListManagerPanelText("ui.save_settings", {}, this._hass))}</button>`;
     const savedCustomSource = this._tvGuideSaved === "source" && this._tvGuideSavedSource;
-    const savedStatus = `<p class="lookup-status success" data-tv-save-status role="status" tabindex="-1"${this._tvGuideSaved && !savedCustomSource ? "" : " hidden"}>
-      ${t(this._tvGuideSaved === "source" ? "custom_saved" : "saved")}</p>`;
+    const savedKey = this._tvGuideSaved === "source" ? "custom_saved" : this._tvGuideSaved === true ? "saved" : this._tvGuideSaved;
+    const savedStatus = `<p class="lookup-status ${savedKey === "programmes_failed" ? "warning" : "success"}" data-tv-save-status
+      role="status" tabindex="-1"${this._tvGuideSaved && !savedCustomSource ? "" : " hidden"}>${savedKey ? t(savedKey) : ""}</p>`;
     const removeButton = `<button type="button" class="ha-button destructive" data-tv-remove ${this._busy ? "disabled" : ""}>${t("remove_feed")}</button>`;
     const customForm = (feed = null) => {
       const id = feed?.id || "";
@@ -4028,7 +4041,9 @@ class HaListManagerPanel extends HTMLElement {
           ${feed.failed ? `<p class="field-help" role="status">${t("download_failed")}</p>` : ""}
           ${feed.checked_at ? `<p class="field-help">${t("checked_at", { date: format(new Date(feed.checked_at)) })}</p>` : ""}
           ${feed.start && feed.end ? `<p class="field-help">${t("range", { start: format(feed.start * 1000), end: format(feed.end * 1000) })}</p>` : ""}
-          ${feed.channels?.length ? `<label class="field"><span>${t("search_stations")}</span><input type="search" data-tv-search></label>
+          ${feed.channels?.length ? `<div class="settings-inline-actions">
+              <button type="button" class="ha-button" data-tv-detect ${this._busy ? "disabled" : ""}>${t("detect_stations")}</button>
+            </div><label class="field"><span>${t("search_stations")}</span><input type="search" data-tv-search></label>
             <div class="tv-guide-stations">${feed.channels.map(channel => `<label class="tv-guide-channel" data-tv-name="${this._escape(channel.name.toLocaleLowerCase())}">
               <input type="checkbox" value="${this._escape(channel.id)}" ${marked.has(channel.id) ? "checked" : ""} ${this._busy ? "disabled" : ""}>
               ${channel.logo ? `<img src="${this._escape(channel.logo)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ""}
@@ -5060,6 +5075,9 @@ class HaListManagerPanel extends HTMLElement {
       if (this._tvGuideLoadRequest !== request || this._tvGuide !== previousSettings
         || this._tvGuideOrder !== previousOrder || this._tvGuidePending) return;
       this._applyTvGuide(data);
+      if (!this._tvGuideUpdate && data.feeds.some(feed => feed.programme_loading)) {
+        this._startTvProgrammeUpdate(data.feeds.filter(feed => feed.programme_loading).map(feed => feed.id));
+      }
     } catch (error) {
       if (this._tvGuideLoadRequest !== request) return;
       this._error = this._formatError(error);
@@ -5093,6 +5111,47 @@ class HaListManagerPanel extends HTMLElement {
     this._tvGuideOrder = data.station_order || [];
     this._tvGuideDirty = this._tvGuideRefreshTime !== refreshTime || data.feeds.some(feed =>
       this._tvGuideHidden.has(feed.id) !== Boolean(feed.hidden) || changedSelection(feed, this._tvGuideDraft[feed.id]));
+  }
+
+  _stopTvProgrammeUpdate() {
+    clearTimeout(this._tvGuideUpdate?.timer);
+    this._tvGuideUpdate = null;
+  }
+
+  _startTvProgrammeUpdate(feeds) {
+    this._stopTvProgrammeUpdate();
+    if (!feeds?.length) return;
+    const update = this._tvGuideUpdate = { feeds: new Set(feeds), errors: 0 };
+    const active = () => this.isConnected && this._activeSection === "tv_guide" && this._tvGuideUpdate === update;
+    const schedule = () => { update.timer = setTimeout(poll, 800); };
+    const finish = failed => {
+      this._stopTvProgrammeUpdate();
+      if (this._tvGuideSaved === "programmes_loading") this._tvGuideSaved = failed ? "programmes_failed" : "programmes_updated";
+      this._render();
+    };
+    const poll = async () => {
+      if (!active()) {
+        if (this._tvGuideUpdate === update) this._stopTvProgrammeUpdate();
+        return;
+      }
+      if (this._busy || this._tvGuidePending) { schedule(); return; }
+      const previous = this._tvGuide;
+      try {
+        const data = await haListManagerPanelTextRequest(this._hass, { type: `${API}/tv_guide/settings`, cached: true });
+        if (!active()) return;
+        if (this._busy || this._tvGuide !== previous) { schedule(); return; }
+        update.errors = 0;
+        const updated = data.feeds.filter(feed => update.feeds.has(feed.id));
+        if (updated.some(feed => feed.programme_loading)) { schedule(); return; }
+        this._applyTvGuide(data, true);
+        finish(updated.length !== update.feeds.size || updated.some(feed => feed.failed || feed.hidden));
+      } catch {
+        if (!active()) return;
+        if (++update.errors < 3) schedule();
+        else finish(true);
+      }
+    };
+    schedule();
   }
 
   async _runTvGuideAction(action, work, sourceButton) {
@@ -5324,12 +5383,14 @@ class HaListManagerPanel extends HTMLElement {
     const save = (action, sourceButton) => {
       if (action === "save" && !refreshTime.reportValidity()) return;
       return this._runTvGuideAction(action, async () => {
-        this._applyTvGuide(await haListManagerPanelTextRequest(this._hass, {
+        const data = await haListManagerPanelTextRequest(this._hass, {
           type: `${API}/tv_guide/${action}`, ...(action === "save" ? {
             feeds: this._tvGuideDraft, hidden: [...this._tvGuideHidden], refresh_time: this._tvGuideRefreshTime,
           } : {}),
-        }));
-        this._tvGuideSaved = action === "save";
+        });
+        this._applyTvGuide(data);
+        this._tvGuideSaved = action === "save" && (data.programme_updates?.length ? "programmes_loading" : true);
+        this._startTvProgrammeUpdate(data.programme_updates);
       }, sourceButton);
     };
     root.querySelector("[data-tv-add]").addEventListener("click", () => {
@@ -5415,16 +5476,128 @@ class HaListManagerPanel extends HTMLElement {
         filter();
         search.addEventListener("input", () => { searches.set(id, search.value); filter(); });
       }
-      section.addEventListener("change", ({ target }) => {
-        if (!target.matches('.tv-guide-channel input[type="checkbox"]')) return;
+      const selectStation = (station, checked) => {
         const selected = new Set(this._tvGuideDraft[id]);
-        if (target.checked) selected.add(target.value);
-        else selected.delete(target.value);
+        if (checked) selected.add(station);
+        else selected.delete(station);
         this._tvGuideDraft[id] = [...selected];
         section.querySelector("[data-tv-count]").textContent = haListManagerPanelText("tv_guide.selected_count", { count: selected.size }, this._hass);
         markDirty();
+      };
+      section.addEventListener("change", ({ target }) => {
+        if (target.matches('.tv-guide-channel input[type="checkbox"]')) selectStation(target.value, target.checked);
+      });
+      section.querySelector("[data-tv-detect]")?.addEventListener("click", ({ currentTarget }) => {
+        this._openTvDetection(id, section.querySelector("summary strong").textContent, currentTarget, (station, checked) => {
+          const checkbox = section.querySelector(`.tv-guide-channel input[value="${CSS.escape(station)}"]`);
+          if (checkbox) checkbox.checked = checked;
+          selectStation(station, checked);
+        });
       });
     }
+  }
+
+  _openTvDetection(feed, name, trigger, selectStation) {
+    if (this._busy || this._tvDetection) return;
+    const t = key => this._escape(haListManagerPanelText(`tv_guide.${key}`, {}, this._hass));
+    const dialog = document.createElement("dialog");
+    dialog.className = "dialog tv-detection-dialog";
+    const title = haListManagerPanelText("tv_guide.detect_stations", {}, this._hass);
+    const players = Object.values(this._hass.states || {}).filter(state => state.entity_id.startsWith("media_player."))
+      .map(state => ({ id: state.entity_id, name: state.attributes.friendly_name || state.entity_id }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    dialog.setAttribute("aria-label", title);
+    dialog.innerHTML = `${this._dialogHeader(title)}
+      <p class="field-help">${this._escape(name)} · ${t("detection_help")}</p>
+      <label class="field"><span>${t("detection_player")}</span><select data-tv-detection-player>
+        <option value="">${t("detection_player_choose")}</option>
+        ${players.map(player => `<option value="${this._escape(player.id)}">${this._escape(player.name)}</option>`).join("")}
+      </select></label>
+      <div class="tv-detection-feedback" aria-live="polite">
+        <p data-tv-detection-title hidden></p>
+        <p class="field-help" data-tv-detection-status>${t("detection_choose")}</p>
+      </div>
+      <div data-tv-detection-results></div>`;
+    const session = this._tvDetection = { dialog, feed, trigger, entity: "" };
+    dialog.querySelector("[data-tv-detection-player]").addEventListener("change", ({ target }) => {
+      session.entity = target.value;
+      this._updateTvDetection();
+    });
+    dialog.querySelector("[data-cancel-dialog]").addEventListener("click", () => this._closeTvDetection());
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      this._closeTvDetection();
+    });
+    dialog.addEventListener("close", () => {
+      if (this._tvDetection === session) this._closeTvDetection();
+    });
+    dialog.addEventListener("change", ({ target }) => {
+      if (target.matches("[data-tv-detection-station]")) selectStation(target.value, target.checked);
+    });
+    this.shadowRoot.append(dialog);
+    dialog.showModal();
+  }
+
+  _closeTvDetection(restoreFocus = true) {
+    const session = this._tvDetection;
+    if (!session) return;
+    this._tvDetection = null;
+    clearTimeout(session.timer);
+    session.dialog.close();
+    session.dialog.remove();
+    if (restoreFocus) {
+      if (session.renderPending) this._render();
+      requestAnimationFrame(() => {
+        if (this._tvDetection || !this.isConnected) return;
+        const trigger = session.trigger.isConnected ? session.trigger
+          : this.shadowRoot.querySelector(`[data-tv-section="${CSS.escape(session.feed)}"] [data-tv-detect]`);
+        trigger?.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  _updateTvDetection() {
+    const session = this._tvDetection;
+    if (!session?.dialog.open) return;
+    const player = this._hass.states?.[session.entity];
+    const attrs = player?.attributes || {};
+    const signature = JSON.stringify([session.entity, player?.state, attrs.media_title, attrs.media_series_title,
+      attrs.source, attrs.media_channel]);
+    if (signature === session.signature) return;
+    session.signature = signature;
+    clearTimeout(session.timer);
+    const request = session.request = {};
+    this._paintTvDetection(session, { status: session.entity ? "detection_searching" : "detection_choose" });
+    if (!session.entity) return;
+    session.timer = setTimeout(async () => {
+      let result;
+      try {
+        result = await haListManagerPanelTextRequest(this._hass, {
+          type: `${API}/tv_guide/detect`, feed_id: session.feed, entity_id: session.entity,
+        });
+      } catch {
+        result = { status: "detection_unavailable" };
+      }
+      if (this._tvDetection === session && session.request === request) this._paintTvDetection(session, result);
+    }, 250);
+  }
+
+  _paintTvDetection(session, { status, title, matches = [] }) {
+    const heading = session.dialog.querySelector("[data-tv-detection-title]");
+    heading.textContent = title || "";
+    heading.hidden = !title;
+    const feedback = session.dialog.querySelector("[data-tv-detection-status]");
+    feedback.textContent = haListManagerPanelText(`tv_guide.${status}`, {}, this._hass);
+    const selected = new Set(this._tvGuideDraft[session.feed]);
+    const format = new Intl.DateTimeFormat(this._hass.locale?.language, {
+      hour: "2-digit", minute: "2-digit", timeZone: this._hass.config?.time_zone,
+    });
+    session.dialog.querySelector("[data-tv-detection-results]").innerHTML = matches.map(row => `
+      <label class="tv-guide-channel">
+        <input type="checkbox" data-tv-detection-station value="${this._escape(row.id)}" ${selected.has(row.id) ? "checked" : ""}>
+        ${row.logo ? `<img src="${this._escape(row.logo)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ""}
+        <span>${this._escape(row.name)}<small>${this._escape(format.format(row.start * 1000))}–${this._escape(format.format(row.end * 1000))}</small></span>
+      </label>`).join("");
   }
 
   _renderWatchlistSettings() {
@@ -11396,6 +11569,8 @@ class HaListManagerPanel extends HTMLElement {
     .tv-guide-stations{margin:10px 0;max-height:340px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:4px}
     .tv-guide-channel{display:flex;align-items:center;min-height:44px;gap:8px;padding:4px;cursor:pointer}.tv-guide-channel[hidden]{display:none}
     .tv-guide-channel img{width:36px;height:24px;object-fit:contain}.tv-guide-channel small{display:block;color:var(--secondary-text-color)}
+    .tv-detection-dialog{border:0}.tv-detection-dialog::backdrop{background:rgba(0,0,0,.55)}
+    .tv-detection-feedback{margin:16px 0 8px}.tv-detection-feedback p[hidden]{display:none}
     @media(max-width:640px){.tv-guide-settings .tv-guide-add{grid-template-columns:minmax(0,1fr)}}
     @media(max-width:480px){.tv-guide-order-row{grid-template-columns:44px 30px minmax(0,1fr) 52px auto;gap:5px}.tv-guide-order-arrows .icon-button{width:38px}}
     @media(max-width:360px){.tv-guide-order-arrows{flex-direction:column}}

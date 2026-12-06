@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 import gzip
 from heapq import nsmallest
@@ -36,6 +37,7 @@ _MAX_DOWNLOAD = 48 * 1024 * 1024
 _MAX_XML = 96 * 1024 * 1024
 _SEARCH_PAGE_SIZE = 30
 _SEARCH_CONTEXT = 10
+_DETECTION_WINDOW = 36 * 3600
 _CATALOG_FALLBACK = [
     {"id": "germany", "country": "Germany", "name": "Germany"},
     {"id": "austria", "country": "Austria", "name": "Austria"},
@@ -116,7 +118,7 @@ def parse_catalog(rows):
     return list(feeds.values())
 
 
-def parse_xmltv(payload, selected, source_url=None):
+def parse_xmltv(payload, selected, source_url=None, detection_at=None):
     """Collect sender metadata and programme details only for selected stations."""
     data = payload
     if payload.startswith(b"\x1f\x8b"):
@@ -131,6 +133,8 @@ def parse_xmltv(payload, selected, source_url=None):
     depth = 1
     channels = {}
     programmes = {}
+    detection = {}
+    detection_end = detection_at + _DETECTION_WINDOW if detection_at is not None else None
     airing_channels = set()
     coverage_start = coverage_end = None
     seen = set()
@@ -162,7 +166,12 @@ def parse_xmltv(payload, selected, source_url=None):
                     coverage_start = start if coverage_start is None else min(coverage_start, start)
                     coverage_end = stop if coverage_end is None else max(coverage_end, stop)
                     airing_channels.add(identifier)
-                    title = _text(element, "title", 250) if identifier in selected else ""
+                    capture = detection_end is not None and start < detection_end and stop > detection_at
+                    title = _text(element, "title", 250) if capture or identifier in selected else ""
+                    if capture and title:
+                        detection.setdefault(_favorite_key(title), []).append([identifier, start, stop])
+                    if identifier not in selected:
+                        title = ""
                     if title and (key := (identifier, start, stop, title)) not in seen:
                         seen.add(key)
                         programme = {
@@ -195,7 +204,8 @@ def parse_xmltv(payload, selected, source_url=None):
     for rows in programmes.values():
         rows.sort(key=lambda row: row["start"])
     return {"channels": sorted(channels.values(), key=lambda row: row["name"].casefold()),
-            "programmes": programmes, "start": coverage_start, "end": coverage_end}
+            "programmes": programmes, "start": coverage_start, "end": coverage_end,
+            **({"detection": {"until": detection_end, "titles": detection}} if detection_end is not None else {})}
 
 
 def _favorite_key(title):
@@ -217,6 +227,28 @@ def _favorite_title(programme):
     return title
 
 
+@dataclass
+class _TvTuneResult:
+    user: object
+    identifier: str = field(default_factory=lambda: uuid4().hex)
+    result: dict | None = None
+    error: tuple | None = None
+
+    def send_result(self, _msg_id, result):
+        self.result = result
+
+    def send_error(self, _msg_id, code, message, **metadata):
+        self.error = code, message, metadata
+
+
+@dataclass
+class _TvStartup:
+    command: _TvTuneResult
+    send: object
+    phase: str = "starting"
+    ready_at: float = 0
+
+
 class TvGuide:
     """Own the persisted settings, feed snapshots and daily download task."""
 
@@ -230,6 +262,7 @@ class TvGuide:
         self.playback_config = {"targets": {}, "mappings": {}}
         self.remote_tune_requests = count(1)
         self.remote_tune_sequences = {}
+        self.startup_tunes = {}
         self.favorite_store = Store(hass, 1, f"{DOMAIN}.tv_guide_favorites")
         self.records = {}
         self.favorites = {}
@@ -239,9 +272,13 @@ class TvGuide:
         self.playback_lock = asyncio.Lock()
         self.schedule_changed = asyncio.Event()
         self.task = None
+        self.programme_task = None
+        self.programme_queue = {}
+        self.programme_active = None
         self.requests = set()
         self.stopped = False
         self.custom_payload = None
+        self.detection_retry = {}
 
     async def async_start(self):
         self.records = await self.store.async_load() or {}
@@ -249,17 +286,92 @@ class TvGuide:
         self.playback_config.update(await self.playback_store.async_load() or {})
         self.favorites = await self.favorite_store.async_load() or {}
         self.task = self.entry.async_create_background_task(self.hass, self._worker(), "HA List Manager TV programme")
+        for identifier, selected in self._visible_feeds(self.records).items():
+            snapshot = self.records.get("snapshots", {}).get(identifier, {})
+            if not snapshot.get("channels") or set(selected) - set(snapshot.get("selected", ())):
+                self._queue_programmes(identifier, full=not snapshot.get("channels"))
 
     async def async_stop(self):
         self.stopped = True
         tasks = set(self.requests)
         if self.task:
             tasks.add(self.task)
+        if self.programme_task:
+            tasks.add(self.programme_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.startup_tunes.clear()
         self.task = None
+        self.programme_queue.clear()
         self.custom_payload = None
+
+    def startup_pending(self, target_id):
+        startup = self.startup_tunes.get(target_id)
+        return startup and startup.phase in ("starting", "waiting")
+
+    def queue_startup_tune(self, target_id, user, power_on, delay, send):
+        if self.stopped:
+            return None
+        command = _TvTuneResult(user)
+        if self.startup_pending(target_id):
+            startup = self.startup_tunes[target_id]
+            startup.command = command
+            startup.send = send
+        else:
+            startup = self.startup_tunes[target_id] = _TvStartup(command, send)
+            task = self.entry.async_create_background_task(
+                self.hass, self._run_startup_tune(startup, power_on, delay),
+                "HA List Manager delayed TV playback",
+            )
+            self.requests.add(task)
+            task.add_done_callback(self.requests.discard)
+        return command.identifier
+
+    async def _run_startup_tune(self, startup, power_on, delay):
+        powered = _TvTuneResult(startup.command.user)
+        try:
+            if power_on and not await power_on(powered):
+                if startup.command.result is None:
+                    startup.command.error = powered.error
+                return
+            if startup.phase == "cancelled":
+                return
+            startup.phase = "waiting"
+            startup.ready_at = asyncio.get_running_loop().time() + delay
+            await asyncio.sleep(delay)
+            if startup.command.result is not None:
+                return
+            startup.phase = "sending"
+            await startup.send(startup.command)
+        except Exception:
+            _LOGGER.exception("Delayed TV playback failed")
+            startup.command.send_error(None, "play_failed", "")
+        finally:
+            startup.phase = "done"
+            startup.send = None
+
+    def startup_tune_status(self, target_id, user_id, identifier, *, cancel=False):
+        startup = self.startup_tunes.get(target_id)
+        if not startup or startup.command.identifier != identifier or startup.command.user.id != user_id:
+            return {"action": "cancelled"}, None
+        command = startup.command
+        if cancel:
+            self.cancel_startup_tune(target_id)
+        if command.error or command.result is not None:
+            return command.result, command.error
+        if startup.phase == "waiting":
+            remaining = startup.ready_at - asyncio.get_running_loop().time()
+            return {"action": "waiting", "remaining": max(0, remaining)}, None
+        return {"action": startup.phase}, None
+
+    def cancel_startup_tune(self, target_id, *, power_off=False):
+        if self.startup_pending(target_id):
+            startup = self.startup_tunes[target_id]
+            if not startup.command.error:
+                startup.command.result = {"action": "cancelled"}
+                if power_off:
+                    startup.phase = "cancelled"
 
     async def _write(self, **values):
         records = {**self.records, **values}
@@ -334,6 +446,7 @@ class TvGuide:
             if target_changed:
                 if record is None:
                     self.remote_tune_sequences.pop(identifier, None)
+                    self.startup_tunes.pop(identifier, None)
                 else:
                     self.remote_tune_sequences[identifier] = next(self.remote_tune_requests)
         self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED)
@@ -480,6 +593,9 @@ class TvGuide:
                  **({"custom": True, "name": custom[identifier]["name"], "country": custom[identifier]["country"],
                      "url": custom[identifier]["url"]}
                     if identifier in custom else {}),
+                 "programme_loading": identifier not in hidden and (
+                     identifier in self.programme_queue or self.programme_active == identifier
+                 ),
                  **{key: snapshots.get(identifier, {}).get(key) for key in ("channels", "checked_at", "start", "end", "failed")}}
                 for identifier, selected in feeds.items()
             ],
@@ -576,23 +692,30 @@ class TvGuide:
                             await self._save_station_order(order)
                     if self.custom_payload and self.custom_payload[0] not in feeds:
                         self.custom_payload = None
+                    self.detection_retry = {key: retry for key, retry in self.detection_retry.items() if key in feeds}
                 current_slot = self._refresh_slot().date().isoformat()
+                queued = []
                 for identifier, channels in self.records.get("feeds", {}).items():
                     if identifier in self.records.get("hidden_feeds", ()):
                         continue
                     snapshot = self.records.get("snapshots", {}).get(identifier, {})
-                    newly_visible = identifier in old_hidden and (
-                        snapshot.get("failed") or (snapshot.get("slot") or "") < current_slot
-                        or set(snapshot.get("selected", ())) != set(channels)
-                    )
-                    if refresh or (feeds is not None and
-                                   (identifier not in existing or set(existing[identifier]) != set(channels) or newly_visible)):
-                        await self._refresh(identifier, channels, reuse_payload=not refresh)
+                    if refresh:
+                        await self._refresh(identifier, channels)
+                    elif feeds is not None:
+                        added = set(channels) - set(existing.get(identifier, ()))
+                        newly_visible = identifier in old_hidden
+                        full = identifier not in existing or (newly_visible and (
+                            snapshot.get("failed") or (snapshot.get("slot") or "") < current_slot
+                        ))
+                        missing = newly_visible and (set(channels) - set(snapshot.get("selected", ())))
+                        if full or added or missing:
+                            self._queue_programmes(identifier, full=full)
+                            queued.append(identifier)
                 if feeds is not None:
                     self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED)
         finally:
             self.requests.discard(task)
-        return self.settings()
+        return {**self.settings(), **({"programme_updates": queued} if queued else {})}
 
     async def configure_custom(self, identifier, name, country, url):
         """Validate the XMLTV download before replacing a saved URL or selection."""
@@ -620,12 +743,14 @@ class TvGuide:
                     slot = self._refresh_slot().date().isoformat()
                     try:
                         payload = await self._download(url, _MAX_DOWNLOAD, custom=True)
-                        snapshot = await self.hass.async_add_executor_job(parse_xmltv, payload, set(selected), url)
+                        snapshot = await self.hass.async_add_executor_job(
+                            parse_xmltv, payload, set(selected), url, datetime.now(UTC).timestamp(),
+                        )
                     except (ClientError, TimeoutError, OSError, EOFError, ElementTree.ParseError, ValueError, zlib.error):
                         raise ValueError("Could not load custom XMLTV feed") from None
                     snapshot.update(checked_at=datetime.now(UTC).isoformat(), failed=False, slot=slot, selected=selected)
                     snapshots = {**snapshots, identifier: snapshot}
-                    cached_payload = identifier, slot, payload
+                    cached_payload = identifier, slot, url, payload
                 await self._write(feeds={**feeds, identifier: selected}, snapshots=snapshots,
                                   custom_feeds={**custom, identifier: {"name": name, "country": country, "url": url}})
                 if cached_payload:
@@ -635,34 +760,160 @@ class TvGuide:
             self.requests.discard(task)
         return self.settings()
 
+    async def _read_programmes(self, identifier, channels, url, slot, *, reuse_payload=False):
+        if url:
+            if reuse_payload and self.custom_payload and self.custom_payload[:3] == (identifier, slot, url):
+                payload = self.custom_payload[3]
+            else:
+                payload = await self._download(url, _MAX_DOWNLOAD, custom=True)
+        else:
+            payload = await self._download(f"{_FEED_URL}{identifier}.xml.gz", _MAX_DOWNLOAD)
+        snapshot = await self.hass.async_add_executor_job(
+            parse_xmltv, payload, set(channels), url, datetime.now(UTC).timestamp(),
+        )
+        return snapshot, payload if url else None
+
+    def _queue_programmes(self, identifier, *, full):
+        self.programme_queue[identifier] = full or self.programme_queue.get(identifier, False)
+        if not self.programme_task:
+            self.programme_task = asyncio.create_task(self._load_queued_programmes(), name="HA List Manager new TV stations")
+
+    async def _load_queued_programmes(self):
+        try:
+            while self.programme_queue and not self.stopped:
+                async with self.lock:
+                    identifier = next(iter(self.programme_queue))
+                    full = self.programme_queue.pop(identifier)
+                    visible = self._visible_feeds(self.records)
+                    if identifier not in visible:
+                        continue
+                    selected = visible[identifier]
+                    old = self.records.get("snapshots", {}).get(identifier, {})
+                    slot = self._refresh_slot().date().isoformat()
+                    full = not old.get("channels") or (full and (old.get("slot") != slot or old.get("failed")))
+                    already_loaded = set(old.get("selected", ()))
+                    missing = [channel for channel in selected if channel not in already_loaded]
+                    if not full and not missing:
+                        continue
+                    self.programme_active = identifier
+                    channels = selected if full else missing
+                    url = self.records.get("custom_feeds", {}).get(identifier, {}).get("url")
+                try:
+                    await self._load_new_programmes(identifier, channels, url, old, slot, full)
+                finally:
+                    self.programme_active = None
+                    if not self.stopped:
+                        self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED)
+        finally:
+            self.programme_task = None
+
+    async def _load_new_programmes(self, identifier, channels, url, old, slot, full):
+        try:
+            loaded, payload = await self._read_programmes(identifier, channels, url, slot, reuse_payload=True)
+            self._validate_refresh(old, loaded)
+        except (ClientError, TimeoutError, OSError, EOFError, ElementTree.ParseError, ValueError, StopIteration, zlib.error):
+            _LOGGER.debug("Could not load programme data for new TV stations in %s", identifier, exc_info=True)
+            loaded = None
+
+        async with self.lock:
+            selected = self._visible_feeds(self.records).get(identifier)
+            snapshots = self.records.get("snapshots", {})
+            current = snapshots.get(identifier, {})
+            current_url = self.records.get("custom_feeds", {}).get(identifier, {}).get("url")
+            if selected is None or current_url != url:
+                return
+            wanted = set(selected) & set(channels)
+            if not wanted and not full:
+                return
+            if current.get("checked_at") != old.get("checked_at"):
+                # Another refresh may already have loaded these stations while this download was running.
+                if set(selected) - set(current.get("selected", ())):
+                    self._queue_programmes(identifier, full=False)
+                return
+            snapshot = {**current, "failed": loaded is None}
+            if loaded is not None:
+                available = set(current.get("selected", ())) | wanted
+                programmes = {**current.get("programmes", {}), **loaded["programmes"]}
+                # A partial import must not hide still-available schedule days for retained stations.
+                for channel in selected:
+                    if channel not in wanted and (rows := programmes.get(channel)):
+                        loaded["start"] = min(loaded["start"], rows[0]["start"])
+                        loaded["end"] = max(loaded["end"], max(row["end"] for row in rows))
+                snapshot.update(
+                    loaded,
+                    programmes={channel: programmes[channel] for channel in selected if channel in programmes},
+                    selected=[channel for channel in selected if channel in available],
+                    checked_at=datetime.now(UTC).isoformat(),
+                    slot=slot if full else current.get("slot", ""),
+                )
+                if payload is not None:
+                    self.custom_payload = identifier, slot, url, payload
+            try:
+                await self._write(snapshots={**snapshots, identifier: snapshot})
+            except OSError:
+                _LOGGER.exception("Could not save programme data for new TV stations in %s", identifier)
+                self.records = {**self.records, "snapshots": {**snapshots, identifier: {**current, "failed": True}}}
+
+    @staticmethod
+    def _validate_refresh(old, snapshot):
+        if old.get("end") and snapshot["end"] < old["end"] and snapshot["end"] < datetime.now(UTC).timestamp():
+            raise ValueError("Open-EPG guide moved backwards")
+
     async def _refresh(self, identifier, channels, slot=None, *, reuse_payload=False):
         snapshots = self.records.get("snapshots", {})
         old = snapshots.get(identifier, {})
         slot = slot or self._refresh_slot().date().isoformat()
-        custom = self.records.get("custom_feeds", {}).get(identifier)
+        url = self.records.get("custom_feeds", {}).get(identifier, {}).get("url")
         try:
-            if custom:
-                url = custom["url"]
-                if reuse_payload and self.custom_payload and self.custom_payload[:2] == (identifier, slot):
-                    payload = self.custom_payload[2]
-                else:
-                    payload = await self._download(url, _MAX_DOWNLOAD, custom=True)
-                snapshot = await self.hass.async_add_executor_job(parse_xmltv, payload, set(channels), url)
-            else:
-                payload = await self._download(f"{_FEED_URL}{identifier}.xml.gz", _MAX_DOWNLOAD)
-                snapshot = await self.hass.async_add_executor_job(parse_xmltv, payload, set(channels))
-            if old.get("end") and snapshot["end"] < old["end"] and snapshot["end"] < datetime.now(UTC).timestamp():
-                raise ValueError("Open-EPG guide moved backwards")
+            snapshot, payload = await self._read_programmes(identifier, channels, url, slot, reuse_payload=reuse_payload)
+            self._validate_refresh(old, snapshot)
         except (ClientError, TimeoutError, OSError, EOFError, ElementTree.ParseError, ValueError, StopIteration, zlib.error) as error:
             _LOGGER.debug("Could not load TV guide feed %s (%s)", identifier, type(error).__name__)
             snapshot = {**old, "failed": True}
         else:
             snapshot.update(checked_at=datetime.now(UTC).isoformat(), failed=False, selected=channels)
-            if custom:
-                self.custom_payload = identifier, slot, payload
+            if payload is not None:
+                self.custom_payload = identifier, slot, url, payload
         snapshot["slot"] = slot
         await self._write(snapshots={**snapshots, identifier: snapshot})
         self.hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED)
+
+    async def detect_stations(self, identifier, titles):
+        """Find current broadcasts for the reported title, including unselected stations."""
+        now = datetime.now(UTC).timestamp()
+        snapshot = self.records.get("snapshots", {}).get(identifier, {})
+        if snapshot.get("detection", {}).get("until", 0) <= now:
+            if self.stopped:
+                return None
+            task = asyncio.current_task()
+            self.requests.add(task)
+            try:
+                async with self.lock:
+                    selected = self.records.get("feeds", {}).get(identifier)
+                    if selected is None or self.stopped:
+                        return None
+                    now = datetime.now(UTC).timestamp()
+                    snapshot = self.records.get("snapshots", {}).get(identifier, {})
+                    if snapshot.get("detection", {}).get("until", 0) <= now and self.detection_retry.get(identifier, 0) <= now:
+                        # Backfill existing snapshots once and avoid fetching on every zap after a failed download.
+                        self.detection_retry[identifier] = now + 60
+                        await self._refresh(identifier, selected, reuse_payload=True)
+                        snapshot = self.records.get("snapshots", {}).get(identifier, {})
+            finally:
+                self.requests.discard(task)
+        now = datetime.now(UTC).timestamp()
+        index = snapshot.get("detection", {})
+        if index.get("until", 0) <= now or not snapshot["start"] <= now < snapshot["end"]:
+            return None
+        for title in titles:
+            matches = {
+                station: (start, end) for station, start, end in index["titles"].get(_favorite_key(title), ())
+                if start <= now < end
+            }
+            if matches:
+                return [{**row, "start": matches[row["id"]][0], "end": matches[row["id"]][1]}
+                        for row in snapshot["channels"] if row["id"] in matches]
+        return []
 
     async def _worker(self):
         while True:

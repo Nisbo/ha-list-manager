@@ -83,9 +83,10 @@ const API = "ha_list_manager";
 const ICON = "mdi:television-guide";
 const WATCHLIST_CARD = "ha-list-manager-watchlist-card";
 const FAVORITE_RGB = [234, 181, 74];
+const REQUESTED_RGB = [107, 170, 122];
 const DEFAULTS = { collapsible: true, start_collapsed: false, show_expand: true, icon_expand: true,
   hide_header_in_panel_and_fullscreen: false, title_icon: ICON, station_display: "logo_name", alternate_row_colors: true,
-  highlight_favorites: true, target_mode: "preferred", close_details: "never" };
+  highlight_favorites: true, target_mode: "preferred", show_last_requested: false, close_details: "never" };
 const LIVE_PLAYER_KEY = "ha-list-manager:tv-guide:player";
 const STATION_DISPLAYS = ["logo_name", "logo", "name"];
 const HOUR_WIDTHS = [112, 176, 264, 396, 594];
@@ -103,6 +104,13 @@ const LIVE_STATUS_CONTENT = `${icon("mdi:alert-circle-outline")}<span></span>`;
 const titleKey = title => `${title.kind}:${title.id}`;
 const searchName = title => String(title || "").normalize("NFKC").trim().toLowerCase();
 const titleYear = title => /^\d{4}/.exec(title.date || "")?.[0];
+const liveDestination = (value, destinations) =>
+  destinations.find(item => item.id === value) || destinations.find(item => item.name === value);
+const fixedStationTarget = (config, destinations) => {
+  if (config.target_mode !== "fixed" || !config.default_player) return;
+  const target = liveDestination(config.default_player, destinations);
+  return target?.id.startsWith("target:") ? target : undefined;
+};
 
 class HaListManagerTvGuideCard extends HTMLElement {
   constructor() {
@@ -120,7 +128,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
     } catch { /* The guide can also run with browser storage disabled. */ }
     this.pendingJump = true;
     this.onVisible = () => { if (!document.hidden) this.tick(); };
-    this.onReconnect = () => this.load();
+    this.onReconnect = () => {
+      void this.load();
+      void this.loadRequestedStation();
+    };
     this.onResize = () => this.updatePanelHeight();
     this.onLargeViewportScroll = () => { if (this.large) this.updatePanelHeight(); };
     this.onKeydown = event => {
@@ -181,6 +192,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
         { name: "default_player", selector: destinations.length ? { select: {
           mode: "dropdown", options: destinationOptions(),
         } } : { text: {} } },
+        { name: "show_last_requested", selector: { boolean: {} }, default: DEFAULTS.show_last_requested },
+        { name: "last_requested_color_rgb", selector: { color_rgb: {} }, default: REQUESTED_RGB },
         { name: "close_details", default: DEFAULTS.close_details, selector: { select: {
           mode: "dropdown", options: closeModes(),
         } } },
@@ -202,6 +215,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
   }
 
   setConfig(config) {
+    const previous = this.config;
     if (this.view === "evening" && config.primetime_start !== this.config.primetime_start) this.pendingJump = true;
     const restoreCollapse = this.collapsed === undefined || config.title !== this.config.title
       || Boolean(config.start_collapsed) !== this.config.start_collapsed;
@@ -213,6 +227,9 @@ class HaListManagerTvGuideCard extends HTMLElement {
     if (restoreCollapse) this.restoreCollapse();
     if (this.large && !this.config.icon_expand) this.setLarge(false, false);
     this._render();
+    if (this.isConnected && (previous.target_mode !== this.config.target_mode ||
+        previous.default_player !== this.config.default_player ||
+        previous.show_last_requested !== this.config.show_last_requested)) void this.loadRequestedStation();
   }
 
   set preview(active) { this.toggleAttribute("data-edit-preview", Boolean(active)); }
@@ -239,6 +256,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
     if (previous && (previous.connection !== hass.connection || previous.user?.id !== hass.user?.id)) {
       this.programmeWatchlist?.startup?.controller.abort();
       this.liveDestinations = [];
+      this.stationDestinations = [];
+      this.stationRequest = null;
       this.favoriteRules = null;
       this.dialog?.close();
       this.searchDialog?.close();
@@ -361,6 +380,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
     this.locatedProgramme = null;
     this.pendingProgrammeJump = false;
     this.stopSubscription();
+    this.stationRequest = null;
+    this.stationDestinations = [];
     document.removeEventListener("visibilitychange", this.onVisible);
     document.removeEventListener("fullscreenchange", this.onFullscreen);
     document.removeEventListener("keydown", this.onKeydown);
@@ -461,7 +482,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
       const unsubscribe = await this.connection?.subscribeMessage?.(event => {
         if (token !== this.subscriptionToken) return;
         if (event?.data?.tv_guide_favorites) this.updateFavoriteRules(event.data.favorite_rules);
-        else if (!event?.data?.tv_remote_tuned) void this.load();
+        else {
+          if (!event?.data?.tv_remote_tuned) void this.load();
+          void this.loadRequestedStation();
+        }
       }, {
         type: `${API}/subscribe`, event_type: `${API}_tv_guide_changed`,
       });
@@ -469,7 +493,26 @@ class HaListManagerTvGuideCard extends HTMLElement {
         this.unsubscribe = unsubscribe;
       } else unsubscribe?.();
     } catch { /* The guide can load even if subscribing fails. */ }
-    if (this.isConnected && token === this.subscriptionToken) void this.load();
+    if (this.isConnected && token === this.subscriptionToken) this.onReconnect();
+  }
+
+  async loadRequestedStation() {
+    if (!this._hass || !this.config.show_last_requested || this.config.target_mode !== "fixed" || !this.config.default_player) return;
+    const request = this.stationRequest = {};
+    try {
+      const destinations = await this._hass.callWS({ type: `${API}/tv_guide/destinations`, language: this.language });
+      if (!this.isConnected || request !== this.stationRequest) return;
+      this.stationDestinations = destinations;
+      const index = this.requestedStationIndex();
+      this.frame?.querySelectorAll(".timeline-row").forEach((row, station) =>
+        row.toggleAttribute("data-last-requested", station === index));
+    } catch { /* The guide remains available if the marker cannot be refreshed. */ }
+  }
+
+  requestedStationIndex() {
+    if (!this.config.show_last_requested) return -1;
+    const marker = fixedStationTarget(this.config, this.stationDestinations || [])?.last_requested;
+    return marker ? this.data?.stations.findIndex(channel => channel.feed === marker.feed && channel.id === marker.station) ?? -1 : -1;
   }
 
   async load(keepPosition = false) {
@@ -590,7 +633,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     if (!node) return;
     const { action, view, station, show } = node.dataset;
     if (action === "guide-startup-accept") this.programmeWatchlist?.startup?.accept?.();
-    else if (action === "guide-startup-cancel") this.programmeWatchlist?.startup?.controller.abort();
+    else if (action === "guide-startup-cancel") this.programmeWatchlist?.startup?.cancel?.();
     else if (action === "collapse") {
       this.collapsed = !this.collapsed;
       if (this._hass && !this.hasAttribute("data-edit-preview")) {
@@ -914,7 +957,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     }
     if (!this.activeWatchlist(state) || state.page !== "programme") return;
     state.liveChoices = destinations.filter(item => item.available !== false);
-    const configured = this.liveDestination(this.config.default_player, state.liveChoices);
+    const configured = liveDestination(this.config.default_player, state.liveChoices);
     if (this.config.target_mode === "fixed") {
       if (!configured) {
         this.setLiveStatus(status, this.t("live_target_unavailable"), true);
@@ -930,7 +973,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     }
     let remembered;
     try { remembered = localStorage.getItem(LIVE_PLAYER_KEY); } catch { /* Storage is optional. */ }
-    const player = configured || this.liveDestination(remembered, available) || (available.length === 1 ? available[0] : null);
+    const player = configured || liveDestination(remembered, available) || (available.length === 1 ? available[0] : null);
     const w = key => escape(this.wt(key));
     const section = this.dialog.querySelector(".guide-live");
     section.innerHTML = `<form class="guide-live-form">
@@ -943,10 +986,6 @@ class HaListManagerTvGuideCard extends HTMLElement {
       ${this.liveStartupActions()}</form>`;
     this.programmeWatchlist.scrollPositions.live = 0;
     this.showWatchlistPage("live");
-  }
-
-  liveDestination(value, destinations) {
-    return destinations.find(item => item.id === value) || destinations.find(item => item.name === value);
   }
 
   liveStartupActions() {
@@ -995,10 +1034,18 @@ class HaListManagerTvGuideCard extends HTMLElement {
         feed_id: station.feed, station_id: station.id, start: programme.start, title: programme.title };
       const result = await globalThis.HaListManagerTvStartup(
         phase => this._hass.callWS({ ...request, startup: phase || "check" }),
-        (phase, { accept, seconds } = {}) => {
+        async ({ target_id, job_id }, cancel) => {
+          try {
+            return await this._hass.callWS({ type: `${API}/tv_guide/startup`, target_id, job_id, cancel, language: this.language });
+          } catch (error) {
+            if (this._hass.connection?.connected !== false && error?.code !== 3) throw error;
+          }
+        },
+        (phase, { accept, cancel, seconds } = {}) => {
           const wasHidden = actions.hidden;
           startup.accept = accept;
-          actions.hidden = phase === "sending";
+          startup.cancel = accept ? () => controller.abort() : cancel;
+          actions.hidden = !startup.cancel;
           actions.querySelector("[data-action=guide-startup-accept]").hidden = !accept;
           this.setLiveStatus(status, phase === "sending" ? this.t("live_pending")
             : this.t(`startup_${phase}`, { target: player.name, seconds }), phase === "ask");
@@ -1008,6 +1055,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
       controller.signal.throwIfAborted();
       state.startup = null;
       if (!this.activeWatchlist(state)) return;
+      if (result?.action === "cancelled") {
+        this.setLiveStatus(status, this.t("startup_cancelled"));
+        return;
+      }
       try { localStorage.setItem(LIVE_PLAYER_KEY, player.id); } catch { /* Storage is optional. */ }
       this.setLiveStatus(status);
       if (state.page !== page) return;
@@ -2040,6 +2091,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
         .filter(({ programme }) => programme.start < end && programme.end > start),
     }));
     const empty = data.some(row => row.shows.length) ? "" : `<p class="meta">${t("no_programme")}</p>`;
+    const requested = this.requestedStationIndex();
     const status = staleDay ? `<div class="guide-day-status">${error || loading}</div>` : error;
     return `${status}<div class="timeline" tabindex="0" aria-label="${t("timeline")}" ${staleDay ? 'inert aria-hidden="true"' : ""}
       style="--time-width:${width}px;--half-hour:${hourWidth / 2}px">
@@ -2047,7 +2099,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
       <div class="timeline-head"><span class="station">${this.config.station_display === "logo"
         ? `<span aria-label="${t("stations")}" title="${t("stations")}">${icon(ICON)}</span>` : t("stations")}</span><div class="axis">
         <div class="axis-highlight" aria-hidden="true" hidden></div>${labels.join("")}${primetimeBars}</div></div>
-      ${data.map(({channel, station, shows}) => `<div class="timeline-row"><div class="station">${this.station(channel)}</div>
+      ${data.map(({channel, station, shows}) => `<div class="timeline-row" ${station === requested ? "data-last-requested" : ""}><div class="station">${this.station(channel)}</div>
         <div class="track">${shows.map(({programme, index}) => {
           const left = (Math.max(start, programme.start) - start) / (end - start);
           const right = (Math.min(end, programme.end) - start) / (end - start);
@@ -2084,7 +2136,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const maxDay = this.day > lastDay ? this.day : lastDay;
     for (const [property, rgb] of [["--tv-header-accent", this.config.title_icon_color_rgb],
       ["--tv-primetime-color", this.config.primetime_color_rgb],
-      ["--tv-favorite-color", this.config.favorite_color_rgb]]) {
+      ["--tv-favorite-color", this.config.favorite_color_rgb],
+      ["--tv-requested-color", this.config.last_requested_color_rgb]]) {
       if (Array.isArray(rgb) && rgb.length === 3 && rgb.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
         this.frame.style.setProperty(property, `rgb(${rgb.join(", ")})`);
       } else this.frame.style.removeProperty(property);
@@ -2222,6 +2275,11 @@ const STYLE = `
   .station{display:flex;align-items:center;gap:7px;overflow-wrap:anywhere;padding:7px;background:var(--tv-row-surface,var(--tv-surface))}
   .timeline .station{position:sticky;left:0;z-index:2}
   .timeline-row.highlighted>.station{background:var(--tv-highlight)}
+  .timeline-row[data-last-requested]{
+    --tv-requested-border:var(--tv-requested-color,rgb(${REQUESTED_RGB.join(", ")}));
+    --tv-requested-edges:inset 0 1px var(--tv-requested-border),inset 0 -1px var(--tv-requested-border)}
+  .timeline-row[data-last-requested]>.station{box-shadow:var(--tv-requested-edges),inset 1px 0 var(--tv-requested-border)}
+  .timeline-row[data-last-requested]>.track{box-shadow:var(--tv-requested-edges),inset -1px 0 var(--tv-requested-border)}
   .station img{width:32px;height:28px;object-fit:contain;flex:none}.station strong{font-size:calc(.84rem * var(--tv-text-scale,1))}
   .timeline-head>.station{font-size:calc(1em * var(--tv-text-scale,1))}
   .axis{position:relative;background:repeating-linear-gradient(90deg,transparent 0 calc(var(--half-hour) - 1px),var(--tv-border) calc(var(--half-hour) - 1px) var(--half-hour))}

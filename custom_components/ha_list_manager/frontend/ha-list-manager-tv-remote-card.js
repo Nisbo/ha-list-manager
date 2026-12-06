@@ -370,13 +370,18 @@ class HaListManagerTvRemoteCard extends HTMLElement {
     }
     if (button.hasAttribute("data-retry")) { void this.load(); return; }
     if (button.hasAttribute("data-startup-accept")) { this.pending?.accept?.(); return; }
-    if (button.hasAttribute("data-startup-cancel")) { this.pending?.controller?.abort(); return; }
+    if (button.hasAttribute("data-startup-cancel")) { this.pending?.cancel?.(); return; }
     const target = this.target;
-    if (!target || this.pending || this.isPreview) return;
+    if (!target || this.isPreview) return;
     const command = button.dataset.control;
     const key = Number(button.dataset.station);
     const station = !command && target.available && target.stations.includes(key) && this.catalog.stations[key];
     if (!command && !station) return;
+    if (this.pending) {
+      if (!station || !this.pending.replaceable || this.pending.target !== target.id ||
+          (this.pending.feed === station.feed && this.pending.station === station.id)) return;
+      this.pending.controller.abort();
+    }
     const controller = station ? new AbortController() : null;
     const pending = this.pending = { target: target.id, feed: station?.feed, station: station?.id, command, controller };
     this.notice = { target: target.id, message: station ? this.t("sending", { name: station.name }) : this.t("control_sending") };
@@ -388,17 +393,30 @@ class HaListManagerTvRemoteCard extends HTMLElement {
         language: language(this._hass),
       };
       if (station) {
-        await globalThis.HaListManagerTvStartup(
+        const result = await globalThis.HaListManagerTvStartup(
           phase => this._hass.callWS({ ...request, startup: phase || "check" }),
-          (phase, { accept, seconds } = {}) => {
+          async ({ target_id, job_id }, cancel) => {
+            try {
+              return await this._hass.callWS({ type: `${API}/tv_guide/startup`, target_id, job_id, cancel, language: request.language });
+            } catch (error) {
+              if (this._hass.connection?.connected !== false && error?.code !== 3) throw error;
+            }
+          },
+          (phase, { accept, cancel, seconds } = {}) => {
             pending.accept = accept;
-            pending.startup = phase !== "sending";
+            pending.cancel = accept ? () => controller.abort() : cancel;
+            pending.replaceable = Boolean(cancel);
+            pending.startup = Boolean(pending.cancel);
             this.notice = { target: target.id, message: pending.startup
               ? this.startupText(phase, { target: target.name, seconds }) : this.t("sending", { name: station.name }) };
             this.syncControls();
           }, controller.signal,
         );
         controller.signal.throwIfAborted();
+        if (result?.action === "cancelled") {
+          this.notice = { target: target.id, message: this.startupText("cancelled") };
+          return;
+        }
       } else await this._hass.callWS(request);
       if (this.pending !== pending) return;
       if (station) void this.load(Symbol());
@@ -499,7 +517,7 @@ class HaListManagerTvRemoteCard extends HTMLElement {
       const executing = pending?.target === target?.id &&
         (row ? pending.feed === row.feed && pending.station === row.id : pending.command === control);
       setState(button, "aria-busy", executing ? "true" : "");
-      setState(button, "aria-disabled", pending ? "true" : "");
+      setState(button, "aria-disabled", pending && !(row && pending.replaceable && !executing) ? "true" : "");
     }
     if (keyboardFocus && focus.hidden) powerGroup?.querySelector("button:not([hidden]):enabled")?.focus({ preventScroll: true });
     const startup = this.frame.querySelector(".startup-actions");
