@@ -123,6 +123,8 @@ ingredients updates the shopping list without booking any inventory stock.
 
 ## Your Tandoor cookbook as a dashboard card
 
+![Tandoor cookbook and recipe overview](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tandoor-overview.png)
+
 Choose **Tandoor** in the dashboard card picker. Browse
 cookbooks, search recipes, adjust servings and read ingredients and preparation
 side by side on larger screens. Cooking checkmarks stay local to your browser.
@@ -148,6 +150,8 @@ a shopping list. Private API credentials remain in the backend.
 
 ## Watchlist
 
+![Watchlist with Continue watching, New episodes, and the series library](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/watchlist-dashboard.png)
+
 Add **HA List Manager · Watchlist** in the dashboard card picker. Enter your [TMDB API Read Access Token](https://www.themoviedb.org/settings/api) under **HA List Manager → Watchlist → Settings** to enable online search.
 
 Add films, film collections and series directly in the card. Mark films, seasons or individual episodes as watched and use genres or labels to filter your watchlist. Create labels or enable all global labels under **Labels → Watchlist**. Choose shared or personal watch progress. **Continue watching** opens the episode list at your next episode based on the episodes you marked as watched. **New episodes** shows upcoming episodes with air dates from TMDB. Favorites belong to your Home Assistant account. The optional **Show all** switch lists titles favorited by any user once. Each browser remembers the last open view.
@@ -156,6 +160,8 @@ Add films, film collections and series directly in the card. Mark films, seasons
 
 ## TV Guide
 
+![TV Guide with current broadcasts and highlighted favorites](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tv-guide-overview.png)
+
 Add Open-EPG or custom XMLTV feeds under **HA List Manager → TV Guide** and choose your stations. Use **Detect stations** to find matches while changing channels on your media player. Set the daily refresh time in your Home Assistant time zone and use the same station order in TV Guide and TV Remote.
 
 Browse listings with **Now**, **Tonight**, and a configurable prime-time window. Search programme titles and descriptions, highlight personal favorites, or look up a title on TMDB and add it to your Watchlist. **Open live** can send a channel command to a media player or run a script. With a fixed TV destination, the card can highlight the last station requested for that destination.
@@ -163,6 +169,8 @@ Browse listings with **Now**, **Tonight**, and a configurable prime-time window.
 [TV Guide, TV destinations, station mappings, and script example](https://github.com/Nisbo/ha-list-manager/wiki/TV-Guide)
 
 ## TV Remote
+
+![TV Remote with station logos, power control, and extra buttons](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tv-remote-overview.png)
 
 Add **TV Remote** to switch channels from your dashboard with station logos, names, or both. Set a fixed or preselected destination in the card editor. Media players and scripts can share reusable station mappings, and you can test each mapping in the administration panel.
 

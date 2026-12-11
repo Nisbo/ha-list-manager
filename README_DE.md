@@ -128,6 +128,8 @@ kein Inventarbestand gebucht.
 
 ## Dein Tandoor-Kochbuch als Dashboard-Karte
 
+![Tandoor-Übersicht mit Kochbüchern und Rezepten](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tandoor-overview.png)
+
 Wähle **Tandoor** in der Kartenauswahl des Dashboards.
 Durchstöbere Kochbücher, suche Rezepte, passe Portionen an und lies Zutaten und
 Zubereitung auf großen Bildschirmen nebeneinander. Koch-Häkchen bleiben lokal
@@ -154,6 +156,8 @@ bleiben im Backend.
 
 ## Watchlist
 
+![Watchlist mit Weiterschauen, neuen Folgen und Serienübersicht](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/watchlist-dashboard.png)
+
 Füge **HA List Manager · Watchlist** über die Kartenauswahl im Dashboard hinzu. Hinterlege unter **HA List Manager → Watchlist → Einstellungen** deinen [TMDB-Zugriffstoken mit Leserechten](https://www.themoviedb.org/settings/api), um die Online-Suche freizuschalten.
 
 Füge Filme, Filmreihen und Serien direkt in der Karte hinzu. Markiere Filme, Staffeln oder einzelne Folgen als gesehen und filtere nach Genres oder Labels. Unter **Labels → Watchlist** legst du eigene Labels an oder schaltest die globalen Labels gemeinsam ein. Den Gesehen-Status kannst du gemeinsam oder einzeln führen. **Weiterschauen** öffnet die Episodenliste bei der nächsten Folge anhand deiner Gesehen-Markierungen. **Neue Folgen** zeigt anstehende Folgen mit den Sendeterminen aus TMDB. Favoriten gehören zu deinem Home-Assistant-Konto. Mit **Alle anzeigen** siehst du die Favoriten aller Nutzer, jeden Titel einmal. Jeder Browser merkt sich die zuletzt geöffnete Ansicht.
@@ -162,6 +166,8 @@ Füge Filme, Filmreihen und Serien direkt in der Karte hinzu. Markiere Filme, St
 
 ## TV-Programm
 
+![TV-Programm mit laufenden Sendungen und markierten Favoriten](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tv-guide-overview.png)
+
 Füge unter **HA List Manager → TV-Programm** Quellen von Open-EPG oder eigene XMLTV-Quellen hinzu und wähle deine Sender. Mit **Sender erkennen** findest du passende Einträge, während du am Media Player umschaltest. Stelle die tägliche Aktualisierungszeit in der Zeitzone deiner Home-Assistant-Installation ein. TV-Programm und TV-Fernbedienung verwenden dieselbe Senderreihenfolge.
 
 Springe zu **Jetzt** oder **Heute Abend** und markiere deine Primetime. Durchsuche Sendungstitel und Beschreibungen, hebe persönliche Favoriten hervor oder suche einen Titel bei TMDB und füge ihn zur Watchlist hinzu. **Live öffnen** kann einen Senderbefehl an den Media Player senden oder ein Skript ausführen. Bei einem festen TV-Ziel kann die Karte den zuletzt für dieses Ziel angeforderten Sender markieren.
@@ -169,6 +175,8 @@ Springe zu **Jetzt** oder **Heute Abend** und markiere deine Primetime. Durchsuc
 [TV-Programm, TV-Ziele, Senderzuordnungen und Demo-Skript](https://github.com/Nisbo/ha-list-manager/wiki/TV-Guide-DE)
 
 ## TV-Fernbedienung
+
+![TV-Fernbedienung mit Senderlogos, Ein-Taste und Zusatztasten](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tv-remote-overview.png)
 
 Mit der Karte **TV-Fernbedienung** schaltest du direkt im Dashboard um. Wähle im Karteneditor ein festes oder vorausgewähltes Ziel und zeige Senderlogos, Namen oder beides an. Media Player und Skripte können dieselben Senderzuordnungen verwenden. Jede Zuordnung lässt sich in der Verwaltung einzeln testen.
 
