@@ -132,7 +132,8 @@ amount and category selection before adding anything.
 Use a Home Assistant **Panel** view for one card across the full page; the card
 adapts automatically. A fullscreen button is also available. With **Remember my
 place in this browser** enabled, your cookbook, search, page, open recipe,
-servings, checkmarks and scroll position survive a page reload. Multiple cards
+servings, and checkmarks survive a page reload. The card also restores the scroll
+position in the cookbook overview and inside the open recipe. Multiple cards
 on the same page can use different **Card IDs** to keep their places separate.
 Click the chef hat to enlarge the card within the dashboard, or the title to
 collapse it. Both controls are enabled by default and can be disabled separately.
@@ -143,19 +144,31 @@ checkboxes below the search field. These choices are remembered with your search
 The card uses the existing Tandoor connection and also supports browsing without
 a shopping list. Private API credentials remain in the backend.
 
+[Tandoor cookbook card guide](https://github.com/Nisbo/ha-list-manager/wiki/Chips-Dishes-and-Recipes#tandoor-cookbook-card)
+
 ## Watchlist
 
 Add **HA List Manager · Watchlist** in the dashboard card picker. Enter your [TMDB API Read Access Token](https://www.themoviedb.org/settings/api) under **HA List Manager → Watchlist → Settings** to enable online search.
 
-Add films, film collections and series directly in the card. Mark films, seasons or individual episodes as watched and use genres or labels to filter your watchlist. Create labels or enable all global labels under **Labels → Watchlist**. Choose shared or personal watch progress. Find your next unseen episode in **Continue watching**. Favorites belong to your Home Assistant account. The optional **Show all** switch lists titles favorited by any user once. Each browser remembers where you left off.
+Add films, film collections and series directly in the card. Mark films, seasons or individual episodes as watched and use genres or labels to filter your watchlist. Create labels or enable all global labels under **Labels → Watchlist**. Choose shared or personal watch progress. **Continue watching** opens the episode list at your next episode based on the episodes you marked as watched. **New episodes** shows upcoming episodes with air dates from TMDB. Favorites belong to your Home Assistant account. The optional **Show all** switch lists titles favorited by any user once. Each browser remembers the last open view.
 
 [Watchlist guide with screenshots and a demo TV script](https://github.com/Nisbo/ha-list-manager/wiki/Watchlist)
 
 ## TV Guide
 
-Set up your stations under **HA List Manager → TV Guide**, then add the **TV Guide** card to the dashboard. Browse XMLTV listings, search for broadcasts, and save personal TV favorites. A configurable Home Assistant script can open a station on your chosen device.
+Add Open-EPG or custom XMLTV feeds under **HA List Manager → TV Guide** and choose your stations. Use **Detect stations** to find matches while changing channels on your media player. Set the daily refresh time in your Home Assistant time zone and use the same station order in TV Guide and TV Remote.
 
-[TV Guide documentation and script example](https://github.com/Nisbo/ha-list-manager/wiki/TV-Guide)
+Browse listings with **Now**, **Tonight**, and a configurable prime-time window. Search programme titles and descriptions, highlight personal favorites, or look up a title on TMDB and add it to your Watchlist. **Open live** can send a channel command to a media player or run a script. With a fixed TV destination, the card can highlight the last station requested for that destination.
+
+[TV Guide, TV destinations, station mappings, and script example](https://github.com/Nisbo/ha-list-manager/wiki/TV-Guide)
+
+## TV Remote
+
+Add **TV Remote** to switch channels from your dashboard with station logos, names, or both. Set a fixed or preselected destination in the card editor. Media players and scripts can share reusable station mappings, and you can test each mapping in the administration panel.
+
+Configure power controls and extra buttons for actions such as toggling lights or running scripts. The card can highlight the last station command and use the media player's artwork as its background.
+
+[TV Remote card and power controls](https://github.com/Nisbo/ha-list-manager/wiki/TV-Remote)
 
 ## Categories and labels across all three list types
 
