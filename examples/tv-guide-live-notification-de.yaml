@@ -1,0 +1,29 @@
+alias: "HA List Manager · TV Guide Live Demo"
+description: "Zeigt die TV-Programm-Skriptvariablen in einer dauerhaften Benachrichtigung."
+icon: mdi:television-play
+mode: queued
+sequence:
+  - action: persistent_notification.create
+    data:
+      notification_id: ha_list_manager_tv_guide_live_demo
+      title: "TV-Programm · {{ station_name | default('Demo', true) }}"
+      message: |-
+        **Aktion:** {{ action | default('–', true) }}
+        **TV-Ziel:** {{ player | default('–', true) }}
+        **Test:** {{ 'Ja' if test | default(false) else 'Nein' }}
+        **Zuordnungswert:** {{ station_value | default('–', true) }}
+        **Sender:** {{ station_name | default('–', true) }} ({{ station_id | default('–', true) }})
+        **Quelle:** {{ feed_name | default('–', true) }} ({{ feed_id | default('–', true) }})
+        **Sendung:** {{ title | default('–', true) }}
+        **Untertitel:** {{ subtitle | default('–', true) }}
+        **Folge:** {{ episode | default('–', true) }}
+        **Beginn:** {{ start | default('–', true) }}
+        **Ende:** {{ end | default('–', true) }}
+        **Läuft gerade:** {{ 'Ja' if is_live | default(false) else 'Nein' }}
+        **Ausstrahlungsstatus:** {{ airing_status | default('–', true) }}
+        **Produktionsjahr:** {{ year | default('–', true) }}
+        **Genres:** {{ genres | default([], true) | join(', ') or '–' }}
+        **Länder:** {{ countries | default([], true) | join(', ') or '–' }}
+        **Bild-URL:** {{ image_url | default('–', true) }}
+
+        {{ description | default('', true) }}

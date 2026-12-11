@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from functools import wraps
 from typing import Any
 
 import probatio
 
-from homeassistant.auth.permissions.const import POLICY_READ
+from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
 from homeassistant.components import websocket_api
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -23,6 +24,13 @@ from .localization import (
     system_language,
     text as localized_text,
 )
+from .tv_playback import (
+    control_requests as tv_control_requests,
+    service_request as tv_service_request,
+    station_key as tv_station_key,
+    station_resolver as tv_station_resolver,
+    station_value as tv_station_value,
+)
 from .const import (
     DATABASE_SCHEMA_VERSION,
     DATA_WEBSOCKET_REGISTERED,
@@ -32,6 +40,7 @@ from .const import (
     EVENT_LISTS_CHANGED,
     EVENT_SCAN_PROCESSED,
     EVENT_SCANNER_TARGET_CHANGED,
+    EVENT_TV_GUIDE_CHANGED,
     LIST_TYPES,
     SCANNER_ACTIONS,
     SCANNER_ROUTING,
@@ -59,16 +68,28 @@ from .database import (
     ListNotFoundError,
     NotificationProfileNotFoundError,
     ProductNotFoundError,
+    ProductChipRenameRequired,
     DuplicateScannerAddressError,
     ScannerNotFoundError,
     ScopeChangeConfirmationRequired,
 )
 from .open_facts import OpenFactsLookupError, async_lookup_open_facts
+from .product_sources import product_source_settings, public_source_settings
 from .external_lists import ExternalListError
 from .entity_history_import import async_import_entity_history
 from .runtime import HaListManagerRuntime
+from .frontend_assets import assets_for
+from .panel import async_register_panel
 from .scanner import normalize_scanner_address
+from . import watchlist
+from .tmdb import Tmdb
+from .watchlist_cache import availability_key, streaming_region, valid_region, watchlist_cache
+from .watchlist_subscriptions import watchlist_subscriptions
+from .localization import current_language
+from .const import EVENT_WATCHLIST_CHANGED
 from .tandoor import TandoorClient, TandoorError, normalize_tandoor_url
+
+_LOGGER = logging.getLogger(__name__)
 
 NOTIFICATION_PROVIDERS = {"notify_entity", "notify_service", "ntfy", "persistent"}
 NOTIFICATION_FORMATS = {"plain", "markdown", "html"}
@@ -274,6 +295,8 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_get_list_script_settings)
     websocket_api.async_register_command(hass, websocket_set_list_script_settings)
     websocket_api.async_register_command(hass, websocket_info)
+    websocket_api.async_register_command(hass, websocket_frontend_info)
+    websocket_api.async_register_command(hass, websocket_frontend_renew)
     websocket_api.async_register_command(hass, websocket_list_favorites)
     websocket_api.async_register_command(hass, websocket_set_favorite)
     websocket_api.async_register_command(hass, websocket_list_lists)
@@ -289,6 +312,9 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_item_action_send)
     websocket_api.async_register_command(hass, websocket_update_item)
     websocket_api.async_register_command(hass, websocket_set_item_completed)
+    websocket_api.async_register_command(hass, websocket_check_item)
+    websocket_api.async_register_command(hass, websocket_todo_qr_preview)
+    websocket_api.async_register_command(hass, websocket_todo_qr_apply)
     websocket_api.async_register_command(hass, websocket_reorder_items)
     websocket_api.async_register_command(hass, websocket_delete_item)
     websocket_api.async_register_command(hass, websocket_list_products)
@@ -301,9 +327,34 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_get_settings)
     websocket_api.async_register_command(hass, websocket_update_settings)
     websocket_api.async_register_command(hass, websocket_test_tandoor)
+    websocket_api.async_register_command(hass, websocket_test_product_source)
+    websocket_api.async_register_command(hass, websocket_product_source_key)
     websocket_api.async_register_command(hass, websocket_list_tandoor_categories)
     websocket_api.async_register_command(hass, websocket_search_tandoor_recipes)
     websocket_api.async_register_command(hass, websocket_get_tandoor_recipe)
+    for handler in (websocket_watchlist_state, websocket_watchlist_catalog, websocket_watchlist_search,
+                    websocket_watchlist_title, websocket_watchlist_season,
+                    websocket_watchlist_cast, websocket_watchlist_preview, websocket_watchlist_filmography,
+                    websocket_watchlist_regions, websocket_watchlist_availability, websocket_watchlist_appearances,
+                    websocket_watchlist_subscriptions_get, websocket_watchlist_subscriptions_save,
+                    websocket_watchlist_progress, websocket_watchlist_resume_filter, websocket_watchlist_label,
+                    websocket_watchlist_label_settings, websocket_watchlist_favorite,
+                    websocket_watchlist_progress_mode, websocket_watchlist_continue,
+                    websocket_watchlist_management, websocket_watchlist_management_save,
+                    websocket_watchlist_sync, websocket_watchlist_play,
+                    websocket_watchlist_orders, websocket_watchlist_order_save):
+        websocket_api.async_register_command(hass, handler)
+    for handler in (websocket_tv_guide_settings, websocket_tv_guide_save, websocket_tv_guide_custom, websocket_tv_guide_remove_feed, websocket_tv_guide_refresh,
+                    websocket_tv_guide_programme, websocket_tv_guide_destinations, websocket_tv_guide_detect,
+                    websocket_tv_guide_search, websocket_tv_guide_playback_save,
+                    websocket_tv_guide_playback_change, websocket_tv_guide_action_change,
+                    websocket_tv_guide_playback_test, websocket_tv_guide_tune, websocket_tv_guide_startup,
+                    websocket_tv_remote_catalog, websocket_tv_remote_tune, websocket_tv_remote_control,
+                    websocket_tv_guide_favorites, websocket_tv_guide_favorite_timeline, websocket_tv_guide_favorite):
+        websocket_api.async_register_command(hass, handler)
+    websocket_api.async_register_command(hass, websocket_tandoor_library_info)
+    websocket_api.async_register_command(hass, websocket_tandoor_library_browse)
+    websocket_api.async_register_command(hass, websocket_tandoor_library_recipe)
     websocket_api.async_register_command(hass, websocket_list_categories)
     websocket_api.async_register_command(hass, websocket_list_category_rules)
     websocket_api.async_register_command(hass, websocket_set_category_rules)
@@ -328,6 +379,9 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_update_dish)
     websocket_api.async_register_command(hass, websocket_delete_dish)
     websocket_api.async_register_command(hass, websocket_add_dish_to_list)
+    websocket_api.async_register_command(hass, websocket_list_label_filters)
+    websocket_api.async_register_command(hass, websocket_save_label_filter)
+    websocket_api.async_register_command(hass, websocket_delete_label_filter)
     websocket_api.async_register_command(hass, websocket_list_important_chips)
     websocket_api.async_register_command(hass, websocket_set_important_chip)
     websocket_api.async_register_command(hass, websocket_list_inventory_lists)
@@ -351,7 +405,13 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_create_inventory_group)
     websocket_api.async_register_command(hass, websocket_update_inventory_group)
     websocket_api.async_register_command(hass, websocket_delete_inventory_group)
+    websocket_api.async_register_command(hass, websocket_camera_scan)
+    websocket_api.async_register_command(hass, websocket_product_camera_scan)
+    websocket_api.async_register_command(hass, websocket_product_scanner_target)
     websocket_api.async_register_command(hass, websocket_list_scanners)
+    websocket_api.async_register_command(hass, websocket_script_qr_list)
+    websocket_api.async_register_command(hass, websocket_script_qr_create)
+    websocket_api.async_register_command(hass, websocket_script_qr_delete)
     websocket_api.async_register_command(hass, websocket_create_scanner)
     websocket_api.async_register_command(hass, websocket_update_scanner)
     websocket_api.async_register_command(hass, websocket_delete_scanner)
@@ -478,6 +538,8 @@ async def websocket_legacy_import_apply(hass, connection, msg):
         EVENT_ITEMS_CHANGED,
         EVENT_LISTS_CHANGED,
         EVENT_INVENTORY_CHANGED,
+        EVENT_WATCHLIST_CHANGED,
+        EVENT_TV_GUIDE_CHANGED,
         EVENT_SCANNER_TARGET_CHANGED,
         EVENT_SCAN_PROCESSED,
     }),
@@ -490,6 +552,9 @@ async def websocket_subscribe(
     """Subscribe cards to their own updates without exposing the HA event bus."""
     @callback
     def forward_event(event) -> None:
+        data = event.as_dict().get("data", {})
+        if (data.get("label_filters") or data.get("watchlist_private") or data.get("tv_guide_favorites")) and data.get("user_id") != connection.user.id:
+            return
         connection.send_message(websocket_api.event_message(msg["id"], event.as_dict()))
 
     connection.subscriptions[msg["id"]] = hass.bus.async_listen(
@@ -788,6 +853,20 @@ async def websocket_import_entity_history(
     )
 
 
+@localized_command({probatio.Required("type"): f"{DOMAIN}/frontend/info"})
+async def websocket_frontend_info(hass, connection, msg):
+    """Allow every card user to detect an updated frontend without admin data."""
+    connection.send_result(msg["id"], assets_for(hass).info())
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/frontend/renew"})
+async def websocket_frontend_renew(hass, connection, msg):
+    """Renew only frontend URLs; never clear user data or browser storage."""
+    await async_register_panel(hass, renew=True)
+    connection.send_result(msg["id"], assets_for(hass).info())
+
+
 @websocket_api.require_admin
 @localized_command(
     {probatio.Required("type"): f"{DOMAIN}/info"}
@@ -858,7 +937,7 @@ async def websocket_set_favorite(
     """Add or remove one navigation favorite for the authenticated user."""
     allowed_sections = {
         "lists", "products", "categories", "labels", "chips", "dishes", "inventory",
-        "entity_history", "history", "notifications", "alexa", "settings", "backup", "statistics",
+        "entity_history", "history", "notifications", "alexa", "watchlist", "tv_guide", "settings", "backup", "statistics",
     }
     section = msg["section"].strip()
     if section not in allowed_sections:
@@ -1169,6 +1248,9 @@ async def websocket_list_lists(
         probatio.Optional("tandoor_include_ingredients", default=True): bool,
         probatio.Optional("tandoor_excluded_units", default=""): str,
         probatio.Optional("tandoor_result_limit", default=100): probatio.In({10, 25, 50, 100}),
+        probatio.Optional("auto_delete_completed"): bool,
+        probatio.Optional("auto_delete_delay_minutes"): probatio.All(int, probatio.Range(min=0,max=525600)),
+        probatio.Optional("auto_delete_confirm"): bool,
     }
 )
 async def websocket_create_list(
@@ -1192,6 +1274,9 @@ async def websocket_create_list(
             msg.get("tandoor_excluded_units"), maximum=500, required=False
         ) or ""
         record = await _runtime(hass).database.async_create_list(
+            auto_delete_completed=msg.get("auto_delete_completed", False),
+            auto_delete_delay_minutes=msg.get("auto_delete_delay_minutes", 0),
+            auto_delete_confirm=msg.get("auto_delete_confirm", False),
             name=name,
             list_type=list_type,
             icon=icon,
@@ -1253,6 +1338,9 @@ async def websocket_create_list(
         probatio.Optional("tandoor_excluded_units"): str,
         probatio.Optional("tandoor_result_limit"): probatio.In({10, 25, 50, 100}),
         probatio.Optional("confirm_scope_changes", default=False): bool,
+        probatio.Optional("auto_delete_completed"): bool,
+        probatio.Optional("auto_delete_delay_minutes"): probatio.All(int, probatio.Range(min=0,max=525600)),
+        probatio.Optional("auto_delete_confirm"): bool,
     }
 )
 async def websocket_update_list(
@@ -1273,6 +1361,9 @@ async def websocket_update_list(
             if "tandoor_excluded_units" in msg else None
         )
         updates: dict[str, Any] = {
+            "auto_delete_completed": msg.get("auto_delete_completed"),
+            "auto_delete_delay_minutes": msg.get("auto_delete_delay_minutes"),
+            "auto_delete_confirm": msg.get("auto_delete_confirm"),
             "name": name,
             "icon": icon,
             "enabled": msg.get("enabled"),
@@ -1454,6 +1545,35 @@ async def websocket_list_items(
     connection.send_result(msg["id"], result)
 
 
+_SHOPPING_PRODUCT_DETAILS_SCHEMA = {
+    probatio.Required("name"): str,
+    probatio.Optional("ean"): probatio.Any(str, None),
+    probatio.Optional("original_name"): probatio.Any(str, None),
+    probatio.Optional("brand"): probatio.Any(str, None),
+    probatio.Optional("package_quantity"): probatio.Any(str, None),
+    probatio.Optional("image_url"): probatio.Any(str, None),
+    probatio.Optional("category_id"): probatio.Any(str, None),
+    probatio.Optional("label_ids"): [str],
+    probatio.Optional("allow_duplicate_name"): bool,
+}
+
+
+def _shopping_product_details(data: dict | None) -> dict | None:
+    if data is None:
+        return None
+    return {
+        "name": _clean_text(data.get("name"), maximum=200, required=True),
+        "ean": _clean_ean(data.get("ean")),
+        "original_name": _clean_text(data.get("original_name"), maximum=200, required=False),
+        "brand": _clean_text(data.get("brand"), maximum=200, required=False),
+        "package_quantity": _clean_text(data.get("package_quantity"), maximum=100, required=False),
+        "image_url": _clean_text(data.get("image_url"), maximum=1000, required=False),
+        "category_id": _clean_text(data.get("category_id"), maximum=64, required=False),
+        "label_ids": _clean_label_ids(data.get("label_ids")),
+        "allow_duplicate_name": data.get("allow_duplicate_name") is True,
+    }
+
+
 @localized_command(
     {
         probatio.Required("type"): f"{DOMAIN}/items/create",
@@ -1464,6 +1584,7 @@ async def websocket_list_items(
         probatio.Optional("category_id"): probatio.Any(str, None),
         probatio.Optional("category"): probatio.Any(str, None),
         probatio.Optional("due_at"): probatio.Any(str, None),
+        probatio.Optional("monitoring_paused"): bool,
         probatio.Optional("recurrence_interval"): probatio.Any(int, None),
         probatio.Optional("recurrence_unit"): probatio.Any(
             probatio.In({"H", "D", "M"}), None
@@ -1473,6 +1594,10 @@ async def websocket_list_items(
         probatio.Optional("offer_only"): bool,
         probatio.Optional("remember_product_category"): bool,
         probatio.Optional("remember_product_labels"): bool,
+        probatio.Optional("create_product"): bool,
+        probatio.Optional("product_details"): _SHOPPING_PRODUCT_DETAILS_SCHEMA,
+        probatio.Optional("create_list_chip"): bool,
+        probatio.Optional("extras_request_id"): str,
     }
 )
 async def websocket_create_item(
@@ -1481,6 +1606,8 @@ async def websocket_create_item(
     msg: dict[str, Any],
 ) -> None:
     """Create an entry in a backend list."""
+    create_product = msg.get("create_product", False) or "product_details" in msg
+    create_list_chip = msg.get("create_list_chip", False)
     try:
         list_record = await _runtime(hass).database.async_get_list(msg["list_id"])
         values = {
@@ -1493,12 +1620,31 @@ async def websocket_create_item(
             "label_ids": _clean_label_ids(msg.get("label_ids")),
             "product_id": _clean_text(msg.get("product_id"), maximum=64, required=False),
         }
+        if "monitoring_paused" in msg and list_record.list_type != "todo":
+            raise ValueError(localized_text("backend.todo_monitoring_only"))
         recurrence_interval, recurrence_unit = _clean_recurrence(
             msg.get("recurrence_interval"), msg.get("recurrence_unit")
         )
         if list_record.list_type != "todo" and recurrence_interval is not None:
             raise ValueError(localized_text("errors.recurrence_todo_only"))
-        if list_record.provider == "bring":
+        if create_product or create_list_chip or "extras_request_id" in msg:
+            request_id = None
+            if "extras_request_id" in msg:
+                from uuid import UUID
+
+                try:
+                    request_id = str(UUID(msg["extras_request_id"]))
+                except ValueError:
+                    raise ValueError(localized_text("errors.request_id_invalid")) from None
+            record = await _runtime(hass).database.async_save_shopping_item_with_extras(
+                msg["list_id"], {
+                    **values, "due_at": _clean_text(msg.get("due_at"), maximum=40, required=False),
+                    "remember_product_category": msg.get("remember_product_category", False),
+                    "remember_product_labels": msg.get("remember_product_labels", False),
+                }, create_product=create_product, create_list_chip=create_list_chip, request_id=request_id,
+                product_details=_shopping_product_details(msg.get("product_details")),
+            )
+        elif list_record.provider == "bring":
             if msg.get("remember_product_category", False) or msg.get("remember_product_labels", False):
                 raise ValueError(localized_text("backend.local_shopping_target_required"))
             record = await _runtime(hass).external_lists.async_create_item(
@@ -1514,6 +1660,7 @@ async def websocket_create_item(
                 recurrence_interval, recurrence_unit, values["offer_only"],
                 msg.get("remember_product_category", False),
                 msg.get("remember_product_labels", False),
+                msg.get("monitoring_paused", False),
             )
     except ValueError as error:
         _send_input_error(connection, msg, error)
@@ -1522,6 +1669,9 @@ async def websocket_create_item(
         _send_error(connection,
             msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.list_not_found")
         )
+        return
+    except DuplicateEANError:
+        _send_error(connection, msg["id"], "ean_already_exists", localized_text("errors.ean_assigned"))
         return
     except ExternalListError as error:
         _send_error(connection, msg["id"], "external_list_error", error)
@@ -1533,9 +1683,9 @@ async def websocket_create_item(
         return
     if list_record.provider != "bring":
         _fire_items_changed(hass, record.list_id)
-        if msg.get("remember_product_labels", False):
+        if create_product or msg.get("remember_product_labels", False):
             _fire_lists_changed(hass)
-        elif msg.get("remember_product_category", False):
+        elif create_list_chip or msg.get("remember_product_category", False):
             _fire_lists_changed(hass, record.list_id)
     connection.send_result(msg["id"], {"item": record.as_dict()})
 
@@ -1629,6 +1779,8 @@ async def websocket_item_action_send(hass, connection, msg) -> None:
         probatio.Optional("category_id"): probatio.Any(str, None),
         probatio.Optional("category"): probatio.Any(str, None),
         probatio.Optional("due_at"): probatio.Any(str, None),
+        probatio.Optional("monitoring_paused"): bool,
+        probatio.Optional("mark_checked"): bool,
         probatio.Optional("recurrence_interval"): probatio.Any(int, None),
         probatio.Optional("recurrence_unit"): probatio.Any(
             probatio.In({"H", "D", "M"}), None
@@ -1639,6 +1791,8 @@ async def websocket_item_action_send(hass, connection, msg) -> None:
         probatio.Optional("offer_only"): bool,
         probatio.Optional("remember_product_category"): bool,
         probatio.Optional("remember_product_labels"): bool,
+        probatio.Optional("create_product"): bool,
+        probatio.Optional("product_details"): _SHOPPING_PRODUCT_DETAILS_SCHEMA,
     }
 )
 async def websocket_update_item(
@@ -1647,6 +1801,7 @@ async def websocket_update_item(
     msg: dict[str, Any],
 ) -> None:
     """Update an entry in a backend list."""
+    create_product = msg.get("create_product", False) or "product_details" in msg
     try:
         updates = {
             "name": _clean_text(msg["name"], maximum=200, required=True),
@@ -1670,6 +1825,11 @@ async def websocket_update_item(
             )
         existing = await _runtime(hass).database.async_get_item(msg["item_id"])
         list_record = await _runtime(hass).database.async_get_list(existing.list_id)
+        if any(key in msg for key in ("monitoring_paused", "mark_checked")) and list_record.list_type != "todo":
+            raise ValueError(localized_text("backend.todo_monitoring_only"))
+        for key in ("monitoring_paused", "mark_checked"):
+            if key in msg:
+                updates[key] = msg[key]
         if "recurrence_interval" in msg or "recurrence_unit" in msg:
             recurrence_interval, recurrence_unit = _clean_recurrence(
                 msg.get("recurrence_interval"), msg.get("recurrence_unit")
@@ -1681,7 +1841,12 @@ async def websocket_update_item(
             raise ValueError(localized_text("errors.recurrence_todo_only"))
         updates["recurrence_interval"] = recurrence_interval
         updates["recurrence_unit"] = recurrence_unit
-        if list_record.provider == "bring":
+        if create_product:
+            record = await _runtime(hass).database.async_save_shopping_item_with_extras(
+                existing.list_id, updates, create_product=True, item_id=existing.id,
+                product_details=_shopping_product_details(msg.get("product_details")),
+            )
+        elif list_record.provider == "bring":
             if msg.get("remember_product_category", False) or msg.get("remember_product_labels", False):
                 raise ValueError(localized_text("backend.local_shopping_target_required"))
             record = await _runtime(hass).external_lists.async_update_item(
@@ -1701,6 +1866,9 @@ async def websocket_update_item(
             msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.item_not_found")
         )
         return
+    except DuplicateEANError:
+        _send_error(connection, msg["id"], "ean_already_exists", localized_text("errors.ean_assigned"))
+        return
     except ExternalListError as error:
         _send_error(connection, msg["id"], "external_list_error", error)
         return
@@ -1711,7 +1879,7 @@ async def websocket_update_item(
         return
     if list_record.provider != "bring":
         _fire_items_changed(hass, record.list_id)
-        if msg.get("remember_product_labels", False):
+        if create_product or msg.get("remember_product_labels", False):
             _fire_lists_changed(hass)
         elif msg.get("remember_product_category", False):
             _fire_lists_changed(hass, record.list_id)
@@ -1753,6 +1921,52 @@ async def websocket_set_item_completed(
     if list_record.provider != "bring":
         _fire_items_changed(hass, record.list_id)
     connection.send_result(msg["id"], {"item": record.as_dict()})
+
+
+@localized_command(
+    {
+        probatio.Required("type"): f"{DOMAIN}/items/check",
+        probatio.Required("item_id"): str,
+    }
+)
+async def websocket_check_item(hass, connection, msg):
+    """Set only the task's last-check timestamp using the backend clock."""
+    try:
+        record = await _runtime(hass).database.async_check_item(msg["item_id"])
+    except ListItemNotFoundError:
+        _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.item_not_found"))
+        return
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    _fire_items_changed(hass, record.list_id)
+    connection.send_result(msg["id"], {"item": record.as_dict()})
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/todo_qr/preview", probatio.Required("code"): str})
+async def websocket_todo_qr_preview(hass, connection, msg):
+    from .todo_qr import parse_code, validate_task
+    try:
+        item_id, action = parse_code(msg["code"])
+        item = await _runtime(hass).database.async_get_item(item_id)
+        target = await _runtime(hass).database.async_get_list(item.list_id)
+        validate_task(item, target, action)
+    except (ValueError, ListItemNotFoundError, ListNotFoundError):
+        _send_input_error(connection, msg, ValueError(localized_text("todoqr.unavailable")))
+        return
+    connection.send_result(msg["id"], {"item": item.as_dict(), "list_name": target.name, "action": action})
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/todo_qr/apply", probatio.Required("code"): str, probatio.Required("request_id"): str})
+async def websocket_todo_qr_apply(hass, connection, msg):
+    try:
+        result = await _runtime(hass).database.async_apply_todo_qr(msg["code"], msg["request_id"], hass.config.time_zone)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    if not result["duplicate"]:
+        _fire_items_changed(hass, result["item"]["list_id"])
+    connection.send_result(msg["id"], result)
 
 
 @localized_command(
@@ -1942,9 +2156,9 @@ async def websocket_lookup_product(
 
     try:
         lookup = await async_lookup_open_facts(hass, ean)
-    except OpenFactsLookupError:
+    except OpenFactsLookupError as error:
         _send_error(connection,
-            msg["id"], "lookup_unavailable", localized_text("errors.open_facts_unavailable")
+            msg["id"], "lookup_unavailable", getattr(error, "message", localized_text("errors.open_facts_unavailable"))
         )
         return
     if lookup is None:
@@ -1954,13 +2168,26 @@ async def websocket_lookup_product(
         return
 
     connection.send_result(
-        msg["id"], {"duplicate": None, "product": {"ean": ean, **lookup}}
+        msg["id"], {"duplicate": None, "product": {"ean": ean, **lookup}, "lookup_source": getattr(lookup, "lookup_source", "off")}
     )
+
+
+async def _save_product_request(hass, connection, msg, product_id=None, **details):
+    runtime = _runtime(hass)
+    if msg.get("scan_id"):
+        return await runtime.scanner.async_resolve_product_scan(
+            msg["scan_id"], _clean_scan_session(msg.get("session_id", "")), connection,
+            product_id=product_id, **details)
+    if product_id is not None:
+        return await runtime.database.async_update_product(product_id, **details)
+    return await runtime.database.async_create_product(**details)
 
 
 @localized_command(
     {
         probatio.Required("type"): f"{DOMAIN}/products/create",
+        probatio.Optional("scan_id"): str,
+        probatio.Optional("session_id"): str,
         probatio.Optional("ean"): probatio.Any(str, None),
         probatio.Required("name"): str,
         probatio.Optional("original_name"): probatio.Any(str, None),
@@ -1978,8 +2205,11 @@ async def websocket_create_product(
     msg: dict[str, Any],
 ) -> None:
     """Create a product."""
+    if msg.get("scan_id") and not connection.user.is_admin:
+        _send_error(connection, msg["id"], websocket_api.ERR_UNAUTHORIZED, localized_text("errors.unauthorized"))
+        return
     try:
-        product = await _runtime(hass).database.async_create_product(
+        product = await _save_product_request(hass, connection, msg,
             ean=_clean_ean(msg.get("ean")),
             name=_clean_text(msg["name"], maximum=200, required=True),
             original_name=_clean_text(
@@ -2013,8 +2243,13 @@ async def websocket_create_product(
 @localized_command(
     {
         probatio.Required("type"): f"{DOMAIN}/products/update",
+        probatio.Optional("scan_id"): str,
+        probatio.Optional("session_id"): str,
         probatio.Required("product_id"): str,
         probatio.Optional("list_id"): str,
+        probatio.Optional("confirm_chip_rename"): bool,
+        probatio.Optional("rename_matching_chips"): bool,
+        probatio.Optional("chip_rename_from"): str,
         probatio.Optional("ean"): probatio.Any(str, None),
         probatio.Required("name"): str,
         probatio.Optional("original_name"): probatio.Any(str, None),
@@ -2032,9 +2267,14 @@ async def websocket_update_product(
     msg: dict[str, Any],
 ) -> None:
     """Update a product."""
+    if msg.get("scan_id") and not connection.user.is_admin:
+        _send_error(connection, msg["id"], websocket_api.ERR_UNAUTHORIZED, localized_text("errors.unauthorized"))
+        return
     try:
-        product = await _runtime(hass).database.async_update_product(
+        product = await _save_product_request(hass, connection, msg,
             msg["product_id"],
+            rename_matching_chips=msg.get("rename_matching_chips", None if msg.get("confirm_chip_rename") else False),
+            chip_rename_from=msg.get("chip_rename_from"),
             ean=_clean_ean(msg.get("ean")),
             name=_clean_text(msg["name"], maximum=200, required=True),
             original_name=_clean_text(
@@ -2053,6 +2293,9 @@ async def websocket_update_product(
                 if "category_ids" in msg else None
             ),
         )
+    except ProductChipRenameRequired as error:
+        connection.send_result(msg["id"], {"chip_rename_confirmation": error.confirmation})
+        return
     except ValueError as error:
         _send_input_error(connection, msg, error)
         return
@@ -2174,10 +2417,13 @@ async def websocket_get_settings(
     msg: dict[str, Any],
 ) -> None:
     """Return backend product-name defaults."""
-    options = _runtime(hass).config_entry.options
+    runtime = _runtime(hass)
+    options = runtime.config_entry.options
+    database = runtime.database
     connection.send_result(
         msg["id"],
         {
+            "watchlist_preferences": await database._async_run(watchlist.preferences, database),
             "append_brand_to_product_name": bool(
                 options.get("append_brand_to_product_name", False)
             ),
@@ -2188,6 +2434,11 @@ async def websocket_get_settings(
             "scanner_default_action": options.get("scanner_default_action", "add"),
             "tandoor_url": options.get("tandoor_url"),
             "tandoor_token_configured": bool(options.get("tandoor_token")),
+            "tmdb_token_configured": bool(options.get("tmdb_token")),
+            "watchlist_region": options.get("watchlist_region"),
+            "watchlist_share_subscriptions": bool(options.get("watchlist_share_subscriptions", False)),
+            "watchlist_home_region": streaming_region(hass, {}),
+            **public_source_settings(options),
         },
     )
 
@@ -2202,6 +2453,19 @@ async def websocket_get_settings(
         probatio.Optional("scanner_default_action"): probatio.In(SCANNER_ACTIONS),
         probatio.Optional("tandoor_url"): probatio.Any(str, None),
         probatio.Optional("tandoor_token"): probatio.Any(str, None),
+        probatio.Optional("tmdb_token"): probatio.Any(str, None),
+        probatio.Optional("watchlist_region"): probatio.Any(str, None),
+        probatio.Optional("watchlist_share_subscriptions"): bool,
+        probatio.Optional("watchlist_preferences"): {
+            probatio.Required("default_mode"): probatio.In({"shared", "personal"}),
+            probatio.Required("allow_override"): bool,
+            probatio.Required("show_all_favorites"): bool,
+        },
+        probatio.Optional("product_data_source"): probatio.In(["off", "custom"]),
+        probatio.Optional("product_api_url"): probatio.Any(str, None),
+        probatio.Optional("product_api_key"): probatio.Any(str, None),
+        probatio.Optional("product_fallback_missing"): bool,
+        probatio.Optional("product_fallback_error"): bool,
     }
 )
 async def websocket_update_settings(
@@ -2211,7 +2475,11 @@ async def websocket_update_settings(
 ) -> None:
     """Update backend product-name defaults."""
     runtime = _runtime(hass)
-    options = dict(runtime.config_entry.options)
+    try:
+        options = product_source_settings(dict(runtime.config_entry.options), msg)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
     tandoor_url = (
         normalize_tandoor_url(msg.get("tandoor_url"))
         if "tandoor_url" in msg
@@ -2236,14 +2504,70 @@ async def websocket_update_settings(
             ),
         }
     )
+    if "tmdb_token" in msg:
+        token = (msg["tmdb_token"] or "").strip()
+        if len(token) > 2048 or token and not all(char.isascii() and char.isprintable() and not char.isspace() for char in token):
+            _send_error(connection, msg["id"], "invalid_input", localized_text("watchlist.credentials"))
+            return
+        if token:
+            options["tmdb_token"] = token
+        else:
+            options.pop("tmdb_token", None)
+    if "watchlist_region" in msg:
+        region = msg["watchlist_region"]
+        if region is not None and not valid_region(region):
+            _send_error(connection, msg["id"], "invalid_input", localized_text("watchlist.invalid_region"))
+            return
+        options["watchlist_region"] = region
+    if "watchlist_share_subscriptions" in msg:
+        options["watchlist_share_subscriptions"] = msg["watchlist_share_subscriptions"]
+    database = runtime.database
+    if prefs := msg.get("watchlist_preferences"):
+        preferences = await database._async_run(
+            watchlist.set_preferences, database, prefs["default_mode"], prefs["allow_override"], prefs["show_all_favorites"],
+        )
+    else:
+        preferences = await database._async_run(watchlist.preferences, database)
     hass.config_entries.async_update_entry(runtime.config_entry, options=options)
+    if {"tmdb_token", "watchlist_region", "watchlist_share_subscriptions"}.intersection(msg) or prefs:
+        hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {})
     connection.send_result(
         msg["id"],
         {
-            **{key: value for key, value in options.items() if key != "tandoor_token"},
+            "watchlist_preferences": preferences,
+            **{key: value for key, value in options.items() if key not in {"tandoor_token", "product_api_key", "tmdb_token"}},
+            "tmdb_token_configured": bool(options.get("tmdb_token")),
+            "watchlist_home_region": streaming_region(hass, {}),
+            "watchlist_share_subscriptions": bool(options.get("watchlist_share_subscriptions", False)),
             "tandoor_token_configured": bool(options.get("tandoor_token")),
+            **public_source_settings(options),
         },
     )
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/product_source/key"})
+async def websocket_product_source_key(hass, connection, msg):
+    """Reveal a saved credential only on an explicit administrator request."""
+    connection.send_result(msg["id"], {"key": _runtime(hass).config_entry.options.get("product_api_key", "")})
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/product_source/test",
+    probatio.Optional("product_data_source"): probatio.In(["off", "custom"]),
+    probatio.Optional("product_api_url"): probatio.Any(str, None),
+    probatio.Optional("product_api_key"): probatio.Any(str, None),
+})
+async def websocket_test_product_source(hass, connection, msg):
+    """Probe only the selected source: no saving, fallback or product creation."""
+    try:
+        options = product_source_settings(_runtime(hass).config_entry.options, msg)
+        result = await async_lookup_open_facts(hass, "4062139025398", options=options, probe=True)
+    except (ValueError, OpenFactsLookupError) as error:
+        _send_error(connection, msg["id"], "lookup_unavailable", getattr(error, "message", str(error)))
+        return
+    connection.send_result(msg["id"], {"connected": True, "product_found": result is not None})
 
 
 def _tandoor_client(hass: HomeAssistant) -> TandoorClient:
@@ -2386,6 +2710,53 @@ async def websocket_get_tandoor_recipe(
         _send_error(connection, msg["id"], "tandoor_error", error)
         return
     connection.send_result(msg["id"], {"recipe": recipe})
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tandoor/library/info"})
+async def websocket_tandoor_library_info(hass, connection, msg):
+    """Read-only cookbook access for authenticated dashboard users."""
+    options = _runtime(hass).config_entry.options
+    configured = bool(options.get("tandoor_url") and options.get("tandoor_token"))
+    try:
+        books = await _tandoor_client(hass).async_library_books() if configured else []
+    except (TandoorError, ValueError) as error:
+        _send_error(connection, msg["id"], "tandoor_error", error)
+        return
+    connection.send_result(msg["id"], {"configured": configured, "books": books})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tandoor/library/browse",
+    probatio.Optional("query", default=""): str,
+    probatio.Optional("book_id"): probatio.All(int, probatio.Range(min=1)),
+    probatio.Optional("include_ingredients", default=False): bool,
+    probatio.Optional("include_text", default=False): bool,
+    probatio.Optional("page", default=1): probatio.All(int, probatio.Range(min=1, max=100000)),
+    probatio.Optional("page_size", default=24): probatio.All(int, probatio.Range(min=1, max=48)),
+})
+async def websocket_tandoor_library_browse(hass, connection, msg):
+    try:
+        result = await _tandoor_client(hass).async_library(
+            (_clean_text(msg["query"], maximum=200, required=False) or ""), msg.get("book_id"), msg["page"], msg["page_size"],
+            include_ingredients=msg["include_ingredients"], include_text=msg["include_text"])
+        result["recipes"] = [_relay_tandoor_image(hass, recipe) for recipe in result["recipes"]]
+    except (TandoorError, ValueError) as error:
+        _send_error(connection, msg["id"], "tandoor_error", error)
+        return
+    connection.send_result(msg["id"], result)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tandoor/library/recipe",
+    probatio.Required("recipe_id"): probatio.All(int, probatio.Range(min=1)),
+})
+async def websocket_tandoor_library_recipe(hass, connection, msg):
+    try:
+        recipe = await _tandoor_client(hass).async_recipe(msg["recipe_id"])
+    except (TandoorError, ValueError) as error:
+        _send_error(connection, msg["id"], "tandoor_error", error)
+        return
+    connection.send_result(msg["id"], {"recipe": _relay_tandoor_image(hass, recipe)})
 
 
 @websocket_api.require_admin
@@ -2654,6 +3025,8 @@ async def websocket_list_categories(
         probatio.Optional("color"): probatio.Any(str, None),
         probatio.Optional("position"): probatio.Any(int, None),
         probatio.Optional("rules"): [str],
+        probatio.Optional("source_category"): str,
+        probatio.Optional("source_list_id"): str,
     }
 )
 async def websocket_create_category(
@@ -2675,8 +3048,11 @@ async def websocket_create_category(
             icon=_clean_text(msg.get("icon"), maximum=100, required=False),
             color=_clean_color(msg.get("color")),
             position=_clean_category_position(msg.get("position")),
+            source_category=_clean_text(msg["source_category"], maximum=100, required=True) if "source_category" in msg else None,
+            source_list_id=_clean_text(msg["source_list_id"], maximum=100, required=True) if "source_list_id" in msg else None,
+            rules=patterns,
         )
-        rules = await database.async_replace_category_rules(category.id, patterns)
+        rules = await database.async_list_category_rules(category.id)
     except ValueError as error:
         if category is not None:
             await database.async_delete_category(category.id)
@@ -2687,7 +3063,7 @@ async def websocket_create_category(
             msg["id"], "category_already_exists", localized_text("errors.category_exists")
         )
         return
-    except ListNotFoundError:
+    except (ListNotFoundError, CategoryNotFoundError):
         _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.list_not_found"))
         return
     _fire_lists_changed(hass)
@@ -2931,6 +3307,7 @@ async def websocket_list_labels(
     {
         probatio.Required("type"): f"{DOMAIN}/labels/create",
         probatio.Required("name"): str,
+        probatio.Optional("hide_in_items", default=False): bool,
         probatio.Optional("icon"): probatio.Any(str, None),
         probatio.Optional("color"): probatio.Any(str, None),
         probatio.Optional("scope", default="global"): probatio.In(
@@ -2950,6 +3327,7 @@ async def websocket_create_label(
     """Create a reusable label."""
     try:
         label = await _runtime(hass).database.async_create_label(
+            hide_in_items=msg["hide_in_items"],
             name=_clean_text(msg["name"], maximum=100, required=True),
             icon=_clean_text(msg.get("icon"), maximum=100, required=False),
             color=_clean_color(msg.get("color")),
@@ -2973,6 +3351,7 @@ async def websocket_create_label(
         probatio.Required("type"): f"{DOMAIN}/labels/update",
         probatio.Required("label_id"): str,
         probatio.Required("name"): str,
+        probatio.Optional("hide_in_items", default=False): bool,
         probatio.Optional("icon"): probatio.Any(str, None),
         probatio.Optional("color"): probatio.Any(str, None),
         probatio.Optional("scope", default="global"): probatio.In(
@@ -2993,6 +3372,7 @@ async def websocket_update_label(
     try:
         label = await _runtime(hass).database.async_update_label(
             msg["label_id"],
+            hide_in_items=msg["hide_in_items"],
             name=_clean_text(msg["name"], maximum=100, required=True),
             icon=_clean_text(msg.get("icon"), maximum=100, required=False),
             color=_clean_color(msg.get("color")),
@@ -3331,6 +3711,62 @@ async def websocket_add_dish_to_list(
     connection.send_result(msg["id"], result)
 
 
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/label_filters/list",
+    probatio.Required("list_id"): str,
+})
+async def websocket_list_label_filters(hass, connection, msg) -> None:
+    try:
+        filters = await _runtime(hass).database.async_list_label_filters(connection.user.id, msg["list_id"])
+    except ListNotFoundError:
+        _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("backend.list_not_found"))
+        return
+    connection.send_result(msg["id"], {"filters": filters})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/label_filters/save",
+    probatio.Required("list_id"): str,
+    probatio.Optional("filter_id"): str,
+    probatio.Required("name"): str,
+    probatio.Required("label_ids"): [str],
+    probatio.Required("include_unlabeled"): bool,
+    probatio.Optional("revision"): int,
+})
+async def websocket_save_label_filter(hass, connection, msg) -> None:
+    try:
+        record = await _runtime(hass).database.async_save_label_filter(
+            connection.user.id, msg["list_id"], msg.get("filter_id"), msg["name"],
+            msg["label_ids"], msg["include_unlabeled"], msg.get("revision"))
+    except ListNotFoundError:
+        _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("backend.list_not_found"))
+        return
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    hass.bus.async_fire(EVENT_LISTS_CHANGED, {"list_id": msg["list_id"],
+                        "user_id": connection.user.id, "label_filters": True})
+    connection.send_result(msg["id"], {"filter": record})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/label_filters/delete",
+    probatio.Required("list_id"): str,
+    probatio.Required("filter_id"): str,
+    probatio.Required("revision"): int,
+})
+async def websocket_delete_label_filter(hass, connection, msg) -> None:
+    try:
+        await _runtime(hass).database.async_delete_label_filter(
+            connection.user.id, msg["list_id"], msg["filter_id"], msg["revision"])
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    hass.bus.async_fire(EVENT_LISTS_CHANGED, {"list_id": msg["list_id"],
+                        "user_id": connection.user.id, "label_filters": True})
+    connection.send_result(msg["id"])
+
+
 @localized_command(
     {
         probatio.Required("type"): f"{DOMAIN}/chips/important/list",
@@ -3548,9 +3984,9 @@ async def websocket_inventory_lookup_product(
         return
     try:
         lookup = await async_lookup_open_facts(hass, ean)
-    except OpenFactsLookupError:
+    except OpenFactsLookupError as error:
         _send_error(connection,
-            msg["id"], "lookup_unavailable", localized_text("errors.open_facts_unavailable")
+            msg["id"], "lookup_unavailable", getattr(error, "message", localized_text("errors.open_facts_unavailable"))
         )
         return
     if lookup is None:
@@ -3562,6 +3998,7 @@ async def websocket_inventory_lookup_product(
         msg["id"],
         {
             "local": False,
+            "lookup_source": getattr(lookup, "lookup_source", "off"),
             "product": {
                 "ean": ean,
                 "name": _inventory_product_name(
@@ -3734,9 +4171,9 @@ async def websocket_add_inventory_product(
                 category_id=category_id,
                 category=category,
             )
-    except OpenFactsLookupError:
+    except OpenFactsLookupError as error:
         _send_error(connection,
-            msg["id"], "lookup_unavailable", localized_text("errors.open_facts_unavailable")
+            msg["id"], "lookup_unavailable", getattr(error, "message", localized_text("errors.open_facts_unavailable"))
         )
         return
     except (ListNotFoundError, InventoryListRequiredError, ProductNotFoundError, CategoryNotFoundError):
@@ -4232,12 +4669,158 @@ def _scanner_route_values(msg: dict[str, Any]) -> tuple[str, str | None, str | N
 
 
 @websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/scanner/products/camera",
+    probatio.Required("ean"): str,
+    probatio.Required("request_id"): str,
+})
+async def websocket_product_camera_scan(hass, connection, msg):
+    from uuid import UUID, uuid5, NAMESPACE_URL
+    try:
+        request_id = str(UUID(msg["request_id"]))
+        scan_id = str(uuid5(NAMESPACE_URL, f"ha-list-manager:product-camera:{connection.user.id}:{request_id}"))
+        result = await _runtime(hass).scanner.async_queue_product_scan(
+            _clean_ean(msg["ean"]), scan_id=scan_id)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/scanner/products/target/set"})
+async def websocket_product_scanner_target(hass, connection, msg):
+    target = await _runtime(hass).scanner.async_set_product_target()
+    connection.send_result(msg["id"], {"target": target.as_dict()})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/scanner/camera",
+    probatio.Required("list_id"): str,
+    probatio.Required("ean"): str,
+    probatio.Required("request_id"): str,
+    probatio.Optional("quantity", default=1): int,
+    probatio.Optional("confirm", default=False): bool,
+    probatio.Optional("name"): str,
+    probatio.Optional("description"): probatio.Any(str,None),
+    probatio.Optional("category_id"): probatio.Any(str,None),
+    probatio.Optional("category"): probatio.Any(str,None),
+    probatio.Optional("label_ids", default=[]): [str],
+    probatio.Optional("offer_only", default=False): bool,
+    probatio.Optional("remember_product_category", default=False): bool,
+    probatio.Optional("remember_product_labels", default=False): bool,
+    probatio.Optional("brand"): probatio.Any(str,None),
+    probatio.Optional("package_quantity"): probatio.Any(str,None),
+    probatio.Optional("image_url"): probatio.Any(str,None),
+    probatio.Optional("product_source"): probatio.In(["manual","open_food_facts"]),
+})
+async def websocket_camera_scan(hass, connection, msg):
+    try:
+        from uuid import UUID
+        request_id = str(UUID(msg["request_id"]))
+        details = None
+        product_data = None
+        if msg["confirm"]:
+            details = {
+                "name": _clean_text(msg.get("name"), maximum=200, required=True),
+                "description": _clean_text(msg.get("description"), maximum=2000, required=False),
+                "category_id": _clean_text(msg.get("category_id"),maximum=64,required=False),
+                "category": _clean_text(msg.get("category"),maximum=100,required=False),
+                "label_ids": _clean_label_ids(msg["label_ids"]),
+                "offer_only": msg["offer_only"],
+                "remember_product_category": msg["remember_product_category"],
+                "remember_product_labels": msg["remember_product_labels"],
+            }
+            product_data = {"name": details["name"],
+                "brand": _clean_text(msg.get("brand"),maximum=200,required=False),
+                "package_quantity": _clean_text(msg.get("package_quantity"),maximum=100,required=False),
+                "image_url": _clean_text(msg.get("image_url"),maximum=1000,required=False),
+                "source": msg.get("product_source","manual"),
+            }
+        result = await _runtime(hass).scanner.async_camera_scan(
+            msg["list_id"], msg["ean"], request_id, connection.user.id,
+            _clean_quantity(msg["quantity"]), confirm=msg["confirm"],
+            item_data=details, product_data=product_data)
+    except (ValueError, ListNotFoundError) as error:
+        _send_input_error(connection, msg, error)
+        return
+    connection.send_result(msg["id"], result)
+
+
+def _script_qr_result(options):
+    from .scanner import SCRIPT_QR_PREFIX
+    return {"codes": [
+        {"id": code_id, "code": SCRIPT_QR_PREFIX + code_id, **record}
+        for code_id, record in options.get("script_qr_codes", {}).items()
+    ]}
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/script_qr/list"})
+async def websocket_script_qr_list(hass, connection, msg):
+    connection.send_result(msg["id"], _script_qr_result(_runtime(hass).config_entry.options))
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/script_qr/create",
+    probatio.Required("script_entity"): str,
+    probatio.Optional("identifier", default=""): str,
+})
+async def websocket_script_qr_create(hass, connection, msg):
+    from uuid import uuid4
+
+    script = msg["script_entity"].strip()
+    try:
+        if not script.startswith("script.") or hass.states.get(script) is None:
+            raise ValueError(localized_text("scripts.qr_unavailable"))
+        identifier = _clean_text(msg["identifier"], maximum=100, required=False)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    entry = _runtime(hass).config_entry
+    options = dict(entry.options)
+    codes = dict(options.get("script_qr_codes", {}))
+    code_id = uuid4().hex
+    codes[code_id] = {"script_entity": script, "identifier": identifier or ""}
+    options["script_qr_codes"] = codes
+    hass.config_entries.async_update_entry(entry, options=options)
+    connection.send_result(msg["id"], {**_script_qr_result(options), "created_id": code_id})
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/script_qr/delete",
+    probatio.Required("code_id"): str,
+})
+async def websocket_script_qr_delete(hass, connection, msg):
+    entry = _runtime(hass).config_entry
+    options = dict(entry.options)
+    codes = dict(options.get("script_qr_codes", {}))
+    codes.pop(msg["code_id"], None)
+    options["script_qr_codes"] = codes
+    hass.config_entries.async_update_entry(entry, options=options)
+    connection.send_result(msg["id"], _script_qr_result(options))
+
+
+@websocket_api.require_admin
 @localized_command(
     {probatio.Required("type"): f"{DOMAIN}/scanners/list"}
 )
 async def websocket_list_scanners(hass, connection, msg) -> None:
     records = await _runtime(hass).database.async_list_scanners()
-    connection.send_result(msg["id"], {"scanners": [item.as_dict() for item in records]})
+    manager = _runtime(hass).scanner
+    from .entity_scanner import usb_scanners, prepare_config
+    scanners = []
+    for item in records:
+        data = item.as_dict()
+        if item.entity:
+            try:
+                data["entity"] = prepare_config(hass, item.entity, item.source_type)
+            except ValueError:
+                pass
+        scanners.append(data)
+    connection.send_result(msg["id"], {"scanners": scanners, "usb_scanners": usb_scanners(hass), "mqtt_error": manager.mqtt_error if manager else None})
 
 
 @websocket_api.require_admin
@@ -4245,7 +4828,10 @@ async def websocket_list_scanners(hass, connection, msg) -> None:
     {
         probatio.Required("type"): f"{DOMAIN}/scanners/create",
         probatio.Required("name"): str,
-        probatio.Required("address"): str,
+        probatio.Optional("address", default=""): str,
+        probatio.Optional("source_type", default="eyoyo"): probatio.In(("eyoyo", "mqtt", "entity", "usb_mqtt")),
+        probatio.Optional("mqtt"): probatio.Any(dict, None),
+        probatio.Optional("entity"): probatio.Any(dict, None),
         probatio.Required("enabled"): bool,
         probatio.Required("routing"): probatio.In(SCANNER_ROUTING),
         probatio.Optional("list_id"): probatio.Any(str, None),
@@ -4254,10 +4840,13 @@ async def websocket_list_scanners(hass, connection, msg) -> None:
 )
 async def websocket_create_scanner(hass, connection, msg) -> None:
     try:
+        from .entity_scanner import prepare_config
+        entity = prepare_config(hass, msg.get("entity"), msg["source_type"]) if msg["source_type"] in {"entity", "usb_mqtt"} else None
         routing, list_id, action = _scanner_route_values(msg)
         record = await _runtime(hass).database.async_create_scanner(
             name=_clean_text(msg["name"], maximum=100, required=True),
-            address=_clean_scanner_address(msg["address"]),
+            address=_clean_scanner_address(msg["address"]) if msg["source_type"] == "eyoyo" else "",
+            source_type=msg["source_type"], mqtt=msg.get("mqtt"), entity=entity,
             enabled=msg["enabled"], routing=routing,
             list_id=list_id, action=action,
         )
@@ -4270,6 +4859,8 @@ async def websocket_create_scanner(hass, connection, msg) -> None:
     except (ListNotFoundError, InventoryListRequiredError):
         _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.inventory_list_missing"))
         return
+    if _runtime(hass).scanner is not None:
+        await _runtime(hass).scanner.async_refresh_mqtt()
     connection.send_result(msg["id"], {"scanner": record.as_dict()})
 
 
@@ -4279,7 +4870,10 @@ async def websocket_create_scanner(hass, connection, msg) -> None:
         probatio.Required("type"): f"{DOMAIN}/scanners/update",
         probatio.Required("scanner_id"): str,
         probatio.Required("name"): str,
-        probatio.Required("address"): str,
+        probatio.Optional("address", default=""): str,
+        probatio.Optional("source_type", default="eyoyo"): probatio.In(("eyoyo", "mqtt", "entity", "usb_mqtt")),
+        probatio.Optional("mqtt"): probatio.Any(dict, None),
+        probatio.Optional("entity"): probatio.Any(dict, None),
         probatio.Required("enabled"): bool,
         probatio.Required("routing"): probatio.In(SCANNER_ROUTING),
         probatio.Optional("list_id"): probatio.Any(str, None),
@@ -4288,11 +4882,14 @@ async def websocket_create_scanner(hass, connection, msg) -> None:
 )
 async def websocket_update_scanner(hass, connection, msg) -> None:
     try:
+        from .entity_scanner import prepare_config
+        entity = prepare_config(hass, msg.get("entity"), msg["source_type"]) if msg["source_type"] in {"entity", "usb_mqtt"} else None
         routing, list_id, action = _scanner_route_values(msg)
         record = await _runtime(hass).database.async_update_scanner(
             msg["scanner_id"],
             name=_clean_text(msg["name"], maximum=100, required=True),
-            address=_clean_scanner_address(msg["address"]),
+            address=_clean_scanner_address(msg["address"]) if msg["source_type"] == "eyoyo" else "",
+            source_type=msg["source_type"], mqtt=msg.get("mqtt"), entity=entity,
             enabled=msg["enabled"], routing=routing,
             list_id=list_id, action=action,
         )
@@ -4305,6 +4902,8 @@ async def websocket_update_scanner(hass, connection, msg) -> None:
     except (ScannerNotFoundError, ListNotFoundError, InventoryListRequiredError):
         _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.scanner_inventory_missing"))
         return
+    if _runtime(hass).scanner is not None:
+        await _runtime(hass).scanner.async_refresh_mqtt()
     connection.send_result(msg["id"], {"scanner": record.as_dict()})
 
 
@@ -4321,6 +4920,8 @@ async def websocket_delete_scanner(hass, connection, msg) -> None:
     except ScannerNotFoundError:
         _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.scanner_not_found"))
         return
+    if _runtime(hass).scanner is not None:
+        await _runtime(hass).scanner.async_refresh_mqtt()
     connection.send_result(msg["id"])
 
 
@@ -4344,6 +4945,9 @@ async def websocket_set_scanner_target(hass, connection, msg) -> None:
         target = await _runtime(hass).scanner.async_set_target(
             msg["list_id"], msg["action"]
         )
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
     except (ListNotFoundError, InventoryListRequiredError):
         _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.inventory_list_missing"))
         return
@@ -4354,6 +4958,10 @@ async def websocket_set_scanner_target(hass, connection, msg) -> None:
     {probatio.Required("type"): f"{DOMAIN}/scanner/target/clear"}
 )
 async def websocket_clear_scanner_target(hass, connection, msg) -> None:
+    target = await _runtime(hass).database.async_get_scanner_target()
+    if target and target.action == "product" and not connection.user.is_admin:
+        _send_error(connection, msg["id"], websocket_api.ERR_UNAUTHORIZED, localized_text("errors.unauthorized"))
+        return
     await _runtime(hass).scanner.async_clear_target()
     connection.send_result(msg["id"], {"target": None})
 
@@ -4431,7 +5039,7 @@ async def websocket_pending_scans(hass, connection, msg) -> None:
     }
 )
 async def websocket_pending_scans_for_list(hass, connection, msg) -> None:
-    """Return actionable scans for one inventory card."""
+    """Return actionable scans for one inventory or shopping list."""
     scans = await _runtime(hass).scanner.async_pending_scans(msg["list_id"])
     connection.send_result(msg["id"], {"scans": scans})
 
@@ -4444,11 +5052,23 @@ async def websocket_pending_scans_for_list(hass, connection, msg) -> None:
 )
 async def websocket_hold_pending_scan(hass, connection, msg) -> None:
     """Legacy view notification; opening a scan never claims its editor slot."""
+    if not await _require_product_scan_admin(hass, connection, msg):
+        return
     record = await _runtime(hass).database.async_get_scan_history_record(msg["scan_id"])
     if record is None or record.status not in {"queued", "offered", "needs_input"}:
         _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.offered_scan_missing"))
         return
     connection.send_result(msg["id"], {"scan": record.as_dict()})
+
+
+async def _require_product_scan_admin(hass, connection, msg):
+    if connection.user.is_admin:
+        return True
+    record = await _runtime(hass).database.async_get_scan_history_record(msg["scan_id"])
+    if record and record.action == "product":
+        _send_error(connection, msg["id"], websocket_api.ERR_UNAUTHORIZED, localized_text("errors.unauthorized"))
+        return False
+    return True
 
 
 def _clean_scan_session(value: str) -> str:
@@ -4462,6 +5082,8 @@ def _clean_scan_session(value: str) -> str:
     probatio.Optional("open", default=True): bool,
 })
 async def websocket_view_pending_scan(hass, connection, msg) -> None:
+    if not await _require_product_scan_admin(hass, connection, msg):
+        return
     try:
         record = await _runtime(hass).scanner.async_view_pending_scan(
             msg["scan_id"], _clean_scan_session(msg["session_id"]), connection, msg["open"])
@@ -4477,6 +5099,8 @@ async def websocket_view_pending_scan(hass, connection, msg) -> None:
     probatio.Required("session_id"): str,
 })
 async def websocket_edit_pending_scan(hass, connection, msg) -> None:
+    if not await _require_product_scan_admin(hass, connection, msg):
+        return
     try:
         record = await _runtime(hass).scanner.async_edit_pending_scan(
             msg["scan_id"], _clean_scan_session(msg["session_id"]), connection)
@@ -4492,6 +5116,8 @@ async def websocket_edit_pending_scan(hass, connection, msg) -> None:
     probatio.Required("session_id"): str,
 })
 async def websocket_release_pending_scan(hass, connection, msg) -> None:
+    if not await _require_product_scan_admin(hass, connection, msg):
+        return
     try:
         record = await _runtime(hass).scanner.async_release_pending_scan(
             msg["scan_id"], _clean_scan_session(msg["session_id"]), connection)
@@ -4507,6 +5133,8 @@ async def websocket_release_pending_scan(hass, connection, msg) -> None:
     probatio.Required("session_id"): str,
 })
 async def websocket_discard_pending_scan(hass, connection, msg) -> None:
+    if not await _require_product_scan_admin(hass, connection, msg):
+        return
     try:
         record = await _runtime(hass).scanner.async_discard_pending_scan(
             msg["scan_id"], session_id=_clean_scan_session(msg["session_id"]), connection=connection)
@@ -4539,6 +5167,8 @@ async def websocket_discard_pending_scan(hass, connection, msg) -> None:
 )
 async def websocket_resolve_pending_scan(hass, connection, msg) -> None:
     """Complete one pending scan from a card or the administration panel."""
+    if not await _require_product_scan_admin(hass, connection, msg):
+        return
     try:
         corrected_stock = _clean_stock(msg.get("corrected_stock"), optional=True)
         product_data = None
@@ -4644,4 +5274,1433 @@ async def websocket_set_list_script_settings(hass, connection, msg):
     except (ValueError, ListNotFoundError) as error:
         _send_input_error(connection, msg, error)
         return
+    connection.send_result(msg["id"], result)
+
+
+_WATCHLIST_KIND = probatio.In({"movie", "tv"})
+_WATCHLIST_ID = probatio.All(int, probatio.Range(min=1, max=2147483647))
+_WATCHLIST_SEASON = probatio.All(int, probatio.Range(min=0, max=9999))
+_WATCHLIST_MEDIA = {
+    probatio.Required("kind"): _WATCHLIST_KIND,
+    probatio.Required("media_id"): _WATCHLIST_ID,
+}
+
+
+def _watchlist_client(hass):
+    token = _runtime(hass).config_entry.options.get("tmdb_token")
+    return Tmdb(hass, token, current_language())
+
+
+_WATCHLIST_ITEM = {
+    probatio.Required("kind"): probatio.In({"movie", "tv", "collection"}),
+    probatio.Required("media_id"): _WATCHLIST_ID,
+}
+
+
+async def _watchlist_state(hass, user_id=None, resume_after=None):
+    runtime = _runtime(hass)
+    database = runtime.database
+    result = await database._async_run(watchlist.state, database, user_id)
+    options = runtime.config_entry.options
+    region = streaming_region(hass, options)
+    playback = watchlist.playback_settings(options)
+    cache = watchlist_cache(hass)
+    today = date.today().isoformat()
+    for title in result["titles"]:
+        next_episode = title.get("continue_watching")
+        if not next_episode or "title" in next_episode:
+            continue
+        season, number = next_episode["season"], next_episode["episode"]
+        key = f"resume:{title['id']}:{season}:{number}"
+        record = await cache.read(key, 24)
+        if (options.get("tmdb_token") and resume_after and resume_after[0] == title["id"]
+                and season != resume_after[1] and (record is None or record["stale"])):
+            try:
+                episode = await _watchlist_client(hass).episode(title["id"], season, number)
+                await cache.write(key, episode)
+            except (watchlist.WatchlistError, KeyError, TypeError, ValueError):
+                pass  # The progress update already succeeded; the series image is still usable.
+            # Progress or title details may have changed while TMDB was responding.
+            return await _watchlist_state(hass, user_id)
+        if record:
+            details = watchlist.resume_details(season, record["data"])
+            if details.get("date", "") > today:
+                del title["continue_watching"]
+            else:
+                next_episode.update(details)
+    return {**result, "configured": bool(options.get("tmdb_token")), "region": region,
+            "players": playback["players"] if playback["script"] else [],
+            "local_sources": playback["local_sources"] if playback["script"] else [],
+            "availability": await cache.availability(region, result["titles"]) if region and result["titles"] else {},
+            "dated_resume_only": await watchlist_subscriptions(hass).dated_resume_only(user_id) if user_id else False,
+            "subscriptions": await _watchlist_subscription_view(hass, options, region, user_id)}
+
+
+async def _watchlist_subscription_view(hass, options, region, user_id):
+    if not region or user_id is None:
+        return {"own": [], "household": []}
+    peers = ()
+    if options.get("watchlist_share_subscriptions", False):
+        peers = [user.id for user in await hass.auth.async_get_users() if user.is_active and not user.system_generated]
+    return await watchlist_subscriptions(hass).view(region, user_id, peers)
+
+
+async def _watchlist_episodes(hass, title, number, refresh=False):
+    summary = watchlist.season_summary(title, number)
+    database = _runtime(hass).database
+    media_id = title["id"]
+    generation = title.get("season_cache_generation")
+    episodes = await database._async_run(watchlist.stored_season, database, media_id, number)
+    fresh = generation is None or number in title.get("season_cache_fresh", [])
+    if (episodes is not None and not refresh and fresh
+            and len(episodes) == summary["count"]):
+        return episodes
+    try:
+        episodes = await _watchlist_client(hass).season(media_id, number)
+    except watchlist.WatchlistError:
+        if episodes is not None and not refresh:
+            return episodes
+        raise
+    await database._async_run(watchlist.save_season, database, media_id, number, episodes, generation)
+    return episodes
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/state"})
+async def websocket_watchlist_state(hass, connection, msg):
+    connection.send_result(msg["id"], await _watchlist_state(hass, connection.user.id))
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/resume_filter",
+                    probatio.Required("dated_only"): bool})
+async def websocket_watchlist_resume_filter(hass, connection, msg):
+    user_id = connection.user.id
+    await watchlist_subscriptions(hass).save_dated_resume_only(user_id, msg["dated_only"])
+    hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {"watchlist_private": True, "user_id": user_id})
+    connection.send_result(msg["id"], {"dated_resume_only": msg["dated_only"]})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/search",
+    probatio.Required("kind"): probatio.In({"movie", "tv", "all"}),
+    probatio.Required("query"): probatio.All(str, probatio.Length(min=1, max=200)),
+    probatio.Optional("page", default=1): probatio.All(int, probatio.Range(min=1, max=500)),
+})
+async def websocket_watchlist_search(hass, connection, msg):
+    try:
+        query = _clean_text(msg["query"], maximum=200, required=True)
+        result = await _watchlist_client(hass).search(msg["kind"], query, msg["page"])
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/catalog"})
+async def websocket_watchlist_catalog(hass, connection, msg):
+    runtime = _runtime(hass)
+    database = runtime.database
+    options = runtime.config_entry.options
+    region = streaming_region(hass, options)
+    connection.send_result(msg["id"], {
+        "configured": bool(options.get("tmdb_token")),
+        "region": region,
+        "subscriptions": await _watchlist_subscription_view(hass, options, region, connection.user.id),
+        "titles": await database._async_run(watchlist.catalog, database),
+    })
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/title",
+    **_WATCHLIST_ITEM,
+    probatio.Required("action"): probatio.In({"add", "remove", "refresh", "add_collection"}),
+})
+async def websocket_watchlist_title(hass, connection, msg):
+    database = _runtime(hass).database
+    kind, media_id, action = msg["kind"], msg["media_id"], msg["action"]
+    try:
+        if kind == "collection" and action != "add_collection":
+            raise watchlist.watchlist_error("missing_title")
+        if action == "remove":
+            await database._async_run(watchlist.remove_title, database, kind, media_id)
+        elif action == "add_collection":
+            if kind == "collection":
+                collection = await database._async_run(watchlist.stored_collection, database, media_id)
+            else:
+                title = await database._async_run(watchlist.stored_title, database, kind, media_id)
+                collection = title.get("collection")
+            if not collection:
+                raise watchlist.watchlist_error("missing_collection")
+            state = await _watchlist_state(hass)
+            existing = {row["id"] for row in state["titles"] if row["kind"] == "movie"}
+            client = _watchlist_client(hass)
+            titles = [
+                await client.title("movie", part["id"], collection=collection)
+                for part in collection["parts"] if part["id"] not in existing
+            ]
+            await database._async_run(watchlist.save_titles, database, titles)
+        else:
+            if action == "refresh":
+                saved = await database._async_run(watchlist.stored_title, database, kind, media_id)
+                client = _watchlist_client(hass)
+                title = await client.title(kind, media_id, full_cast=True) if "full_cast" in saved else await client.title(kind, media_id)
+            else:
+                if await database._async_run(watchlist.stored_title, database, kind, media_id, True) is not None:
+                    await _watchlist_changed(hass, connection, msg["id"])
+                    return
+                title = await _watchlist_client(hass).title(kind, media_id)
+            await database._async_run(watchlist.save_titles, database, [title], action == "refresh")
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    await _watchlist_changed(hass, connection, msg["id"])
+
+
+def _watchlist_message(error):
+    return error if isinstance(error, watchlist.WatchlistError) else localized_text("watchlist.remote")
+
+
+async def _watchlist_changed(hass, connection, msg_id, private=False, resume_after=None):
+    event = {"watchlist_private": True, "user_id": connection.user.id} if private else {}
+    state = await _watchlist_state(hass, connection.user.id, resume_after)
+    hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, event)
+    connection.send_result(msg_id, state)
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/cast", **_WATCHLIST_MEDIA,
+                    probatio.Optional("full", default=True): bool})
+async def websocket_watchlist_cast(hass, connection, msg):
+    database = _runtime(hass).database
+    kind, media_id, full = msg["kind"], msg["media_id"], msg.get("full", True)
+    try:
+        saved = await database._async_run(watchlist.stored_title, database, kind, media_id, True)
+        cached = saved.get("full_cast") if saved is not None else None
+        if cached is not None and (kind != "tv" or not full
+                                   or saved.get("full_cast_revision") == watchlist.TV_FULL_CAST_REVISION):
+            cast = cached if full else saved["cast"]
+        else:
+            client = _watchlist_client(hass)
+            try:
+                cast = await client.cast(kind, media_id, full)
+            except watchlist.WatchlistError:
+                if cached is None:
+                    raise
+                cast = cached
+            else:
+                if saved is not None:
+                    await database._async_run(watchlist.save_cast, database, kind, media_id, cast,
+                                              cast[:watchlist.CAST_LIMIT], full)
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    connection.send_result(msg["id"], cast)
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/preview", **_WATCHLIST_MEDIA})
+async def websocket_watchlist_preview(hass, connection, msg):
+    try:
+        result = await _watchlist_client(hass).title(msg["kind"], msg["media_id"], preview=True)
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/filmography",
+                    probatio.Required("person_id"): _WATCHLIST_ID})
+async def websocket_watchlist_filmography(hass, connection, msg):
+    try:
+        result = await _watchlist_client(hass).filmography(msg["person_id"])
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/regions"})
+async def websocket_watchlist_regions(hass, connection, msg):
+    cache = watchlist_cache(hass)
+    cached = await cache.read("regions", 168)
+    if not cached or cached["stale"]:
+        try:
+            values = await _watchlist_client(hass).streaming_regions()
+            cached = await cache.write("regions", sorted({value for value in values if valid_region(value)}))
+        except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+            if not cached:
+                _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+                return
+    connection.send_result(msg["id"], cached["data"])
+
+
+async def _watchlist_provider_catalog(hass, region):
+    key = f"providers:{region}"
+    cache = watchlist_cache(hass)
+    record = await cache.read(key, 168)
+    if not record or record["stale"]:
+        try:
+            record = await cache.write(key, await _watchlist_client(hass).streaming_providers(region))
+        except (watchlist.WatchlistError, KeyError, TypeError, ValueError):
+            if not record:
+                raise
+    return record["data"]
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/subscriptions/get"})
+async def websocket_watchlist_subscriptions_get(hass, connection, msg):
+    options = _runtime(hass).config_entry.options
+    region = streaming_region(hass, options)
+    try:
+        providers = await _watchlist_provider_catalog(hass, region) if region else []
+        selection = await _watchlist_subscription_view(hass, options, region, connection.user.id)
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    connection.send_result(msg["id"], {"region": region, "providers": providers, **selection})
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/subscriptions/save",
+                    probatio.Required("region"): str,
+                    probatio.Required("provider_ids"): probatio.All([_WATCHLIST_ID], probatio.Length(max=500))})
+async def websocket_watchlist_subscriptions_save(hass, connection, msg):
+    runtime = _runtime(hass)
+    options = runtime.config_entry.options
+    region = streaming_region(hass, options)
+    user_id = connection.user.id
+    ids = set(msg["provider_ids"])
+    try:
+        if not region or region != msg["region"]:
+            raise watchlist.watchlist_error("subscriptions_region_changed")
+        store = watchlist_subscriptions(hass)
+        if ids:
+            previous = await store.view(region, user_id)
+            added = ids.difference(previous["own"])
+            if added and not added.issubset({item["id"] for item in await _watchlist_provider_catalog(hass, region)}):
+                raise watchlist.watchlist_error("subscriptions_invalid")
+        options = runtime.config_entry.options
+        if streaming_region(hass, options) != region:
+            raise watchlist.watchlist_error("subscriptions_region_changed")
+        await store.save(region, user_id, ids)
+        selection = await _watchlist_subscription_view(hass, options, region, user_id)
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    shared = options.get("watchlist_share_subscriptions", False)
+    hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {} if shared else {"watchlist_private": True, "user_id": user_id})
+    connection.send_result(msg["id"], {"region": region, **selection})
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/availability", **_WATCHLIST_MEDIA,
+                    probatio.Optional("cached_only", default=False): bool,
+                    probatio.Optional("refresh", default=False): bool,
+                    probatio.Optional("playback", default=False): bool})
+async def websocket_watchlist_availability(hass, connection, msg):
+    options = _runtime(hass).config_entry.options
+    region = streaming_region(hass, options)
+    kind, media_id = msg["kind"], msg["media_id"]
+    extras = {}
+    if msg.get("playback"):
+        extras["last_source"] = await watchlist_subscriptions(hass).playback_source(
+            connection.user.id, kind, media_id,
+        )
+    if region is None:
+        connection.send_result(msg["id"], {"region": None, "record": None, **extras})
+        return
+    database = _runtime(hass).database
+    saved = await database._async_run(watchlist.stored_title, database, kind, media_id, True)
+    key = availability_key(region, kind, media_id)
+    ttl = 24 * watchlist.sync_interval(watchlist.sync_settings(options), saved) if saved else 24
+    cache = watchlist_cache(hass)
+    cached = await cache.read(key, ttl)
+    if not msg.get("cached_only") and (msg.get("refresh") or not cached or cached["stale"]):
+        try:
+            values = await _watchlist_client(hass).availability(kind, media_id, region)
+            cached = await cache.write(key, values, persistent=saved is not None)
+            if saved:
+                hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {})
+        except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+            _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+            return
+    connection.send_result(msg["id"], {"region": region, "record": cached, **extras})
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/appearances",
+                    probatio.Required("media_id"): _WATCHLIST_ID, probatio.Required("person_id"): _WATCHLIST_ID,
+                    probatio.Optional("credit_ids"): probatio.All([str], probatio.Length(max=12))})
+async def websocket_watchlist_appearances(hass, connection, msg):
+    media_id, person_id = msg["media_id"], msg["person_id"]
+    client = _watchlist_client(hass)
+    key = f"appearances:v3:{client.language}:{media_id}:{person_id}"
+    cache = watchlist_cache(hass)
+    cached = await cache.read(key, 168)
+    if not cached or cached["stale"]:
+        try:
+            values = await client.appearances(media_id, person_id, msg.get("credit_ids", []))
+            cached = await cache.write(key, values)
+        except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+            if not cached:
+                _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+                return
+    connection.send_result(msg["id"], cached["data"])
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/season",
+    probatio.Required("media_id"): _WATCHLIST_ID,
+    probatio.Required("season"): _WATCHLIST_SEASON,
+    probatio.Optional("refresh", default=False): bool,
+})
+async def websocket_watchlist_season(hass, connection, msg):
+    database = _runtime(hass).database
+    try:
+        title = await database._async_run(watchlist.stored_title, database, "tv", msg["media_id"])
+        episodes = await _watchlist_episodes(hass, title, msg["season"], msg["refresh"])
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    connection.send_result(msg["id"], episodes)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/progress",
+    **_WATCHLIST_MEDIA,
+    probatio.Required("seen"): bool,
+    probatio.Optional("mode"): probatio.In({"shared", "personal"}),
+    probatio.Optional("season"): _WATCHLIST_SEASON,
+    probatio.Optional("episode"): _WATCHLIST_ID,
+})
+async def websocket_watchlist_progress(hass, connection, msg):
+    database = _runtime(hass).database
+    kind, media_id, seen = msg["kind"], msg["media_id"], msg["seen"]
+    number, episode = msg.get("season"), msg.get("episode")
+    try:
+        title = await database._async_run(watchlist.stored_title, database, kind, media_id)
+        points = []
+        if kind == "movie":
+            if number is not None or episode is not None:
+                raise watchlist.watchlist_error("missing_season")
+            number, episode = -1, -1
+            points = [(number, episode)]
+        else:
+            if number is not None:
+                seasons = [watchlist.season_summary(title, number)]
+            else:
+                if episode is not None:
+                    raise watchlist.watchlist_error("missing_season")
+                seasons = title["seasons"]
+            if seen:
+                today = date.today().isoformat()
+                for season in seasons:
+                    if (season["date"] and season["date"] > today) or not season["count"]:
+                        continue
+                    episodes = await _watchlist_episodes(hass, title, season["number"])
+                    points.extend(watchlist.released_points(episodes, season["number"], episode))
+                if episode is not None and not points:
+                    raise watchlist.watchlist_error("missing_episode")
+        mode = await database._async_run(
+            watchlist.set_seen, database, kind, media_id, seen, points, number, episode,
+            connection.user.id, msg.get("mode"),
+        )
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    resume_after = (media_id, number) if kind == "tv" and seen and number is not None else None
+    await _watchlist_changed(hass, connection, msg["id"], private=mode == "personal", resume_after=resume_after)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/continue",
+    probatio.Required("kind"): "tv",
+    probatio.Required("media_id"): _WATCHLIST_ID,
+    probatio.Required("mode"): probatio.In({"shared", "personal"}),
+    probatio.Required("previous"): probatio.Any(None, probatio.All([int], probatio.Length(min=2, max=2))),
+    probatio.Optional("season"): _WATCHLIST_SEASON,
+    probatio.Optional("episode"): _WATCHLIST_ID,
+})
+async def websocket_watchlist_continue(hass, connection, msg):
+    database = _runtime(hass).database
+    media_id, number, episode = msg["media_id"], msg.get("season"), msg.get("episode")
+    target = None
+    try:
+        if number is not None or episode is not None:
+            if number is None or episode is None:
+                raise watchlist.watchlist_error("missing_episode")
+            title = await database._async_run(watchlist.stored_title, database, "tv", media_id)
+            summary = watchlist.season_summary(title, number)
+            if (summary.get("date") or "") > date.today().isoformat():
+                raise watchlist.watchlist_error("missing_episode")
+            episodes = await _watchlist_episodes(hass, title, number)
+            if not watchlist.released_points(episodes, number, episode):
+                raise watchlist.watchlist_error("missing_episode")
+            target = (number, episode)
+        mode = await database._async_run(
+            watchlist.set_continue, database, media_id, target, msg["previous"], connection.user.id, msg["mode"],
+        )
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    await _watchlist_changed(hass, connection, msg["id"], private=mode == "personal")
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/progress_mode",
+    **_WATCHLIST_MEDIA,
+    probatio.Required("mode"): probatio.In({"shared", "personal"}),
+})
+async def websocket_watchlist_progress_mode(hass, connection, msg):
+    database = _runtime(hass).database
+    try:
+        await database._async_run(watchlist.set_progress_mode, database, msg["kind"], msg["media_id"], msg["mode"])
+    except watchlist.WatchlistError as error:
+        _send_error(connection, msg["id"], "watchlist_error", error)
+        return
+    await _watchlist_changed(hass, connection, msg["id"])
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/label",
+    **_WATCHLIST_ITEM,
+    probatio.Required("added"): [probatio.All(str, probatio.Length(min=1, max=64))],
+    probatio.Required("removed"): [probatio.All(str, probatio.Length(min=1, max=64))],
+})
+async def websocket_watchlist_label(hass, connection, msg):
+    database = _runtime(hass).database
+    try:
+        await database._async_run(watchlist.update_labels, database, msg["kind"], msg["media_id"],
+                                  msg["added"], msg["removed"])
+    except watchlist.WatchlistError as error:
+        _send_error(connection, msg["id"], "watchlist_error", error)
+        return
+    await _watchlist_changed(hass, connection, msg["id"])
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/label_settings",
+    probatio.Optional("action", default="get"): probatio.In({"get", "save", "delete", "share"}),
+    probatio.Optional("label_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Optional("name"): str,
+    probatio.Optional("icon"): probatio.Any(str, None),
+    probatio.Optional("color"): probatio.Any(str, None),
+    probatio.Optional("enabled"): bool,
+})
+async def websocket_watchlist_label_settings(hass, connection, msg):
+    """Manage labels available to the Watchlist dashboard card."""
+    database = _runtime(hass).database
+    action, label_id = msg["action"], msg.get("label_id")
+    try:
+        if action == "save":
+            await database._async_run(
+                watchlist.save_custom_label, database, label_id,
+                _clean_text(msg.get("name"), maximum=100, required=True),
+                _clean_text(msg.get("icon"), maximum=100, required=False),
+                _clean_color(msg.get("color")),
+            )
+        elif action == "delete":
+            if not label_id:
+                raise ValueError(localized_text("errors.value_required"))
+            await database._async_run(watchlist.delete_custom_label, database, label_id)
+        elif action == "share":
+            if "enabled" not in msg:
+                raise ValueError(localized_text("errors.value_required"))
+            await database._async_run(watchlist.set_use_global_labels, database, msg["enabled"])
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    except watchlist.WatchlistError as error:
+        _send_error(connection, msg["id"], "watchlist_error", error)
+        return
+    if action != "get":
+        hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {})
+    connection.send_result(msg["id"], await database._async_run(watchlist.label_settings, database))
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/favorite",
+    **_WATCHLIST_ITEM,
+    probatio.Required("favorite"): bool,
+})
+async def websocket_watchlist_favorite(hass, connection, msg):
+    """Change a favorite for the authenticated user only."""
+    database = _runtime(hass).database
+    user_id = connection.user.id
+    try:
+        update, share = await database._async_run(watchlist.set_favorite, database, user_id,
+                                           msg["kind"], msg["media_id"], msg["favorite"])
+    except watchlist.WatchlistError as error:
+        _send_error(connection, msg["id"], "watchlist_error", error)
+        return
+    connection.send_result(msg["id"], update)
+    hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {
+        "watchlist_private": True, "user_id": user_id, "favorite_update": update,
+    })
+    if share:
+        hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {"favorite_update": {
+            key: value for key, value in update.items() if key != "favorite"
+        }})
+
+
+def _watchlist_management(runtime):
+    options = runtime.config_entry.options
+    return {"settings": watchlist.sync_settings(options), "playback": watchlist.playback_settings(options),
+            **runtime.watchlist_sync.status()}
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/manage"})
+async def websocket_watchlist_management(hass, connection, msg):
+    connection.send_result(msg["id"], _watchlist_management(_runtime(hass)))
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/manage/save",
+    probatio.Optional("tmdb_token"): probatio.Any(str, None),
+    probatio.Required("region"): probatio.Any(str, None),
+    probatio.Required("share_subscriptions"): bool,
+    probatio.Required("preferences"): {
+        probatio.Required("default_mode"): probatio.In({"shared", "personal"}),
+        probatio.Required("allow_override"): bool,
+        probatio.Required("show_all_favorites"): bool,
+    },
+    probatio.Required("settings"): {
+        probatio.Required("enabled"): bool,
+        probatio.Required("time"): str,
+        probatio.Required("active_days"): probatio.All(int, probatio.Range(min=1, max=365)),
+        probatio.Required("catalog_days"): probatio.All(int, probatio.Range(min=1, max=365)),
+    },
+    probatio.Required("script"): str,
+    probatio.Required("players"): probatio.All(str, probatio.Length(max=4000)),
+    probatio.Optional("local_sources"): probatio.All(str, probatio.Length(max=4000)),
+})
+async def websocket_watchlist_management_save(hass, connection, msg):
+    import re
+
+    runtime = _runtime(hass)
+    token = (msg.get("tmdb_token") or "").strip()
+    region = msg["region"]
+    script = msg["script"].strip()
+    players = list(dict.fromkeys(line.strip() for line in msg["players"].splitlines() if line.strip()))
+    local_sources = watchlist.playback_settings(runtime.config_entry.options)["local_sources"]
+    if "local_sources" in msg:
+        local_sources = list(dict.fromkeys(line.strip() for line in msg["local_sources"].splitlines() if line.strip()))
+    error = None
+    if region is not None and not valid_region(region):
+        error = "invalid_region"
+    elif len(token) > 2048 or token and not all(char.isascii() and char.isprintable() and not char.isspace() for char in token):
+        error = "credentials"
+    elif not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", msg["settings"]["time"]):
+        error = "sync_invalid_time"
+    elif script and (not re.fullmatch(r"script\.[a-z0-9_]+", script) or hass.states.get(script) is None):
+        error = "play_script_missing"
+    elif len(players) > 50 or any(len(player) > 100 for player in players):
+        error = "play_invalid_players"
+    elif len(local_sources) > 50 or any(len(source) > 100 for source in local_sources):
+        error = "play_invalid_local_sources"
+    if error:
+        _send_error(connection, msg["id"], "invalid_input", watchlist.watchlist_error(error))
+        return
+    database = runtime.database
+    preferences = msg["preferences"]
+    await database._async_run(
+        watchlist.set_preferences, database, preferences["default_mode"],
+        preferences["allow_override"], preferences["show_all_favorites"],
+    )
+    options = {**runtime.config_entry.options, "watchlist_sync": msg["settings"],
+               "watchlist_region": region, "watchlist_share_subscriptions": msg["share_subscriptions"],
+               "watchlist_playback": {"script": script, "players": players, "local_sources": local_sources}}
+    if "tmdb_token" in msg:
+        if token:
+            options["tmdb_token"] = token
+        else:
+            options.pop("tmdb_token", None)
+    hass.config_entries.async_update_entry(runtime.config_entry, options=options)
+    runtime.watchlist_sync.reschedule()
+    hass.bus.async_fire(EVENT_WATCHLIST_CHANGED, {})
+    connection.send_result(msg["id"], {**_watchlist_management(runtime), "configured": bool(options.get("tmdb_token"))})
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/sync",
+                    probatio.Optional("force", default=False): bool})
+async def websocket_watchlist_sync(hass, connection, msg):
+    runtime = _runtime(hass)
+    if msg["force"]:
+        if not runtime.config_entry.options.get("tmdb_token"):
+            _send_error(connection, msg["id"], "watchlist_error", watchlist.watchlist_error("setup_required"))
+            return
+        runtime.watchlist_sync.force()
+    connection.send_result(msg["id"], runtime.watchlist_sync.status())
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/watchlist/play", **_WATCHLIST_MEDIA,
+    probatio.Required("player"): probatio.All(str, probatio.Length(min=1, max=100)),
+    probatio.Optional("season"): _WATCHLIST_SEASON,
+    probatio.Optional("episode"): _WATCHLIST_ID,
+    probatio.Optional("provider_id"): _WATCHLIST_ID,
+    probatio.Optional("local_source"): probatio.All(str, probatio.Length(min=1, max=100)),
+})
+async def websocket_watchlist_play(hass, connection, msg):
+    runtime = _runtime(hass)
+    options = runtime.config_entry.options
+    settings = watchlist.playback_settings(options)
+    script = settings["script"]
+    kind, media_id = msg["kind"], msg["media_id"]
+    season, episode = msg.get("season"), msg.get("episode")
+    database = runtime.database
+    try:
+        if (not script or msg["player"] not in settings["players"] or not hass.states.get(script)
+                or not connection.user.permissions.check_entity(script, POLICY_CONTROL)):
+            raise watchlist.watchlist_error("play_script_missing")
+        title = await database._async_run(watchlist.stored_title, database, kind, media_id)
+        episode_title = None
+        if season is not None or episode is not None:
+            if kind != "tv" or season is None or episode is None:
+                raise watchlist.watchlist_error("missing_episode")
+            episodes = await _watchlist_episodes(hass, title, season)
+            selected = next((row for row in episodes if row["number"] == episode), None)
+            if not selected or not watchlist.released_points(episodes, season, episode):
+                raise watchlist.watchlist_error("missing_episode")
+            episode_title = selected["title"]
+        region = streaming_region(hass, options)
+        provider_id, local_source = msg.get("provider_id"), msg.get("local_source")
+        if local_source and (provider_id or local_source not in settings["local_sources"]):
+            raise watchlist.watchlist_error("play_provider_missing")
+        record = await watchlist_cache(hass).read(availability_key(region, kind, media_id), 24) if region and not local_source else None
+        provider = None
+        if provider_id:
+            provider = next((item for items in (record or {}).get("data", {}).get("groups", {}).values()
+                             for item in items if item["id"] == provider_id), None)
+            if provider is None:
+                raise watchlist.watchlist_error("play_provider_missing")
+        client = _watchlist_client(hass)
+        imdb = title.get("imdb_id")
+        episode_imdb = None
+        try:
+            if "imdb_id" not in title:
+                imdb = await client.imdb_id(kind, media_id)
+            if episode is not None:
+                episode_imdb = await client.imdb_id(kind, media_id, season, episode)
+        except watchlist.WatchlistError:
+            pass  # The configured script can still choose a device and app.
+        variables = {"player": msg["player"], "title": title["title"], "media_type": kind,
+                     "tmdb_id": media_id, "season": season, "episode": episode, "episode_title": episode_title,
+                     "imdb_id": imdb, "episode_imdb_id": episode_imdb, "region": region,
+                     "provider": provider["name"] if provider else local_source, "provider_id": provider_id,
+                     "source_type": "local" if local_source else "streaming" if provider else None,
+                     "local_source": local_source,
+                     "provider_url": provider.get("url") if provider else None,
+                     "availability_url": (record or {}).get("data", {}).get("link")}
+        if watchlist.playback_settings(runtime.config_entry.options) != settings:
+            raise watchlist.watchlist_error("play_script_missing")
+        await hass.services.async_call("script", "turn_on", {"entity_id": script, "variables": variables},
+                                       blocking=True, context=Context(user_id=connection.user.id))
+    except HomeAssistantError:
+        _send_error(connection, msg["id"], "watchlist_error", watchlist.watchlist_error("play_failed"))
+        return
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    try:
+        source = {"local_source": local_source} if local_source else {"provider_id": provider_id} if provider_id else None
+        await watchlist_subscriptions(hass).remember_playback_source(connection.user.id, kind, media_id, source)
+    except (HomeAssistantError, OSError):
+        # Playback already started. A preference write failure must not invite a second start.
+        _LOGGER.warning("Could not save the Watchlist playback source", exc_info=True)
+    connection.send_result(msg["id"], {})
+
+
+async def _watchlist_orders(hass, title):
+    client = _watchlist_client(hass)
+    cache = watchlist_cache(hass)
+    key = f"orders:v1:{client.language}:{title['id']}"
+    record = await cache.read(key, 168)
+    if not record or record["stale"]:
+        options = []
+        signatures = set()
+        for order in await client.episode_orders(title["id"]):
+            groups = await client.episode_order(order["id"])
+            mapping = tuple(tuple((ep["season"], ep["number"]) for ep in group["episodes"]) for group in groups)
+            canonical = tuple(tuple(sorted(group)) for group in mapping)
+            flat = tuple(point for group in mapping for point in group)
+            if (not flat or len(set(flat)) != len(flat) or mapping in signatures
+                    or mapping == canonical and flat == tuple(sorted(flat))
+                    and all(len({point[0] for point in group}) == 1 for group in mapping)
+                    and len({group[0][0] for group in mapping}) == len(mapping)):
+                continue
+            signatures.add(mapping)
+            options.append({**order, "groups": groups})
+        record = await cache.write(key, options)
+    return record["data"]
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/orders",
+                    probatio.Required("media_id"): _WATCHLIST_ID})
+async def websocket_watchlist_orders(hass, connection, msg):
+    database = _runtime(hass).database
+    try:
+        title = await database._async_run(watchlist.stored_title, database, "tv", msg["media_id"])
+        result = await _watchlist_orders(hass, title)
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    connection.send_result(msg["id"], [{key: order[key] for key in ("id", "name", "type")} for order in result])
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/watchlist/order",
+                    probatio.Required("media_id"): _WATCHLIST_ID,
+                    probatio.Required("order"): probatio.All(str, probatio.Length(max=24))})
+async def websocket_watchlist_order_save(hass, connection, msg):
+    database = _runtime(hass).database
+    try:
+        title = await database._async_run(watchlist.stored_title, database, "tv", msg["media_id"])
+        order = None
+        if msg["order"]:
+            order = next((item for item in await _watchlist_orders(hass, title) if item["id"] == msg["order"]), None)
+            if order is None:
+                raise watchlist.watchlist_error("order_unavailable")
+        await database._async_run(watchlist.set_episode_order, database, title["id"], order)
+    except (watchlist.WatchlistError, KeyError, TypeError, ValueError) as error:
+        _send_error(connection, msg["id"], "watchlist_error", _watchlist_message(error))
+        return
+    await _watchlist_changed(hass, connection, msg["id"])
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/settings",
+    probatio.Optional("cached", default=False): bool,
+})
+async def websocket_tv_guide_settings(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    connection.send_result(msg["id"], guide.settings() if msg.get("cached") else await guide.load_settings())
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/playback_save",
+    probatio.Required("script"): probatio.All(str, probatio.Length(max=255)),
+    probatio.Required("players"): probatio.All(str, probatio.Length(max=4000)),
+})
+async def websocket_tv_guide_playback_save(hass, connection, msg):
+    script = msg["script"].strip()
+    players = list(dict.fromkeys(line.strip() for line in msg["players"].splitlines() if line.strip()))
+    if script and (not script.startswith("script.") or hass.states.get(script) is None):
+        _send_error(connection, msg["id"], "invalid_input", watchlist.watchlist_error("play_script_missing"))
+        return
+    if len(players) > 50 or any(len(player) > 100 for player in players):
+        _send_error(connection, msg["id"], "invalid_input", watchlist.watchlist_error("play_invalid_players"))
+        return
+    guide = _runtime(hass).tv_guide
+    await guide.save_playback(script, players)
+    connection.send_result(msg["id"], guide.playback_settings())
+
+
+def _tv_guide_play_script(hass, user, settings):
+    script = settings["script"]
+    if script and settings["players"] and hass.states.get(script) and user.permissions.check_entity(script, POLICY_CONTROL):
+        return script
+    return None
+
+
+def _tv_guide_target_available(hass, user, target):
+    entity = target["entity"]
+    state = hass.states.get(entity)
+    return state is not None and getattr(state, "state", None) != "unavailable" and user.permissions.check_entity(entity, POLICY_CONTROL)
+
+
+def _tv_startup_status(hass, user, target):
+    power = target.get("power", {})
+    status = power.get("status") or power.get("entity")
+    if status and user.permissions.check_entity(status, POLICY_READ):
+        return getattr(hass.states.get(status), "state", None)
+    return None
+
+
+def _tv_destination_available(hass, user, target, *, starting=False):
+    if _tv_guide_target_available(hass, user, target):
+        return True
+    checks_power = target.get("power", {}).get("startup", "none") != "none"
+    return user.permissions.check_entity(target["entity"], POLICY_CONTROL) and (
+        starting or (checks_power and _tv_startup_status(hass, user, target) in ("off", "standby"))
+    )
+
+
+def _tv_guide_destinations(hass, user, guide, settings):
+    targets = settings["targets"]
+    destinations = []
+    for identifier, target in targets.items():
+        if not user.permissions.check_entity(target["entity"], POLICY_CONTROL):
+            continue
+        available = _tv_destination_available(hass, user, target, starting=guide.startup_pending(identifier))
+        marker = guide.remote_last_requested(identifier)
+        destinations.append({"id": f"target:{identifier}", "name": target["name"],
+                             **({"last_requested": marker} if marker else {}),
+                             **({} if available else {"available": False})})
+    if _tv_guide_play_script(hass, user, settings):
+        names = {target["name"] for target in targets.values()}
+        destinations.extend({"id": f"script:{name}", "name": name, "legacy": True}
+                            for name in settings["players"] if name not in names)
+    return destinations
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/destinations"})
+async def websocket_tv_guide_destinations(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    connection.send_result(msg["id"], _tv_guide_destinations(hass, connection.user, guide, guide.playback_settings()))
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/detect",
+    probatio.Required("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("entity_id"): probatio.All(str, probatio.Length(min=1, max=255)),
+})
+async def websocket_tv_guide_detect(hass, connection, msg):
+    entity_id = msg["entity_id"]
+    if not entity_id.startswith("media_player.") or not connection.user.permissions.check_entity(entity_id, POLICY_READ):
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    player = hass.states.get(entity_id)
+    if not player or player.state in ("off", "standby", "unknown", "unavailable"):
+        connection.send_result(msg["id"], {"status": "detection_waiting"})
+        return
+    titles = tuple(dict.fromkeys(
+        title.strip()[:250] for key in ("media_title", "media_series_title")
+        if isinstance(title := player.attributes.get(key), str) and title.strip()
+    ))
+    if not titles:
+        connection.send_result(msg["id"], {"status": "detection_waiting"})
+        return
+    matches = await _runtime(hass).tv_guide.detect_stations(msg["feed_id"], titles)
+    status = "detection_unavailable" if matches is None else "detection_no_match" if not matches else "detection_matches"
+    connection.send_result(msg["id"], {"status": status, "title": titles[0], "matches": matches or []})
+
+
+async def _tv_guide_service(hass, connection, msg, request, *, failure=None, destination=None):
+    domain, action, data = request
+    try:
+        await hass.services.async_call(domain, action, data, blocking=True, context=Context(user_id=connection.user.id))
+    except Exception as error:
+        if destination is None and not isinstance(error, HomeAssistantError):
+            raise
+        code = "play_failed"
+        if destination is not None:
+            entity = data["entity_id"]
+            state = getattr(hass.states.get(entity), "state", None)
+            _LOGGER.warning("TV playback failed for %s (%s, state=%s) via %s.%s",
+                            destination, entity, state, domain, action, exc_info=True)
+            # Apple TV's Companion protocol returns this text for a rejected URL.
+            if (domain, action) == ("media_player", "play_media") and data.get("media_content_type") == "url" and (
+                str(error).strip().casefold() in {"open url failed", "command failed: open url failed"}
+            ):
+                code = "play_url_open_failed"
+                key = "tvguide.playback_url_open_failed_off" if state == "off" else "tvguide.playback_url_open_failed"
+                failure = localized_text(key, target=destination)
+            elif domain == "media_player" and state == "off":
+                failure = localized_text("tvguide.playback_device_off")
+            elif state in (None, "unavailable"):
+                failure = localized_text("tvguide.playback_device_unavailable")
+            elif isinstance(error, TimeoutError):
+                failure = localized_text("tvguide.playback_timeout")
+            elif isinstance(error, HomeAssistantError) and getattr(error, "translation_key", None):
+                failure = error
+            else:
+                failure = localized_text("tvguide.playback_service_failed")
+        _send_error(connection, msg["id"], code, failure or watchlist.watchlist_error("play_failed"))
+        return False
+    return True
+
+
+async def _tv_guide_call(hass, connection, msg, request, *, failure=None):
+    if await _tv_guide_service(hass, connection, msg, request, failure=failure):
+        connection.send_result(msg["id"], {})
+
+
+async def _tv_tune_target(hass, connection, msg, guide, target_id, target, request):
+    sequence = next(guide.remote_tune_requests)
+    if not await _tv_guide_service(hass, connection, msg, request, destination=target["name"]):
+        return
+    try:
+        await guide.record_remote_tune(target_id, target["entity"], msg["feed_id"], msg["station_id"], sequence)
+    except (OSError, HomeAssistantError):
+        _LOGGER.exception("Could not save the requested TV station for %s (%s)", target["name"], target["entity"])
+        _send_error(connection, msg["id"], "save_failed", localized_text("tvremote.station_save_failed"))
+        return
+    connection.send_result(msg["id"], {"action": "script" if target["mode"] == "script" else "tune"})
+
+
+def _tv_startup(hass, connection, msg, guide, target_id, target, send):
+    phase = msg.get("startup")
+    if phase in ("power_on", "continue"):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.startup_reload"))
+        return True
+    power = target.get("power", {})
+    mode = power.get("startup", "none")
+    user = connection.user
+    state = _tv_startup_status(hass, user, target)
+    is_off = state in ("off", "standby")
+    pending = guide.startup_pending(target_id)
+    if not pending and phase != "schedule" and (mode == "none" or not is_off):
+        return False
+
+    if phase is None:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.startup_reload"))
+        return True
+    request = tv_control_requests(target).get("on")
+    power_on = not pending and is_off
+    already_on = state in ("on", "idle", "playing", "paused", "buffering")
+    if not pending and (mode == "none" or not (power_on or already_on) or (
+        power_on and (not request or not _tv_guide_target_available(hass, user, {"entity": request[2]["entity_id"]}))
+    )):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.startup_unavailable"))
+        return True
+    if phase == "check" and not pending:
+        connection.send_result(msg["id"], {"action": "power_required", "mode": mode})
+        return True
+
+    mapping = guide.playback_config["mappings"].get(target["mapping"])
+
+    async def turn_on(response):
+        response.user = user
+        return await _tv_guide_service(hass, response, msg, request, destination=target["name"])
+
+    async def resume(response):
+        current_user = await hass.auth.async_get_user(user.id)
+        settings = guide.playback_settings()
+        current = settings["targets"].get(target_id)
+        if (current != target or settings["mappings"].get(target["mapping"]) != mapping
+                or not current_user or not current_user.is_active
+                or not _tv_guide_target_available(hass, current_user, target)):
+            _LOGGER.warning("Delayed TV playback failed for %s (%s): destination, mapping or access changed, or device unavailable",
+                            target["name"], target["entity"])
+            _send_error(response, msg["id"], "invalid_input", localized_text("tvguide.playback_unavailable"))
+            return
+        try:
+            guide.remote_tune_payload(target["name"], msg["feed_id"], msg["station_id"])
+        except ValueError:
+            _LOGGER.warning("Delayed TV playback cancelled for %s: station %s in %s is no longer available",
+                            target["name"], msg["station_id"], msg["feed_id"])
+            _send_error(response, msg["id"], "invalid_input", localized_text("tvremote.station_unavailable"))
+            return
+        response.user = current_user
+        await send(response)
+
+    identifier = guide.queue_startup_tune(target_id, user, turn_on if power_on else None,
+                                          power.get("start_delay", 5) if power_on else 0, resume)
+    if identifier:
+        connection.send_result(msg["id"], {"action": "queued", "target_id": target_id, "job_id": identifier})
+    else:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.startup_unavailable"))
+    return True
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/startup",
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("job_id"): probatio.All(str, probatio.Length(min=32, max=32)),
+    probatio.Optional("cancel", default=False): bool,
+})
+async def websocket_tv_guide_startup(hass, connection, msg):
+    result, error = _runtime(hass).tv_guide.startup_tune_status(
+        msg["target_id"], connection.user.id, msg["job_id"], cancel=msg["cancel"],
+    )
+    if error:
+        code, message, metadata = error
+        connection.send_error(msg["id"], code, message or str(localized_text("tvguide.playback_service_failed")), **metadata)
+    else:
+        connection.send_result(msg["id"], result)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/playback_change",
+    probatio.Required("kind"): probatio.In(("targets", "mappings")),
+    probatio.Optional("record_id", default=""): probatio.All(str, probatio.Length(max=64)),
+    probatio.Optional("record"): dict,
+})
+async def websocket_tv_guide_playback_change(hass, connection, msg):
+    try:
+        result = await _runtime(hass).tv_guide.change_playback(msg["kind"], msg["record_id"], msg.get("record"))
+    except ValueError as error:
+        code = {"pattern": "invalid_pattern", "name": "invalid_name", "limit": "limit"}.get(str(error), "invalid")
+        _send_error(connection, msg["id"], "invalid_input", localized_text(f"tvguide.playback_{code}"))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/action_change",
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Optional("action_id", default=""): probatio.All(str, probatio.Length(max=32)),
+    probatio.Optional("record"): dict,
+})
+async def websocket_tv_guide_action_change(hass, connection, msg):
+    try:
+        result = await _runtime(hass).tv_guide.change_remote_action(msg["target_id"], msg["action_id"], msg.get("record"))
+    except ValueError:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_invalid"))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/playback_test",
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("value"): probatio.All(str, probatio.Length(min=1, max=512)),
+    probatio.Required("station_name"): probatio.All(str, probatio.Length(min=1, max=160)),
+    probatio.Optional("feed_id", default=""): probatio.All(str, probatio.Length(max=64)),
+    probatio.Optional("station_id", default=""): probatio.All(str, probatio.Length(max=256)),
+})
+async def websocket_tv_guide_playback_test(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    target = guide.playback_settings()["targets"].get(msg["target_id"])
+    if not target or not _tv_guide_target_available(hass, connection.user, target):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_unavailable"))
+        return
+    value = msg["value"].strip()
+    if not value or any(ord(char) < 32 for char in value):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_invalid"))
+        return
+    variables = {"action": "tune", "player": target["name"], "test": True,
+                 **{key: msg.get(key, "") for key in ("station_name", "station_id", "feed_id")}}
+    await _tv_guide_call(hass, connection, msg, tv_service_request(target, value, variables))
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/tune",
+    probatio.Optional("startup"): probatio.In(("check", "schedule", "power_on", "continue")),
+    probatio.Optional("player"): probatio.All(str, probatio.Length(min=1, max=100)),
+    probatio.Optional("destination"): probatio.All(str, probatio.Length(min=1, max=107)),
+    probatio.Required("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("station_id"): probatio.All(str, probatio.Length(min=1, max=256)),
+    probatio.Required("start"): int,
+    probatio.Required("title"): probatio.All(str, probatio.Length(min=1, max=250)),
+})
+async def websocket_tv_guide_tune(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    settings = guide.playback_settings()
+    targets = settings["targets"]
+    destination = msg.get("destination")
+    if destination:
+        selected = next((item for item in _tv_guide_destinations(hass, connection.user, guide, settings)
+                         if item["id"] == destination), None)
+        if not selected:
+            _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_unavailable"))
+            return
+        player = selected["name"]
+        target_id = None if selected.get("legacy") else destination.removeprefix("target:")
+        target = targets.get(target_id)
+    else:
+        player = msg.get("player")
+        target_id, target = next(((identifier, item) for identifier, item in targets.items() if item["name"] == player),
+                                 (None, None))
+    script = None if target else _tv_guide_play_script(hass, connection.user, settings)
+    if target and not _tv_destination_available(hass, connection.user, target, starting=guide.startup_pending(target_id)):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_unavailable"))
+        return
+    if not target and (not script or player not in settings["players"]):
+        _send_error(connection, msg["id"], "invalid_input", watchlist.watchlist_error("play_script_missing"))
+        return
+    try:
+        variables = guide.tune_payload(player, msg["feed_id"], msg["station_id"], msg["start"], msg["title"])
+    except ValueError:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.search_result_unavailable"))
+        return
+    if target:
+        try:
+            value = tv_station_value(settings, target, msg["feed_id"], msg["station_id"], variables["station_name"])
+            request = tv_service_request(target, value, variables)
+        except ValueError:
+            _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_missing_value"))
+            return
+        async def send(response):
+            if value or target["mode"] == "script":
+                await _tv_tune_target(hass, response, msg, guide, target_id, target, request)
+            elif await _tv_guide_service(hass, response, msg, request, destination=player):
+                response.send_result(msg["id"], {"action": "open_app", "source": target["source"]})
+
+        if not _tv_startup(hass, connection, msg, guide, target_id, target, send):
+            await send(connection)
+        return
+    if msg.get("startup") not in (None, "check"):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.startup_unavailable"))
+        return
+    request = "script", "turn_on", {"entity_id": script, "variables": variables}
+    if await _tv_guide_service(hass, connection, msg, request, destination=player):
+        connection.send_result(msg["id"], {"action": "script"})
+
+
+def _tv_remote_controls(user, target):
+    permissions = user.permissions
+    requests = tv_control_requests(target)
+    if not requests:
+        return {}
+    allowed = {
+        command: entity if permissions.check_entity(entity, POLICY_READ) else ""
+        for command, (_, _, data) in requests.items()
+        if permissions.check_entity(entity := data["entity_id"], POLICY_CONTROL)
+    }
+    power = target.get("power", {})
+    status = power.get("status") or power.get("entity")
+    return {
+        "power_status": status if status and permissions.check_entity(status, POLICY_READ) else "",
+        "power": {command: allowed[command] for command in ("on", "off") if command in allowed},
+        "actions": [
+            {"id": action["id"], "name": action["name"], "kind": action["kind"], "icon": action["icon"],
+             "entity": allowed[action["id"]]}
+            for action in target.get("actions", ()) if action["id"] in allowed
+        ],
+    }
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_remote/catalog"})
+async def websocket_tv_remote_catalog(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    settings = guide.playback_settings()
+    user = connection.user
+    channels = guide.remote_channels()
+    targets = []
+    stations_by_mapping = {}
+    visible = set()
+    for identifier, target in settings["targets"].items():
+        if not user.permissions.check_entity(target["entity"], POLICY_CONTROL):
+            continue
+        mapping = target["mapping"]
+        if mapping not in stations_by_mapping:
+            resolve = tv_station_resolver(settings, target)
+            stations = {}
+            station_keys = {}
+            for index, row in enumerate(channels):
+                value = resolve(row["feed"], row["id"], row["name"])
+                if value:
+                    key = tv_station_key(row["name"]), value
+                    station_keys[row["feed"], row["id"]] = key
+                    if key not in stations or (not channels[stations[key]].get("logo") and row.get("logo")):
+                        stations[key] = index
+            stations_by_mapping[mapping] = (list(stations.values()), stations, station_keys)
+        indices, representatives, station_keys = stations_by_mapping[mapping]
+        visible.update(indices)
+        marker = guide.remote_last_requested(identifier)
+        if marker and (key := station_keys.get((marker["feed"], marker["station"]))) is not None:
+            row = channels[representatives[key]]
+            marker = {"feed": row["feed"], "station": row["id"]}
+        targets.append({"id": identifier, "name": target["name"], "stations": indices, "entity": target["entity"],
+                        "available": _tv_destination_available(hass, user, target, starting=guide.startup_pending(identifier)),
+                        **({"last_requested": marker} if marker else {}),
+                        **_tv_remote_controls(user, target)})
+    connection.send_result(msg["id"], {"targets": targets, "stations": {str(index): channels[index] for index in visible}})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_remote/tune",
+    probatio.Optional("startup"): probatio.In(("check", "schedule", "power_on", "continue")),
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("station_id"): probatio.All(str, probatio.Length(min=1, max=256)),
+})
+async def websocket_tv_remote_tune(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    settings = guide.playback_settings()
+    target_id = msg["target_id"]
+    target = settings["targets"].get(target_id)
+    if not target or not _tv_destination_available(hass, connection.user, target, starting=guide.startup_pending(target_id)):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_unavailable"))
+        return
+    try:
+        variables = guide.remote_tune_payload(target["name"], msg["feed_id"], msg["station_id"])
+    except ValueError:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvremote.station_unavailable"))
+        return
+    value = tv_station_value(settings, target, msg["feed_id"], msg["station_id"], variables["station_name"])
+    if not value:
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_missing_value"))
+        return
+    request = tv_service_request(target, value, variables)
+
+    async def send(response):
+        await _tv_tune_target(hass, response, msg, guide, target_id, target, request)
+
+    if not _tv_startup(hass, connection, msg, guide, target_id, target, send):
+        await send(connection)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_remote/control",
+    probatio.Required("target_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("command"): probatio.All(str, probatio.Length(min=1, max=32)),
+})
+async def websocket_tv_remote_control(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    target_id = msg["target_id"]
+    target = guide.playback_settings()["targets"].get(target_id)
+    user = connection.user
+    request = None
+    if target and user.permissions.check_entity(target["entity"], POLICY_CONTROL):
+        request = tv_control_requests(target).get(msg["command"])
+    entity = request[2]["entity_id"] if request else None
+    if not entity or not _tv_guide_target_available(hass, user, {"entity": entity}):
+        _send_error(connection, msg["id"], "invalid_input", localized_text("tvremote.control_unavailable"))
+        return
+    if msg["command"] == "off":
+        guide.cancel_startup_tune(target_id, power_off=True)
+    await _tv_guide_call(hass, connection, msg, request, failure=localized_text("tvremote.control_failed"))
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/save",
+                    probatio.Optional("feeds"): dict,
+                    probatio.Optional("hidden"): probatio.All([str], probatio.Length(max=150)),
+                    probatio.Optional("refresh_time"): str,
+                    probatio.Optional("station_order"): probatio.All([
+                        probatio.All([probatio.All(str, probatio.Length(min=1, max=256))],
+                                     probatio.Length(min=2, max=2)),
+                    ], probatio.Length(max=150_000))})
+async def websocket_tv_guide_save(hass, connection, msg):
+    feeds = msg.get("feeds")
+    if feeds is None and ("station_order" not in msg or "hidden" in msg or "refresh_time" in msg):
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    if feeds is not None and (len(feeds) > 150 or any(
+        not isinstance(feed, str) or not isinstance(channels, list) or len(channels) > 1000
+        or any(not isinstance(channel, str) or not 0 < len(channel) <= 256 for channel in channels)
+        for feed, channels in feeds.items()
+    )):
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    try:
+        settings = await _runtime(hass).tv_guide.configure(
+            feeds, hidden=msg.get("hidden"), station_order=msg.get("station_order"),
+            refresh_time=msg.get("refresh_time"),
+        )
+    except ValueError:
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    connection.send_result(msg["id"], settings)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/remove_feed",
+    probatio.Required("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+})
+async def websocket_tv_guide_remove_feed(hass, connection, msg):
+    settings = await _runtime(hass).tv_guide.configure(None, remove_feed=msg["feed_id"])
+    connection.send_result(msg["id"], settings)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/custom",
+    probatio.Optional("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+    probatio.Required("name"): probatio.All(str, probatio.Length(min=1, max=100)),
+    probatio.Optional("country", default=""): probatio.All(str, probatio.Length(max=2)),
+    probatio.Optional("url", default=""): probatio.All(str, probatio.Length(max=4096)),
+})
+async def websocket_tv_guide_custom(hass, connection, msg):
+    try:
+        name = _clean_text(msg["name"], maximum=100, required=True)
+        country = msg["country"].upper()
+        if country and (len(country) != 2 or not country.isascii() or not country.isalpha()):
+            raise ValueError("Invalid country")
+        settings = await _runtime(hass).tv_guide.configure_custom(
+            msg.get("feed_id"), name, country, msg["url"].strip())
+    except ValueError:
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.custom_invalid"))
+        return
+    connection.send_result(msg["id"], settings)
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/refresh"})
+async def websocket_tv_guide_refresh(hass, connection, msg):
+    connection.send_result(msg["id"], await _runtime(hass).tv_guide.configure(None, refresh=True))
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/programme",
+                    probatio.Required("day"): str})
+async def websocket_tv_guide_programme(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    try:
+        day = date.fromisoformat(msg["day"])
+        if abs((day - date.today()).days) > 14:
+            first, last = guide.day_range()
+            if not first <= day <= last:
+                raise ValueError("Day outside the guide")
+    except ValueError:
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
+        return
+    settings = guide.playback_settings()
+    destinations = _tv_guide_destinations(hass, connection.user, guide, settings)
+    programme = await hass.async_add_executor_job(guide.programme, day, connection.user.id)
+    connection.send_result(msg["id"], {**programme, "destinations": destinations,
+                                       "players": [item["name"] for item in destinations if item.get("available", True)]})
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/search",
+    probatio.Required("query"): probatio.All(str, probatio.Length(min=1, max=200)),
+    probatio.Optional("include_descriptions", default=False): bool,
+    probatio.Optional("include_past", default=False): bool,
+    probatio.Optional("offset"): probatio.All(int, probatio.Range(min=0, max=1000000)),
+    probatio.Optional("before"): probatio.All(int, probatio.Range(min=1, max=1000000)),
+    probatio.Optional("as_of"): probatio.All(int, probatio.Range(min=0)),
+})
+async def websocket_tv_guide_search(hass, connection, msg):
+    try:
+        query = _clean_text(msg["query"], maximum=200, required=True)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    guide = _runtime(hass).tv_guide
+    result = await hass.async_add_executor_job(
+        guide.search, query, msg["include_descriptions"], msg.get("offset"), msg["include_past"],
+        msg.get("as_of"), msg.get("before"), connection.user.id
+    )
+    connection.send_result(msg["id"], result)
+
+
+@localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/favorites"})
+async def websocket_tv_guide_favorites(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    favorites = await hass.async_add_executor_job(guide.favorite_programmes, connection.user.id)
+    connection.send_result(msg["id"], favorites)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/favorites_timeline",
+    probatio.Optional("offset", default=0): probatio.All(int, probatio.Range(min=0, max=1000000)),
+    probatio.Optional("as_of"): probatio.All(int, probatio.Range(min=0)),
+})
+async def websocket_tv_guide_favorite_timeline(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    result = await hass.async_add_executor_job(
+        guide.favorite_timeline, connection.user.id, msg["offset"], msg.get("as_of")
+    )
+    connection.send_result(msg["id"], result)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/favorite",
+    probatio.Required("title"): probatio.All(str, probatio.Length(min=1, max=250)),
+    probatio.Optional("favorite"): bool,
+    probatio.Optional("series", default=False): bool,
+})
+async def websocket_tv_guide_favorite(hass, connection, msg):
+    try:
+        title = _clean_text(msg["title"], maximum=250, required=True)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    guide = _runtime(hass).tv_guide
+    user_id = connection.user.id
+    favorite = (await guide.set_favorite(user_id, title, msg["favorite"], msg["series"])
+                if "favorite" in msg else guide.is_favorite(user_id, title, msg["series"]))
+    result = {"favorite": favorite}
+    if "favorite" in msg:
+        result["favorite_rules"] = guide.favorite_rules(user_id)
+        hass.bus.async_fire(EVENT_TV_GUIDE_CHANGED, {
+            "tv_guide_favorites": True, "user_id": user_id, "favorite_rules": result["favorite_rules"],
+        })
     connection.send_result(msg["id"], result)

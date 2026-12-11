@@ -1,0 +1,29 @@
+alias: "HA List Manager · TV Guide Live Demo"
+description: "Shows the TV Guide script variables in a persistent notification."
+icon: mdi:television-play
+mode: queued
+sequence:
+  - action: persistent_notification.create
+    data:
+      notification_id: ha_list_manager_tv_guide_live_demo
+      title: "TV Guide · {{ station_name | default('Demo', true) }}"
+      message: |-
+        **Action:** {{ action | default('–', true) }}
+        **Destination:** {{ player | default('–', true) }}
+        **Test:** {{ 'Yes' if test | default(false) else 'No' }}
+        **Mapped value:** {{ station_value | default('–', true) }}
+        **Station:** {{ station_name | default('–', true) }} ({{ station_id | default('–', true) }})
+        **Feed:** {{ feed_name | default('–', true) }} ({{ feed_id | default('–', true) }})
+        **Programme:** {{ title | default('–', true) }}
+        **Subtitle:** {{ subtitle | default('–', true) }}
+        **Episode:** {{ episode | default('–', true) }}
+        **Start:** {{ start | default('–', true) }}
+        **End:** {{ end | default('–', true) }}
+        **Airing now:** {{ 'Yes' if is_live | default(false) else 'No' }}
+        **Airing status:** {{ airing_status | default('–', true) }}
+        **Production year:** {{ year | default('–', true) }}
+        **Genres:** {{ genres | default([], true) | join(', ') or '–' }}
+        **Countries:** {{ countries | default([], true) | join(', ') or '–' }}
+        **Image URL:** {{ image_url | default('–', true) }}
+
+        {{ description | default('', true) }}

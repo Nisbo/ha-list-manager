@@ -1,4 +1,8 @@
-import "./ha-list-manager-dialog-sections.js";
+import "./ha-list-manager-item-sort.js";
+import "./ha-list-manager-frontend-refresh.js";
+import "./ha-list-manager-todo-qr.js";
+import "./ha-list-manager-filters.js";
+import "./ha-list-manager-dialog-sections.js?v=1.1.0b3-labels";
 
 // Text is loaded and formatted by Home Assistant from translations/*.json.
 function haListManagerTodoCardTextLocale(hass = null) {
@@ -84,7 +88,7 @@ function haListManagerTodoCardTextRequest(hass, message) {
 const HA_LM_API = "ha_list_manager";
 const HA_LM_ITEMS_EVENT = "ha_list_manager_items_changed";
 const HA_LM_LISTS_EVENT = "ha_list_manager_lists_changed";
-const CARD_VERSION = "1.0.1";
+const CARD_VERSION = "1.1.0";
 
 const esc = (value) => String(value ?? "").replace(/[&<>'"]/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;",
@@ -112,6 +116,8 @@ class HaListManagerTodoCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._config = {};
+    globalThis.HaListManagerFilters.init(this);
+    this._taskFilterMemory = new Map();
     this._list = null;
     this._items = [];
     this._categories = [];
@@ -173,15 +179,17 @@ class HaListManagerTodoCard extends HTMLElement {
       title: haListManagerTodoCardText("ui.tasks", {}, hass), title_icon: "mdi:checkbox-marked-outline", view_mode: "auto", content_display: "card_and_large", collapsible: true,
       input_row_position: "top", option_row_position: "bottom", show_category_toggle_button: true, show_input_mask: true,
       show_submit_button: true, show_clear_button: true, allow_filter: false, auto_expand_search: true,
-      show_share_button: true, show_pdf_export_button: false, show_edit_shortcuts: true,
+      show_share_button: true, show_pdf_export_button: false, show_edit_shortcuts: true, save_dialog_on_enter: false, focus_dialog_input: false, refocus_after_add: false,
       show_chips: true, show_chip_popup_button: true, filter_chips: true, show_important_chips: true,
       category_chip_layout: "none", category_chip_colors: true, important_chip_color_rgb: [244, 67, 54], chips_position: "auto",
       show_descriptions: true, show_labels: true, show_item_dividers: true, item_divider_before_spacing: 10, item_divider_after_spacing: 10, item_font_size: 16, category_font_scale: 110,
       acknowledged: "show", sort_mode: "due", category_sort: "alphabetical", label_grouping: "disabled",
       show_category_count: true, show_title_info: true, show_title_info_icon: true,
       show_title_exclamation_mark: true, show_cat_next_due: true,
+      todo_qr_direct: false, show_todo_qr_scan: true,
+      show_last_checked: true, dates_inline: false,
       show_cat_exclamation_mark: true, cat_double_sized_icon: true,
-      todo_filter: "all", show_todo_filter_menu: true,
+      todo_filter: "all", show_todo_filter_menu: true, show_label_filter_button: true,
       todo_default_action: "done", todo_action_behavior: "menu",
       todo_yellow_m: 1440, todo_yellow_d: 120, todo_yellow_h: 10, todo_yellow_s: 120, todo_date_only_end_of_day: false,
       list_reload_time: 10,
@@ -196,10 +204,12 @@ class HaListManagerTodoCard extends HTMLElement {
       entity: haListManagerTodoCardText("ui.todo_list", {}, hass), title: haListManagerTodoCardText("ui.title", {}, hass), title_icon: haListManagerTodoCardText("ui.title_icon", {}, hass), title_icon_color_rgb: haListManagerTodoCardText("ui.title_icon_color", {}, hass), view_mode: haListManagerTodoCardText("ui.appearance", {}, hass), content_display: haListManagerTodoCardText("ui.show_content", {}, hass), collapsible: haListManagerTodoCardText("ui.list_collapsible", {}, hass),
       input_row_position: haListManagerTodoCardText("ui.input_row", {}, hass), option_row_position: haListManagerTodoCardText("ui.button_bar", {}, hass), show_category_toggle_button: haListManagerTodoCardText("ui.show_category_toggle", {}, hass),
       show_edit_shortcuts: haListManagerTodoCardText("shopping.show_edit_shortcuts", {}, hass),
+      save_dialog_on_enter: haListManagerTodoCardText("ui.save_dialog_on_enter", {}, hass),
+      focus_dialog_input: haListManagerTodoCardText("ui.focus_dialog_input", {}, hass), refocus_after_add: haListManagerTodoCardText("ui.refocus_after_add", {}, hass),
       show_input_mask: haListManagerTodoCardText("ui.show_input_row", {}, hass), show_submit_button: haListManagerTodoCardText("ui.show_add_button", {}, hass),
       allow_filter: haListManagerTodoCardText("ui.filter_tasks_while_typing", {}, hass),
       auto_expand_search: haListManagerTodoCardText("ui.auto_expand_search", {}, hass),
-      show_chips: haListManagerTodoCardText("ui.show_todo_templates", {}, hass), show_chip_popup_button: haListManagerTodoCardText("ui.show_template_input_button", {}, hass), filter_chips: haListManagerTodoCardText("ui.filter_templates_typing", {}, hass),
+      show_chips: haListManagerTodoCardText("ui.show_todo_templates", {}, hass), show_chip_popup_button: haListManagerTodoCardText("ui.show_template_input_button", {}, hass), listed_chip_display: haListManagerTodoCardText("chips.listed_todo_display", {}, hass), chip_font_size: haListManagerTodoCardText("chips.font_size", {}, hass), filter_chips: haListManagerTodoCardText("ui.filter_templates_typing", {}, hass),
       show_important_chips: haListManagerTodoCardText("ui.show_important_templates", {}, hass), category_chip_layout: haListManagerTodoCardText("ui.category_display", {}, hass),
       category_chip_colors: haListManagerTodoCardText("chips.use_category_color", {}, hass), important_chip_color_rgb: haListManagerTodoCardText("ui.important_template_color", {}, hass), chips_position: haListManagerTodoCardText("ui.template_position", {}, hass),
       show_clear_button: haListManagerTodoCardText("ui.delete_completed_tasks", {}, hass), show_share_button: haListManagerTodoCardText("ui.show_share_button", {}, hass), show_pdf_export_button: haListManagerTodoCardText("ui.show_pdf_export", {}, hass), show_descriptions: haListManagerTodoCardText("todo.show_descriptions", {}, hass), show_item_dividers: haListManagerTodoCardText("ui.show_dividers", {}, hass), item_divider_before_spacing: haListManagerTodoCardText("ui.divider_top_spacing", {}, hass), item_divider_after_spacing: haListManagerTodoCardText("ui.divider_bottom_spacing", {}, hass), item_font_size: haListManagerTodoCardText("ui.entry_text_size", {}, hass), category_font_scale: haListManagerTodoCardText("categories.name_size", {}, hass), show_labels: haListManagerTodoCardText("ui.show_labels", {}, hass),
@@ -208,9 +218,14 @@ class HaListManagerTodoCard extends HTMLElement {
       show_title_info: haListManagerTodoCardText("ui.show_next_due_below_title", {}, hass),
       show_title_info_icon: haListManagerTodoCardText("ui.show_due_calendar_icon", {}, hass),
       show_title_exclamation_mark: haListManagerTodoCardText("todo.show_title_warning", {}, hass),
+      todo_qr_direct: haListManagerTodoCardText("todoqr.direct", {}, hass),
+      show_todo_qr_scan: haListManagerTodoCardText("todoqr.show_scan", {}, hass),
+      show_last_checked: haListManagerTodoCardText("todo.show_last_checked", {}, hass),
+      dates_inline: haListManagerTodoCardText("todo.dates_inline", {}, hass),
       show_cat_next_due: haListManagerTodoCardText("ui.show_category_next_due", {}, hass),
       show_cat_exclamation_mark: haListManagerTodoCardText("ui.show_category_warning", {}, hass),
       cat_double_sized_icon: haListManagerTodoCardText("todo.large_due_category_icon", {}, hass),
+      show_label_filter_button: haListManagerTodoCardText("filters.show", {}, hass),
       todo_filter: haListManagerTodoCardText("ui.default_filter", {}, hass), show_todo_filter_menu: haListManagerTodoCardText("ui.show_filter_button", {}, hass),
       todo_default_action: haListManagerTodoCardText("ui.default_action", {}, hass), todo_action_behavior: haListManagerTodoCardText("todo.action_box_behavior", {}, hass),
       todo_date_only_end_of_day: haListManagerTodoCardText("todo.date_only_end_of_day", {}, hass),
@@ -242,6 +257,9 @@ class HaListManagerTodoCard extends HTMLElement {
             { value: "labels", label: haListManagerTodoCardText("ui.label_grouping_labels", {}, hass) },
           ]), default: "disabled" },
           { name: "show_edit_shortcuts", selector: { boolean: {} }, default: true },
+          { name: "save_dialog_on_enter", selector: { boolean: {} }, default: false },
+          { name: "focus_dialog_input", selector: { boolean: {} }, default: false },
+          { name: "refocus_after_add", selector: { boolean: {} }, default: false },
           { name: "show_input_mask", selector: { boolean: {} }, default: true },
           { name: "show_submit_button", selector: { boolean: {} }, default: true },
           { name: "show_clear_button", selector: { boolean: {} }, default: true },
@@ -262,16 +280,22 @@ class HaListManagerTodoCard extends HTMLElement {
           { name: "acknowledged", selector: dropdown([{ value: "show", label: haListManagerTodoCardText("ui.show_in_place", {}, hass) }, { value: "end", label: haListManagerTodoCardText("ui.show_at_end", {}, hass) }, { value: "hide", label: haListManagerTodoCardText("ui.hide", {}, hass) }]), default: "show" },
           { name: "show_descriptions", selector: { boolean: {} }, default: true },
           { name: "show_labels", selector: { boolean: {} }, default: true },
+          { name: "show_hidden_labels", selector: { boolean: {} }, default: false },
           { name: "show_category_count", selector: { boolean: {} }, default: true },
           { name: "category_sort", selector: dropdown([{ value: "alphabetical", label: haListManagerTodoCardText("categories.combined_alphabetical", {}, hass) }, { value: "global_list_dynamic", label: haListManagerTodoCardText("categories.order_global_local_dynamic", {}, hass) }, { value: "list_global_dynamic", label: haListManagerTodoCardText("categories.order_local_global_dynamic", {}, hass) }, { value: "position", label: haListManagerTodoCardText("ui.manual_position", {}, hass) }]), default: "alphabetical" },
         ] },
         { type: "expandable", label: haListManagerTodoCardText("ui.due_date_and_filters", {}, hass), icon: "mdi:calendar-clock", schema: [
           { name: "todo_filter", selector: dropdown(Object.entries(FILTERS(hass)).map(([value, label]) => ({ value, label }))), default: "all" },
           { name: "show_todo_filter_menu", selector: { boolean: {} }, default: true },
+          { name: "show_label_filter_button", selector: { boolean: {} }, default: true },
           { name: "show_title_info", selector: { boolean: {} }, default: true },
           { name: "show_title_info_icon", selector: { boolean: {} }, default: true },
           { name: "show_title_exclamation_mark", selector: { boolean: {} }, default: true },
           { name: "show_cat_next_due", selector: { boolean: {} }, default: true },
+          { name: "todo_qr_direct", selector: { boolean: {} }, default: false },
+          { name: "show_todo_qr_scan", selector: { boolean: {} }, default: true },
+          { name: "show_last_checked", selector: { boolean: {} }, default: true },
+          { name: "dates_inline", selector: { boolean: {} }, default: false },
           { name: "show_cat_exclamation_mark", selector: { boolean: {} }, default: true },
           { name: "cat_double_sized_icon", selector: { boolean: {} }, default: true },
         ] },
@@ -283,6 +307,12 @@ class HaListManagerTodoCard extends HTMLElement {
           { name: "show_chips", selector: { boolean: {} }, default: true },
           { name: "show_chip_popup_button", selector: { boolean: {} }, default: true },
           { name: "filter_chips", selector: { boolean: {} }, default: true },
+          { name: "listed_chip_display", selector: { select: { mode: "dropdown", options: [
+            { value: "normal", label: haListManagerTodoCardText("chips.listed_normal", {}, hass) },
+            { value: "dim", label: haListManagerTodoCardText("chips.listed_dim", {}, hass) },
+            { value: "hide", label: haListManagerTodoCardText("chips.listed_hide", {}, hass) },
+          ] } }, default: "normal" },
+          { name: "chip_font_size", selector: { number: { min: 12, max: 24, step: 1, mode: "box", unit_of_measurement: "px" } } },
           { name: "category_chip_layout", selector: dropdown([
             { value: "none", label: haListManagerTodoCardText("ui.no_grouping", {}, hass) },
             { value: "stacked", label: haListManagerTodoCardText("ui.stacked_categories", {}, hass) },
@@ -305,10 +335,12 @@ class HaListManagerTodoCard extends HTMLElement {
       ],
       computeLabel: (schema, localize) => {
         if (typeof localize === "function") return HaListManagerTodoCard.getConfigForm({ ...(hass || {}), localize }).computeLabel(schema);
+        if (schema.name === "show_hidden_labels") return haListManagerTodoCardText("labels.show_hidden", {}, hass);
         return labels[schema.name] || schema.label || schema.name;
       },
       computeHelper: (schema, localize) => {
         if (typeof localize === "function") return HaListManagerTodoCard.getConfigForm({ ...(hass || {}), localize }).computeHelper(schema);
+        if (schema.name === "show_hidden_labels") return haListManagerTodoCardText("labels.show_hidden_help", {}, hass);
         return ({
         entity: haListManagerTodoCardText("help.available_todo_lists", {}, hass),
         title: haListManagerTodoCardText("help.card_heading", {}, hass), title_icon: haListManagerTodoCardText("help.title_icon", {}, hass), title_icon_color_rgb: haListManagerTodoCardText("help.title_icon_color", {}, hass),
@@ -320,6 +352,9 @@ class HaListManagerTodoCard extends HTMLElement {
         show_category_toggle_button: haListManagerTodoCardText("help.expand_all_categories_button", {}, hass),
         label_grouping: haListManagerTodoCardText("help.label_grouping", {}, hass),
         show_edit_shortcuts: haListManagerTodoCardText("help.todo_edit_shortcuts", {}, hass),
+        save_dialog_on_enter: haListManagerTodoCardText("help.todo_enter_actions", {}, hass),
+        focus_dialog_input: haListManagerTodoCardText("help.todo_dialog_focus", {}, hass),
+        refocus_after_add: haListManagerTodoCardText("help.refocus_after_add", {}, hass),
         show_input_mask: haListManagerTodoCardText("help.task_input_visibility", {}, hass),
         show_submit_button: haListManagerTodoCardText("help.todo_add_button", {}, hass),
         show_clear_button: haListManagerTodoCardText("help.delete_completed_tasks_button", {}, hass),
@@ -338,6 +373,8 @@ class HaListManagerTodoCard extends HTMLElement {
         show_item_dividers: haListManagerTodoCardText("help.todo_item_dividers", {}, hass),
         item_divider_before_spacing: haListManagerTodoCardText("help.task_bottom_spacing", {}, hass),
         item_divider_after_spacing: haListManagerTodoCardText("help.task_top_spacing", {}, hass),
+        listed_chip_display: haListManagerTodoCardText("chips.listed_todo_help", {}, hass),
+        chip_font_size: haListManagerTodoCardText("chips.font_size_help", {}, hass),
         item_font_size: haListManagerTodoCardText("help.todo_base_text_size", {}, hass),
         category_font_scale: haListManagerTodoCardText("help.category_relative_text_size", {}, hass),
         sort_mode: haListManagerTodoCardText("help.todo_sorting", {}, hass),
@@ -346,8 +383,13 @@ class HaListManagerTodoCard extends HTMLElement {
         show_labels: haListManagerTodoCardText("help.todo_label_visibility", {}, hass),
         show_category_count: haListManagerTodoCardText("help.category_task_counts", {}, hass),
         category_sort: haListManagerTodoCardText("help.todo_category_order", {}, hass),
+        show_label_filter_button: haListManagerTodoCardText("filters.option_help", {}, hass),
         todo_filter: haListManagerTodoCardText("help.initial_task_filter", {}, hass),
         show_todo_filter_menu: haListManagerTodoCardText("help.list_filter_persistence", {}, hass),
+        todo_qr_direct: haListManagerTodoCardText("todoqr.direct_help", {}, hass),
+        show_todo_qr_scan: haListManagerTodoCardText("todoqr.show_scan_help", {}, hass),
+        show_last_checked: haListManagerTodoCardText("help.last_checked", {}, hass),
+        dates_inline: haListManagerTodoCardText("help.dates_inline", {}, hass),
         show_title_info: haListManagerTodoCardText("help.next_due_below_title", {}, hass),
         show_title_info_icon: haListManagerTodoCardText("help.due_calendar_icon", {}, hass),
         show_title_exclamation_mark: haListManagerTodoCardText("help.title_due_warning", {}, hass),
@@ -377,6 +419,10 @@ class HaListManagerTodoCard extends HTMLElement {
     this._config.item_divider_before_spacing = normalizeAppearanceNumber(this._config.item_divider_before_spacing, 10, 0, 32);
     this._config.item_divider_after_spacing = normalizeAppearanceNumber(this._config.item_divider_after_spacing, 10, 0, 32);
     this._config.item_font_size = normalizeAppearanceNumber(this._config.item_font_size, 16, 12, 24);
+    if (!["normal", "dim", "hide"].includes(this._config.listed_chip_display)) this._config.listed_chip_display = "normal";
+    const chipFontSize = this._config.chip_font_size;
+    this._config.chip_font_size = chipFontSize == null || chipFontSize === "" || !Number.isFinite(Number(chipFontSize))
+      ? null : Math.max(12, Math.min(24, Math.round(Number(chipFontSize))));
     this._config.category_font_scale = normalizeAppearanceNumber(this._config.category_font_scale, 110, 80, 160);
     for (const [key, fallback] of Object.entries({ todo_yellow_m: 1440, todo_yellow_d: 120, todo_yellow_h: 10, todo_yellow_s: 120 })) {
       const value = this._config[key];
@@ -391,14 +437,18 @@ class HaListManagerTodoCard extends HTMLElement {
   }
   set hass(value) {
     this._hass = value;
+    globalThis.HaListManagerFrontendRefresh.attach(this);
     if (this.isConnected) this._watchConnection();
     const translationsChanged = haListManagerTodoCardTextUpdateTranslations(this, this._hass);
     this._subscribe();
     if (!this._list) this._load(true);
     if (translationsChanged) this._render();
   }
-  connectedCallback() { this._watchConnection(); this._render(); this._subscribe(); this._load(true); this._restartTimer(); }
+  connectedCallback() { globalThis.HaListManagerFrontendRefresh.attach(this); this._watchConnection(); this._render(); this._subscribe(); this._load(true); this._restartTimer(); }
   disconnectedCallback() {
+    globalThis.HaListManagerItemSort.detach(this);
+    this._todoQr?.stop();
+    globalThis.HaListManagerFrontendRefresh.detach(this);
     this._watchConnection(null);
     this._setExpandedView(false);
     this._unsubscribe?.();
@@ -412,6 +462,10 @@ class HaListManagerTodoCard extends HTMLElement {
     this._pressTimer = null;
     this._chipPressTimer = null;
     this._removeFilterPortal();
+    this._invalidateSavedLabelFilters();
+    this._labelFilterDialog = null;
+    this._filterMenuOpen = false;
+    clearTimeout(this._filterPressTimer);
     this._clearRenderListeners();
     this._unlock();
   }
@@ -442,7 +496,79 @@ class HaListManagerTodoCard extends HTMLElement {
     return haListManagerTodoCardText(this._groupingMode() === "labels" ? "ui.all_labels_count" : "ui.all_categories_count", { p0: action }, this._hass);
   }
   _filterKey() { return `ha-list-manager:todo-filter:${encodeURIComponent(this._identity())}`; }
-  _activeFilter() { try { return localStorage.getItem(this._filterKey()) || this._config.todo_filter || "all"; } catch (_e) { return this._config.todo_filter || "all"; } }
+  _capturePageScrollAnchor(preferred = null) {
+    if (this._expandedView) return null;
+    const scrollers = [];
+    for (let node = this; node; node = node.parentElement || node.getRootNode?.().host) {
+      if (node.scrollTop > 0 && node.scrollHeight > node.clientHeight) scrollers.push(node);
+    }
+    if (!scrollers.length) return null;
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
+    const selector = "[data-entry-id],[data-group-id],[data-item-id],[data-chip-category],[data-quick-chip],[data-dish],[data-category],[data-label-filter-preset],[data-open-label-filter]";
+    const action = preferred || this._pageActionAnchor || this.shadowRoot.activeElement?.closest?.(selector);
+    const candidates = [action, ...this.shadowRoot.querySelectorAll(selector)].filter(Boolean);
+    for (const node of candidates) {
+      // Fixed dialogs have their own scroll area and must never anchor the page behind them.
+      if (node.closest?.(".backdrop,.filter-menu")) continue;
+      const bounds = node.getBoundingClientRect();
+      if (bounds.height > 0 && bounds.bottom > 0 && bounds.top < viewportHeight) return { node, top: bounds.top, scrollers };
+    }
+    return null;
+  }
+
+  _restorePageScrollAnchor(anchor) {
+    if (!anchor) return;
+    if (!anchor.node.isConnected) {
+      const attribute=anchor.node.getAttributeNames?.().find(name=>name.startsWith("data-"));
+      const value=attribute ? anchor.node.getAttribute(attribute) : null;
+      anchor.node=attribute ? [...this.shadowRoot.querySelectorAll(`[${attribute}]`)].find(node=>node.getAttribute(attribute)===value && !node.closest(".backdrop,.filter-menu")) : null;
+    }
+    if (!anchor.node?.isConnected) return;
+    // Safari cannot rely on native scroll anchoring. Correct only the measured
+    // layout shift, synchronously; browsers that already anchored need no change.
+    let remaining = anchor.node.getBoundingClientRect().top - anchor.top;
+    for (const scroller of anchor.scrollers) {
+      if (Math.abs(remaining) < 0.5) break;
+      const before = scroller.scrollTop;
+      scroller.scrollTop += remaining;
+      remaining -= scroller.scrollTop - before;
+    }
+  }
+
+  _savedTaskFilter() {
+    let value;
+    try { value = localStorage.getItem(this._filterKey()); } catch (_error) {}
+    return Object.hasOwn(FILTERS(this._hass), value) ? value : this._config.todo_filter || "all";
+  }
+  _taskSelectionKey() { return `${this._filterKey()}:active:${encodeURIComponent(this._filterOwnerKey())}`; }
+  _activeFilter() {
+    let value = this._taskFilterMemory.get(this._taskSelectionKey());
+    try { value = localStorage.getItem(this._taskSelectionKey()) || value; } catch (_error) {}
+    return Object.hasOwn(FILTERS(this._hass), value) ? value : this._savedTaskFilter();
+  }
+  _filterModesEnabled() { return this._config.show_todo_filter_menu !== false; }
+  _filterModeHeading() { return this._filterText("task_settings"); }
+  _filterModes() { return Object.entries(FILTERS(this._hass)).map(([value,label])=>({value,label})); }
+  _filterMode() { return this._activeFilter(); }
+  _setFilterMode(value) {
+    if (!Object.hasOwn(FILTERS(this._hass),value)) return;
+    this._taskFilterMemory.set(this._taskSelectionKey(),value);
+    try { localStorage.setItem(this._taskSelectionKey(),value); } catch (_error) {}
+  }
+  _filterModeSettings() { this._openFilterPortal(); }
+  _positionFilterMenu(menu, button) {
+    const rect = button.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const top = viewport?.offsetTop || 0;
+    const bottom = top + (viewport?.height || window.innerHeight);
+    const below = Math.max(0,bottom-rect.bottom-12), above = Math.max(0,rect.top-top-12);
+    const openBelow = below >= menu.scrollHeight || below >= above;
+    Object.assign(menu.style,{top:openBelow ? "calc(100% + 6px)" : "auto",bottom:openBelow ? "auto" : "calc(100% + 6px)",maxHeight:`${openBelow ? below : above}px`});
+  }
+  _lockScroll() { this._lock(); }
+  _unlockScroll() { this._unlock(); }
+  _refreshMetadataUi() { this._render(); }
+
   _listCollapseKey() { return `ha-list-manager:todo-list:${encodeURIComponent(this._identity())}`; }
   _listCollapsed() { try { return localStorage.getItem(this._listCollapseKey()) === "1"; } catch (_e) { return false; } }
   _toggleList() { try { const key = this._listCollapseKey(); this._listCollapsed() ? localStorage.removeItem(key) : localStorage.setItem(key, "1"); } catch (_e) {} this._render(); }
@@ -647,14 +773,31 @@ class HaListManagerTodoCard extends HTMLElement {
     }
   }
   _restartTimer() { clearInterval(this._refreshTimer); this._refreshTimer = setInterval(() => { if (document.visibilityState === "visible" && !this._dialog && !this._actionDialog) this._refreshDueText(); }, Math.max(1, Number(this._config.list_reload_time) || 10) * 1000); }
-  _refreshDueText() { this.shadowRoot?.querySelectorAll("[data-due-id]").forEach((node) => { const item = this._items.find((entry) => entry.id === node.dataset.dueId); if (item) node.innerHTML = this._dueHtml(item); }); }
+  _refreshDueText() {
+    const items = new Map(this._items.map((item) => [item.id, item]));
+    this.shadowRoot?.querySelectorAll("[data-due-id]").forEach((node) => {
+      const item = items.get(node.dataset.dueId);
+      const due = node.querySelector(".due");
+      if (!item || !due) return;
+
+      // Rebuilding the date markup can move the dashboard scroll position in WebKit.
+      const className = this._dueClass(item);
+      if (due.className !== className) due.className = className;
+      const remaining = due.querySelector(".due-remaining");
+      if (!remaining) return;
+      const text = this._remainingDue(item);
+      if (remaining.textContent === text) return;
+      if (remaining.firstChild?.nodeType === 3) remaining.firstChild.data = text;
+      else remaining.textContent = text;
+    });
+  }
 
   _watchConnection(connection = this._hass?.connection) {
     if (this._watchedConnection === connection) return;
     this._watchedConnection?.removeEventListener?.("ready", this._onConnectionReady);
     this._watchedConnection = connection;
     this._onConnectionReady ||= () => {
-      if (this.isConnected) this._load(true);
+      if (this.isConnected) { this._invalidateSavedLabelFilters(); this._load(true); }
     };
     connection?.addEventListener?.("ready", this._onConnectionReady);
   }
@@ -668,7 +811,9 @@ class HaListManagerTodoCard extends HTMLElement {
           if (this.isConnected && event.data?.list_id === this._listId()) this._load(true);
         }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_ITEMS_EVENT }));
         subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-          if (this.isConnected && (!event.data?.list_id || event.data.list_id === this._listId())) this._load(true);
+          if (!this.isConnected || (event.data?.list_id && event.data.list_id !== this._listId())) return;
+          if (event.data?.label_filters) this._loadSavedLabelFilters().catch(()=>{});
+          else this._load(true);
         }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_LISTS_EVENT }));
         return () => subscriptions.forEach((unsubscribe) => unsubscribe());
       } catch (error) {
@@ -700,6 +845,7 @@ class HaListManagerTodoCard extends HTMLElement {
         haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/chips/list`, list_id: id }),
         haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/notifications/assignments/list`, list_id: id }),
         haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/chips/important/list`, list_id: id }),
+        (this._savedFiltersStale || this._savedFilterScope !== this._filterOwnerKey()) ? this._loadSavedLabelFilters(false) : Promise.resolve(),
       ]);
       if (requestId !== this._loadRequestId) return;
       const nextList = lists.lists.find((entry) => entry.id === id) || null;
@@ -750,12 +896,12 @@ class HaListManagerTodoCard extends HTMLElement {
   }
   _dateOnly(item) { return Boolean(item?.due_at && !String(item.due_at).includes("T")); }
   _startToday() { const d = new Date(); d.setHours(0, 0, 0, 0); return d; }
-  _isDue(item) { const due = this._due(item); if (!due || item.completed) return false; return this._dateOnly(item) ? due < new Date(this._startToday().getTime() + 86400000) : due <= new Date(); }
-  _isOverdue(item) { const due = this._due(item); return Boolean(due && !item.completed && due < this._startToday()); }
+  _isDue(item) { const due = this._due(item); if (!due || item.completed || item.monitoring_paused) return false; return this._dateOnly(item) ? due < new Date(this._startToday().getTime() + 86400000) : due <= new Date(); }
+  _isOverdue(item) { const due = this._due(item); return Boolean(due && !item.completed && !item.monitoring_paused && due < this._startToday()); }
   _warningMinutes(item) { const interval = this._interval(item); return Number(interval ? this._config[`todo_yellow_${interval.unit.toLowerCase()}`] : this._config.todo_yellow_s) || 0; }
   _status(item) {
     const due = this._warningDue(item);
-    if (!due || item.completed) return "";
+    if (!due || item.completed || item.monitoring_paused) return "";
     const minutes = (due.getTime() - Date.now()) / 60000;
     if (minutes <= 0) return "overdue";
     const warning = this._warningMinutes(item);
@@ -798,14 +944,23 @@ class HaListManagerTodoCard extends HTMLElement {
     }
     return parts.join(" ") || haListManagerTodoCardText("todo.less_than_minute", {}, this._hass);
   }
+  _formatChecked(item) {
+    return this._formatDue({ due_at: item?.last_checked_at });
+  }
+  _dueClass(item) {
+    return ["due", this._status(item), item.monitoring_paused ? "paused" : ""].filter(Boolean).join(" ");
+  }
   _dueHtml(item) {
-    if (!item.due_at) return "";
-    return `<span class="due ${this._status(item)}"><span class="due-date">${this._config.show_title_info_icon ? `<ha-icon icon="mdi:calendar-clock"></ha-icon>` : ""}<span>${esc(this._formatDue(item))}</span></span><span class="due-remaining">${esc(this._remainingDue(item))}</span></span>`;
+    const checked = this._config.show_last_checked !== false && this._formatChecked(item);
+    const showIcon = this._config.show_title_info_icon || checked;
+    const due = item.due_at ? `<span class="${this._dueClass(item)}"><span class="due-date" title="${haListManagerTodoCardText("ui.due_date", {}, this._hass)}">${showIcon ? '<ha-icon class="task-date-icon" icon="mdi:calendar-clock"></ha-icon>' : ""}<span class="due-value">${esc(this._formatDue(item))}</span></span>${!item.monitoring_paused ? `<span class="due-remaining">${esc(this._remainingDue(item))}</span>` : ""}</span>` : "";
+    const last = checked ? `<span class="last-checked" title="${haListManagerTodoCardText("todo.last_checked", {}, this._hass)}">${due && this._config.dates_inline ? '<span class="date-separator">·</span>' : ""}<ha-icon class="task-date-icon" icon="mdi:check"></ha-icon><span>${esc(checked)}</span></span>` : "";
+    return due || last ? `<span class="task-dates ${this._config.dates_inline ? "inline" : ""}">${due}${last}</span>` : "";
   }
 
   _matchesFilter(item) {
     const filter = this._activeFilter(), due = this._due(item), today = this._startToday(), tomorrow = new Date(today.getTime() + 86400000);
-    if (filter === "all") return true; if (filter === "dated") return Boolean(due); if (filter === "undated") return !due; if (!due) return false;
+    if (filter === "all") return true; if (filter === "dated") return Boolean(due); if (filter === "undated") return !due; if (!due || item.monitoring_paused) return false;
     if (filter === "today") return due >= today && due < tomorrow;
     if (filter === "overdue") return due < today;
     if (filter === "overdue_include_today") return due < tomorrow;
@@ -827,7 +982,7 @@ class HaListManagerTodoCard extends HTMLElement {
     return [this._name(item), item.description, item.category, category?.name, ...(item.labels || []).map((label) => label.name)]
       .some((value) => String(value || "").toLocaleLowerCase().includes(query));
   }
-  _visibleItems() { return this._items.filter((item) => this._matchesFilter(item) && this._matchesSearch(item) && (this._config.acknowledged !== "hide" || !item.completed)).sort((a, b) => this._compareItems(a, b)); }
+  _visibleItems() { const labels = this._activeLabelFilter(); return this._items.filter((item) => this._matchesFilter(item) && this._matchesLabelFilter(item,labels) && this._matchesSearch(item) && (this._config.acknowledged !== "hide" || !item.completed)).sort((a, b) => this._compareItems(a, b)); }
   _categoryFor(item) {
     if (item.category_id) return this._categories.find((entry) => entry.id === item.category_id) || { id: item.category_id, name: item.category || haListManagerTodoCardText("ui.category", {}, this._hass), dynamic: true };
     if (item.category) return this._categories.find((entry) => entry.name.toLocaleLowerCase() === item.category.toLocaleLowerCase()) || { id: `dynamic:${item.category}`, name: item.category, dynamic: true };
@@ -852,13 +1007,13 @@ class HaListManagerTodoCard extends HTMLElement {
       ? Number(Boolean(b.category.uncategorized)) - Number(Boolean(a.category.uncategorized))
       : this._categoryRank(a.category) - this._categoryRank(b.category)) || a.category.name.localeCompare(b.category.name, haListManagerTodoCardTextLocale(this._hass), { sensitivity: "base", numeric: true }));
   }
-  _nextDue(items, includeDue = false) { return items.filter((item) => !item.completed && this._due(item) && (includeDue || !this._isDue(item))).sort((a, b) => this._due(a) - this._due(b))[0] || null; }
+  _nextDue(items, includeDue = false) { return items.filter((item) => !item.completed && !item.monitoring_paused && this._due(item) && (includeDue || !this._isDue(item))).sort((a, b) => this._due(a) - this._due(b))[0] || null; }
 
   _openEditor(item = null, name = "", sourceRow = null) {
     this._rememberExpandedScroll(item?.id, sourceRow);
     const interval = this._interval(item); const due = item?.due_at || "";
     const savedCategory = item?.category_id ? this._categories.find((entry) => entry.id === item.category_id) : null;
-    this._dialog = { item, name: item ? this._name(item) : name, description: item?.description || "", category_id: item?.category_id || null, category_name: savedCategory?.name || item?.category || "", due_date: due ? due.slice(0, 10) : "", due_time: due.includes("T") ? due.slice(11, 16) : "", interval_value: interval?.value || "", interval_unit: interval?.unit || "D", label_ids: item?.labels?.map((label) => label.id) || [] };
+    this._dialog = { item, name: item ? this._name(item) : name, description: item?.description || "", category_id: item?.category_id || null, category_name: savedCategory?.name || item?.category || "", due_date: due ? due.slice(0, 10) : "", due_time: due.includes("T") ? due.slice(11, 16) : "", interval_value: interval?.value || "", interval_unit: interval?.unit || "D", label_ids: item?.labels?.map((label) => label.id) || [], monitoring_paused: Boolean(item?.monitoring_paused) };
     this._dialog.initialDraft = { ...this._dialog, label_ids: [...this._dialog.label_ids] };
     this._actionDialog = null; this._lock(); this._render();
   }
@@ -875,6 +1030,7 @@ class HaListManagerTodoCard extends HTMLElement {
       due_date: draft.due_date || "", due_time: draft.due_date ? draft.due_time || "" : "",
       interval: Number.isFinite(interval) ? interval : intervalText, interval_unit: intervalText ? draft.interval_unit : null,
       label_ids: [...new Set(draft.label_ids || [])].sort(),
+      monitoring_paused: Boolean(draft.monitoring_paused),
     });
   }
   _isDialogDirty() {
@@ -944,8 +1100,12 @@ class HaListManagerTodoCard extends HTMLElement {
     this._removeFilterPortal();
     this._unlock();
     if (render) this._render();
+    this._restorePageScrollAnchor(this._taskFilterAnchor);
+    this._taskFilterAnchor = null;
+    this.shadowRoot.querySelector("[data-toggle-filter-menu]")?.focus({preventScroll:true});
   }
   _openFilterPortal() {
+    this._taskFilterAnchor = this._capturePageScrollAnchor(this.shadowRoot.querySelector("[data-toggle-filter-menu]"));
     this._filterDialog = true;
     this._lock();
     this._removeFilterPortal();
@@ -955,20 +1115,28 @@ class HaListManagerTodoCard extends HTMLElement {
     const root = portal.attachShadow({ mode: "open" });
     root.innerHTML = `<style>${this._styles()}</style>${this._filterHtml()}`;
     root.querySelectorAll("[data-close]").forEach((button) => button.addEventListener("click", () => this._closeFilterPortal(false)));
-    root.querySelector("[data-apply-filter]")?.addEventListener("click", () => {
+    const apply = () => {
+      if (this._filterPortal !== portal || !this._filterDialog) return;
       const value = root.querySelector('input[name="todo-filter"]:checked')?.value || "all";
       if (root.querySelector("[data-remember-filter]")?.checked) {
         try { localStorage.setItem(this._filterKey(), value); } catch (_error) {}
-      } else this._config.todo_filter = value;
+      }
+      this._setFilterMode(value);
       this._closeFilterPortal(true);
-    });
+    };
+    root.querySelector("[data-apply-filter]")?.addEventListener("click", apply);
+    globalThis.HaListManagerDialogSections.bindActionEnter(this, root, {button:"[data-apply-filter]", checks:true, focus:portal,
+      allowed:()=>this._filterPortal === portal && this._filterDialog, action:apply});
     document.body.appendChild(portal);
     this._filterPortal = portal;
-    requestAnimationFrame(() => root.querySelector('input[name="todo-filter"]:checked')?.focus());
+    requestAnimationFrame(() => root.querySelector('input[name="todo-filter"]:checked')?.focus({preventScroll:true}));
+    root.querySelector('[data-dialog]')?.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();this._closeFilterPortal(false);}});
   }
   async _saveEditor() {
     const d = this._dialog; if (!d?.name.trim() || this._busy) return;
     this._rememberExpandedScroll(d.item?.id);
+    const refocus = !d.item ? globalThis.HaListManagerDialogSections.prepareAddFocus(this, "[data-new-task]") : undefined;
+    let added = false;
     this._busy = true; this._render();
     try {
       const due = d.due_date ? `${d.due_date}${d.due_time ? `T${d.due_time}:00` : ""}` : null;
@@ -976,11 +1144,12 @@ class HaListManagerTodoCard extends HTMLElement {
       if (recurrenceInterval !== null && (!Number.isInteger(recurrenceInterval) || recurrenceInterval < 1 || recurrenceInterval > 1000000)) {
         throw new Error(haListManagerTodoCardText("errors.repeat_interval_range", {}, this._hass));
       }
-      const values = { name: String(d.name || "").trim(), description: d.description.trim() || null, quantity: 1, category_id: d.category_id || null, category: d.category_id ? null : d.category_name.trim() || null, due_at: due, recurrence_interval: recurrenceInterval, recurrence_unit: recurrenceInterval ? d.interval_unit : null, label_ids: d.label_ids || [] };
+      const values = { name: String(d.name || "").trim(), description: d.description.trim() || null, quantity: 1, category_id: d.category_id || null, category: d.category_id ? null : d.category_name.trim() || null, due_at: due, recurrence_interval: recurrenceInterval, recurrence_unit: recurrenceInterval ? d.interval_unit : null, label_ids: d.label_ids || [], monitoring_paused: Boolean(d.monitoring_paused) };
       if (d.item) await haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/items/update`, item_id: d.item.id, completed: d.item.completed, product_id: null, ...values });
       else await haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/items/create`, list_id: this._listId(), ...values });
       this._input = ""; this._closeDialogs(true); await this._load(true);
-    } catch (error) { this._error = error?.message || String(error); } finally { this._busy = false; this._render(); }
+      added = true;
+    } catch (error) { this._error = error?.message || String(error); } finally { this._busy = false; this._render(); if (added) refocus?.(); }
   }
   async _setCompleted(item, completed, sourceRow = null) { if (this._busy) return false; this._rememberExpandedScroll(item.id, sourceRow); try { await haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/items/set_completed`, item_id: item.id, completed }); await this._load(true); return true; } catch (error) { this._error = error?.message || String(error); this._render(); return false; } }
   _advanceDue(item, fromNow) {
@@ -988,18 +1157,29 @@ class HaListManagerTodoCard extends HTMLElement {
     const add = () => { if (interval.unit === "H") next.setHours(next.getHours() + interval.value); else if (interval.unit === "D") next.setDate(next.getDate() + interval.value); else next.setMonth(next.getMonth() + interval.value); };
     add(); if (!fromNow) while (next <= new Date()) add(); return this._dateOnly(item) && interval.unit !== "H" ? next.toISOString().slice(0, 10) : `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}-${String(next.getDate()).padStart(2, "0")}T${String(next.getHours()).padStart(2, "0")}:${String(next.getMinutes()).padStart(2, "0")}:00`;
   }
-  async _updateDue(item, dueAt, completed = item.completed, sourceRow = null) { this._rememberExpandedScroll(item.id, sourceRow); await haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/items/update`, item_id: item.id, name: this._name(item), description: item.description, quantity: 1, category_id: item.category_id, category: item.category_id ? null : item.category, due_at: dueAt, recurrence_interval: item.recurrence_interval ?? this._interval(item)?.value ?? null, recurrence_unit: item.recurrence_unit ?? this._interval(item)?.unit ?? null, completed, label_ids: item.labels?.map((label) => label.id) || [] }); await this._load(true); }
+  async _updateDue(item, dueAt, completed = item.completed, sourceRow = null, markChecked = false, monitoringPaused = undefined) { this._rememberExpandedScroll(item.id, sourceRow); await haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/items/update`, item_id: item.id, name: this._name(item), description: item.description, quantity: 1, category_id: item.category_id, category: item.category_id ? null : item.category, due_at: dueAt, ...(markChecked ? { mark_checked: true } : {}), ...(monitoringPaused === undefined ? {} : { monitoring_paused: monitoringPaused }), recurrence_interval: item.recurrence_interval ?? this._interval(item)?.value ?? null, recurrence_unit: item.recurrence_unit ?? this._interval(item)?.unit ?? null, completed, label_ids: item.labels?.map((label) => label.id) || [] }); await this._load(true); }
+  _runTaskAction() {
+    const dialog = this._actionDialog, chosen = this.shadowRoot.querySelector('input[name="todo-action"]:checked')?.value;
+    if (dialog && chosen) return this._execute(dialog.item, chosen);
+  }
   _available(item, action) { if (action === "remove") return Boolean(item.due_at); if (["next", "now"].includes(action)) return Boolean(item.due_at && this._interval(item)); return true; }
   async _execute(item, action, sourceRow = null) {
     if (sourceRow) this._rememberExpandedScroll(item.id, sourceRow);
     if (!this._available(item, action)) { this._actionDialog = { item, action: this._fallbackAction(item) }; this._lock(); this._render(); return; }
     try {
       if (action === "done") { const changed = await this._setCompleted(item, !item.completed, sourceRow); if (changed && this._actionDialog) this._closeDialogs(); }
+      else if (action === "qr") { this._closeDialogs(true); await globalThis.HaListManagerTodoQr.for(this).create(item); }
       else if (action === "edit") this._openEditor(item, "", sourceRow);
       else if (action === "delete") { this._confirmation = { type: "delete", item }; this._actionDialog = null; this._render(); }
       else if (action === "template") { this._openTemplateDialog(item); }
+      else if (action === "checked") {
+        this._rememberExpandedScroll(item.id, sourceRow);
+        await haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/items/check`, item_id: item.id });
+        await this._load(true); this._closeDialogs();
+      }
+      else if (action === "pause") { await this._updateDue(item, item.due_at, item.completed, sourceRow, false, !item.monitoring_paused); this._closeDialogs(); }
       else if (action === "remove") { await this._updateDue(item, null, item.completed, sourceRow); this._closeDialogs(); }
-      else if (action === "next" || action === "now") { await this._updateDue(item, this._advanceDue(item, action === "now"), false, sourceRow); this._closeDialogs(); }
+      else if (action === "next" || action === "now") { await this._updateDue(item, this._advanceDue(item, action === "now"), false, sourceRow, true); this._closeDialogs(); }
     } catch (error) { this._error = error?.message || String(error); this._render(); }
   }
   _openEditorTemplate(trigger = null) {
@@ -1031,7 +1211,7 @@ class HaListManagerTodoCard extends HTMLElement {
     this._actionDialog = null;
     this._dialog = null;
     this._templateDialog = { item, name: this._name(item), item_name: this._name(item), icon: "mdi:checkbox-marked-outline", color: "", scope: "list", add_mode: "edit", due_mode: "none", due_time: null };
-    this._lock(); this._render(); setTimeout(() => this.shadowRoot.querySelector("[data-template-name]")?.focus(), 0);
+    this._lock(); this._render();
   }
   async _saveTemplateFromItem() {
     const draft = this._templateDialog; if (!draft?.name.trim() || !draft?.item_name?.trim() || this._busy) return;
@@ -1095,7 +1275,7 @@ class HaListManagerTodoCard extends HTMLElement {
     if (window.__shoppingListImprovedPdfExporterPromise) return window.__shoppingListImprovedPdfExporterPromise;
     window.__shoppingListImprovedPdfExporterPromise = new Promise((resolve, reject) => {
       const script = document.createElement("script");
-      script.src = `/ha_list_manager_static/ha-list-manager-pdf-export.js?v=${CARD_VERSION}`;
+      script.src = globalThis.HaListManagerFrontendRefresh.assetUrl("ha-list-manager-pdf-export.js");
       script.async = true;
       script.onload = () => window.HaListManagerPdfExporter ? resolve(window.HaListManagerPdfExporter) : reject(new Error(haListManagerTodoCardText("ui.pdf_export_not_loaded", {}, this._hass)));
       script.onerror = () => reject(new Error(haListManagerTodoCardText("errors.pdf_export_load_failed", {}, this._hass)));
@@ -1145,16 +1325,8 @@ class HaListManagerTodoCard extends HTMLElement {
     } catch (error) { this._error = error?.message || haListManagerTodoCardText("errors.pdf_creation_failed", {}, this._hass); }
     finally { this._pdfExporting = false; this._render(); }
   }
-  async _moveItem(sourceId, targetId) {
-    if (!sourceId || !targetId || sourceId === targetId) return;
-    const ordered = this._items.slice().sort((a, b) => Number(a.position) - Number(b.position));
-    const from = ordered.findIndex((item) => item.id === sourceId), to = ordered.findIndex((item) => item.id === targetId);
-    if (from < 0 || to < 0) return;
-    const [moved] = ordered.splice(from, 1); ordered.splice(to, 0, moved);
-    try {
-      const result = await haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/items/reorder`, list_id: this._listId(), item_ids: ordered.map((item) => item.id) });
-      this._items = result.items || ordered; this._render();
-    } catch (error) { this._error = error?.message || String(error); this._render(); }
+  _saveManualOrder(itemIds) {
+    return haListManagerTodoCardTextRequest(this._hass, {type:`${HA_LM_API}/items/reorder`, list_id:this._listId(), item_ids:itemIds});
   }
 
   _templateDue(template) {
@@ -1208,13 +1380,16 @@ class HaListManagerTodoCard extends HTMLElement {
   async _useTemplateChip(chip) {
     if (!chip || this._busy) return;
     if ((chip.template_data?.add_mode || "edit") === "edit") { this._openTemplateEditor(chip); return; }
+    const refocus = globalThis.HaListManagerDialogSections.prepareAddFocus(this, "[data-new-task]");
+    let added = false;
     this._busy = true; this._error = ""; this._render();
     try {
       await haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/items/create`, list_id: this._listId(), ...this._templateValues(chip) });
       this._notificationStatus = haListManagerTodoCardText("ui.named_item_added", {p0:(chip.name)}, this._hass);
       await this._load(true);
+      added = true;
     } catch (error) { this._error = error?.message || String(error); }
-    finally { this._busy = false; this._render(); }
+    finally { this._busy = false; this._render(); if (added) refocus?.(); }
   }
 
   _configuredChipColor(value, fallback) {
@@ -1228,8 +1403,16 @@ class HaListManagerTodoCard extends HTMLElement {
   _categoryChipLayout() { return this._config.category_chip_layout || "none"; }
   _categoryChipsEnabled() { return this._categoryChipLayout() !== "none"; }
   _isChipImportant(chip) { return Boolean(chip?.id && this._importantChipKeys.has(`chip:${chip.id}`)); }
+  _listedChips(chips) {
+    const mode = this._config.listed_chip_display;
+    if (!mode || mode === "normal") return chips;
+    const normalize = (value) => String(value || "").trim().normalize("NFKC").toLocaleLowerCase();
+    const names = new Set(this._items.filter((item) => !item.completed).map((item) => normalize(item.name)).filter(Boolean));
+    return chips.map((chip) => ({ ...chip, listed: names.has(normalize(chip.template_data?.item_name || chip.name)) }))
+      .filter((chip) => mode !== "hide" || !chip.listed);
+  }
   _displayChips() {
-    return this._chips.map((chip) => ({ ...chip, important: this._isChipImportant(chip) })).sort((left, right) => {
+    return this._listedChips(this._chips).map((chip) => ({ ...chip, important: this._isChipImportant(chip) })).sort((left, right) => {
       if (this._config.show_important_chips !== false && left.important !== right.important) return left.important ? -1 : 1;
       return left.name.localeCompare(right.name, haListManagerTodoCardTextLocale(this._hass), { sensitivity: "base", numeric: true });
     });
@@ -1311,7 +1494,7 @@ class HaListManagerTodoCard extends HTMLElement {
     const importantColor = this._configuredChipColor(this._config.important_chip_color_rgb, "rgb(244, 67, 54)");
     const color = category?.important || (!this._categoryChipsEnabled() && chip.important && this._config.show_important_chips !== false)
       ? importantColor : this._config.category_chip_colors !== false && category?.color ? category.color : chip.color;
-    return `<button type="button" class="todo-chip ${color ? "colored" : ""}" data-${dialog ? "dialog-" : ""}todo-chip="${esc(chip.id)}" style="${color ? `--chip-color:${esc(color)}` : ""}" title="${haListManagerTodoCardText("ui.chip_use_hold_hint", {p0:(esc(chip.name))}, this._hass)}">${chip.icon ? `<ha-icon icon="${esc(chip.icon)}"></ha-icon>` : ""}<span>${esc(chip.name)}</span></button>`;
+    return `<button type="button" class="todo-chip ${chip.listed ? "chip-listed " : ""}${color ? "colored" : ""}" data-${dialog ? "dialog-" : ""}todo-chip="${esc(chip.id)}" style="${color ? `--chip-color:${esc(color)}` : ""}" title="${haListManagerTodoCardText("ui.chip_use_hold_hint", {p0:(esc(chip.name))}, this._hass)}${chip.listed ? " · " + haListManagerTodoCardText("chips.already_listed", {}, this._hass) : ""}">${chip.icon ? `<ha-icon icon="${esc(chip.icon)}"></ha-icon>` : ""}<span>${esc(chip.name)}</span></button>`;
   }
   _chipGroupsHtml(chips, dialog = false) {
     const groups = this._chipGroups(chips); const layout = this._categoryChipLayout();
@@ -1339,24 +1522,22 @@ class HaListManagerTodoCard extends HTMLElement {
   }
   _chipDialogHtml() {
     if (!this._chipDialog) return ""; const chips = this._displayChips(); const content = this._categoryChipsEnabled() ? this._chipGroupsHtml(chips, true) : `<div class="todo-chip-dialog-grid">${chips.map((chip) => this._chipButton(chip, true)).join("")}</div>`;
-    return `<div class="backdrop top" data-close-chip-dialog><div class="dialog"><header><div><h2>${haListManagerTodoCardText("todo.templates_title", {}, this._hass)}</h2><p>${(chips.length === 1 ? haListManagerTodoCardText("todo.templates_for_list_one", {count: chips.length}, this._hass) : haListManagerTodoCardText("todo.templates_for_list_many", {count: chips.length}, this._hass))}</p></div><button data-close-chip-dialog><ha-icon icon="mdi:close"></ha-icon></button></header>${content}</div></div>`;
+    return `<div class="backdrop top" data-close-chip-dialog><div class="dialog chip-dialog"><header><div><h2>${haListManagerTodoCardText("todo.templates_title", {}, this._hass)}</h2><p>${(chips.length === 1 ? haListManagerTodoCardText("todo.templates_for_list_one", {count: chips.length}, this._hass) : haListManagerTodoCardText("todo.templates_for_list_many", {count: chips.length}, this._hass))}</p></div>${this._config.show_label_filter_button !== false ? `<button type="button" class="filter-header-button" data-open-label-filter><ha-icon icon="mdi:filter-variant"></ha-icon>${this._filterText("open_button")}</button>` : ""}<button data-close-chip-dialog><ha-icon icon="mdi:close"></ha-icon></button></header>${this._renderLabelFilterControls()}<section class="dialog-chip-section"><h3>${haListManagerTodoCardText("todo.templates_title", {}, this._hass)} <span>${chips.length}</span></h3>${content}</section></div></div>`;
   }
+  _filterHostStyles() { return `.option-row{overflow:visible}.option-row>.filter-menu-host>button{display:flex;align-items:center;gap:8px}.filter-menu-host .filter-menu{top:calc(100% + 6px);bottom:auto;width:300px;max-height:calc(100dvh - 140px);overflow-y:auto}.label-filter-dialog{box-sizing:border-box}.label-filter-dialog footer{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}.label-filter-dialog header{display:flex;align-items:center;justify-content:space-between;gap:8px}.label-filter-dialog input{box-sizing:border-box;width:100%;min-width:0}.label-filter-dialog{max-height:calc(100dvh - 48px - env(safe-area-inset-top));overflow-y:auto}.label-filter-dialog .saved-filter button{padding:5px}.label-filter-dialog .saved-filter{grid-template-columns:minmax(0,1fr) repeat(4,36px)}.filter-menu[hidden]{display:none}`; }
   _chipsHtml() {
-    if (this._config.show_chips === false || !this._chips.length) return "";
+    if (this._config.show_chips === false || (!this._chips.length && this._config.show_label_filter_button === false)) return "";
     const chips = this._filteredChips(); const content = chips.length ? (this._categoryChipsEnabled() ? this._chipGroupsHtml(chips) : `<div>${chips.map((chip) => this._chipButton(chip)).join("")}</div>`) : `<span class="chips-empty">${haListManagerTodoCardText("ui.no_matching_templates", {}, this._hass)}</span>`;
     const categoryToggle = this._categoryChipsEnabled(); const allExpanded = categoryToggle && this._allChipCategoriesExpanded(chips);
-    return `<aside class="todo-chips ${categoryToggle ? "category-chip-view" : ""}" aria-label="${haListManagerTodoCardText("todo.templates_title", {}, this._hass)}"><h3>${haListManagerTodoCardText("ui.templates_count", {p0:(categoryToggle ? `<button type="button" class="chip-category-toggle-all" data-toggle-chip-categories aria-expanded="${allExpanded}" aria-label="${haListManagerTodoCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerTodoCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerTodoCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}" title="${haListManagerTodoCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerTodoCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerTodoCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}">${chips.length}</button>` : `<span>${chips.length}</span>`)}, this._hass)}</h3>${content}</aside>`;
+    return `<aside class="todo-chips ${categoryToggle ? "category-chip-view" : ""}" aria-label="${haListManagerTodoCardText("todo.templates_title", {}, this._hass)}">${this._renderLabelFilterControls()}<h3>${haListManagerTodoCardText("ui.templates_count", {p0:(categoryToggle ? `<button type="button" class="chip-category-toggle-all" data-toggle-chip-categories aria-expanded="${allExpanded}" aria-label="${haListManagerTodoCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerTodoCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerTodoCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}" title="${haListManagerTodoCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerTodoCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerTodoCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}">${chips.length}</button>` : `<span>${chips.length}</span>`)}, this._hass)}</h3>${content}</aside>`;
   }
 
-  _inputHtml() { if (!this._config.show_input_mask) return ""; const popup = this._config.show_chip_popup_button !== false && this._chips.length; return `<div class="input-row"><div class="task-input"><input class="${popup ? "has-chip-trigger" : ""}" data-new-task value="${esc(this._input)}" placeholder="${this._config.allow_filter ? haListManagerTodoCardText("ui.new_task_or_search", {}, this._hass) : haListManagerTodoCardText("todo.new_task_placeholder", {}, this._hass)}"><button type="button" class="clear-input ${popup ? "with-chip-trigger" : ""}" data-clear-input aria-label="${haListManagerTodoCardText("ui.clear_input", {}, this._hass)}" title="${haListManagerTodoCardText("ui.clear_input", {}, this._hass)}" ${this._input ? "" : "hidden"}><ha-icon icon="mdi:close-circle"></ha-icon></button>${popup ? `<button type="button" class="chip-popup-trigger" data-open-chip-dialog aria-label="${haListManagerTodoCardText("todo.open_templates", {}, this._hass)}" title="${haListManagerTodoCardText("todo.open_templates", {}, this._hass)}"><ha-icon icon="mdi:gesture-tap-button"></ha-icon></button>` : ""}</div>${this._config.show_submit_button ? `<button class="primary" data-add-task><span>${haListManagerTodoCardText("ui.add", {}, this._hass)}</span></button>` : ""}</div>`; }
+  _inputHtml() { if (!this._config.show_input_mask) return ""; const popup = this._config.show_chip_popup_button !== false && (this._chips.length || this._config.show_label_filter_button !== false); return `<div class="input-row"><div class="task-input"><input class="${popup ? "has-chip-trigger" : ""}" data-new-task value="${esc(this._input)}" placeholder="${this._config.allow_filter ? haListManagerTodoCardText("ui.new_task_or_search", {}, this._hass) : haListManagerTodoCardText("todo.new_task_placeholder", {}, this._hass)}"><button type="button" class="clear-input ${popup ? "with-chip-trigger" : ""}" data-clear-input aria-label="${haListManagerTodoCardText("ui.clear_input", {}, this._hass)}" title="${haListManagerTodoCardText("ui.clear_input", {}, this._hass)}" ${this._input ? "" : "hidden"}><ha-icon icon="mdi:close-circle"></ha-icon></button>${popup ? `<button type="button" class="chip-popup-trigger" data-open-chip-dialog aria-label="${haListManagerTodoCardText("todo.open_templates", {}, this._hass)}" title="${haListManagerTodoCardText("todo.open_templates", {}, this._hass)}"><ha-icon icon="mdi:gesture-tap-button"></ha-icon></button>` : ""}</div>${this._config.show_submit_button ? `<button class="primary" data-add-task><span>${haListManagerTodoCardText("ui.add", {}, this._hass)}</span></button>` : ""}</div>`; }
   _optionsHtml() {
     const completed = this._items.filter((item) => item.completed).length;
     const groups = this._groups();
     const allExpanded = this._allCategoriesExpanded(groups);
-    const activeFilter = this._activeFilter();
-    const filter = this._config.show_todo_filter_menu
-      ? `<button type="button" class="${activeFilter !== "all" ? "active" : ""}" data-open-filter aria-label="${haListManagerTodoCardText("ui.filter_value", {p0:(esc(FILTERS(this._hass)[activeFilter] || haListManagerTodoCardText("ui.all", {}, this._hass)))}, this._hass)}" title="${haListManagerTodoCardText("ui.filter_value", {p0:(esc(FILTERS(this._hass)[activeFilter] || haListManagerTodoCardText("ui.all", {}, this._hass)))}, this._hass)}"><ha-icon icon="mdi:filter-variant"></ha-icon><span>${esc(FILTERS(this._hass)[activeFilter] || haListManagerTodoCardText("ui.filter", {}, this._hass))}</span></button>`
-      : "";
+    const filter = this._renderFilterButton();
     const categoryToggle = this._config.show_category_toggle_button !== false && groups.length
       ? `<button type="button" data-toggle-categories ${this._searchExpandsGroups() ? "disabled" : ""} aria-expanded="${allExpanded}" aria-label="${this._groupToggleLabel(allExpanded ? haListManagerTodoCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerTodoCardText("ui.expand_lowercase", {}, this._hass))}" title="${this._groupToggleLabel(allExpanded ? haListManagerTodoCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerTodoCardText("ui.expand_lowercase", {}, this._hass))}"><ha-icon icon="mdi:unfold-${allExpanded ? "less" : "more"}-horizontal"></ha-icon><span>${this._groupToggleLabel(allExpanded ? haListManagerTodoCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerTodoCardText("ui.expand_lowercase", {}, this._hass))}</span></button>`
       : "";
@@ -1368,9 +1549,10 @@ class HaListManagerTodoCard extends HTMLElement {
     const grouping = ["categories", "labels"].includes(this._config.label_grouping)
       ? `<button type="button" class="${labelsActive ? "active" : ""}" data-toggle-grouping aria-pressed="${labelsActive}" aria-label="${groupingLabel}" title="${groupingLabel}"><ha-icon icon="${labelsActive ? "mdi:label-multiple-outline" : "mdi:shape-outline"}"></ha-icon><span>${groupingLabel}</span></button>`
       : "";
-    return filter || categoryToggle || grouping || clear ? `<div class="option-row">${filter}${categoryToggle}${grouping}${clear}</div>` : "";
+    const scan = this._config.show_todo_qr_scan === false ? "" : `<button type="button" data-scan-todo-qr title="${haListManagerTodoCardText("todoqr.scan", {}, this._hass)}"><ha-icon icon="mdi:qrcode-scan"></ha-icon><span>${haListManagerTodoCardText("todoqr.scan", {}, this._hass)}</span></button>`;
+    return filter || categoryToggle || grouping || clear || scan ? `<div class="option-row">${filter}${categoryToggle}${grouping}${scan}${clear}</div>` : "";
   }
-  _labelsHtml(item) { if (!this._config.show_labels || !item.labels?.length) return ""; return `<span class="item-labels">${item.labels.map((label) => `<span class="item-label" style="${label.color ? `--label-color:${esc(label.color)}` : ""}"><ha-icon icon="${esc(label.icon || "mdi:label-outline")}"></ha-icon>${esc(label.name)}</span>`).join("")}</span>`; }
+  _labelsHtml(item) { if (!this._config.show_labels || !item.labels?.length) return ""; return `<span class="item-labels">${item.labels.filter(label => !label.hide_in_items || this._config.show_hidden_labels).map((label) => `<span class="item-label" style="${label.color ? `--label-color:${esc(label.color)}` : ""}"><ha-icon icon="${esc(label.icon || "mdi:label-outline")}"></ha-icon>${esc(label.name)}${globalThis.HaListManagerDialogSections.labelMarker(label, haListManagerTodoCardText("labels.filter_only", {}, this._hass))}</span>`).join("")}</span>`; }
   _categoryIcon(category) {
     const requested = category.icon || (category.uncategorized ? "mdi:folder-question" : "mdi:format-list-checks");
     const prefix = requested.includes(":") ? requested.split(":", 1)[0] : "mdi";
@@ -1383,12 +1565,12 @@ class HaListManagerTodoCard extends HTMLElement {
     };
     return { icon: missing ? (fallbacks[requested] || "mdi:image-off-outline") : requested, missing, requested };
   }
-  _itemHtml(item) { const draggable = this._config.sort_mode === "manual"; const interval = this._intervalText(item); return `<div class="item ${item.completed ? "completed" : ""} ${this._status(item)}" data-item-id="${esc(item.id)}" ${draggable ? "draggable=true" : ""}>${draggable ? `<ha-icon class="drag" icon="mdi:drag-vertical"></ha-icon>` : ""}<button class="check" data-item-action="${esc(item.id)}" aria-label="${haListManagerTodoCardText("ui.actions", {}, this._hass)}"><ha-icon icon="${item.completed ? "mdi:checkbox-marked" : "mdi:checkbox-blank-outline"}"></ha-icon></button><button class="item-main" data-edit="${esc(item.id)}"><span class="item-name-row"><strong>${esc(this._name(item))}</strong>${interval ? `<span class="interval">${esc(interval)}</span>` : ""}</span>${this._config.show_descriptions && item.description ? `<small>${esc(item.description)}</small>` : ""}<span class="due-holder" data-due-id="${esc(item.id)}">${this._dueHtml(item)}</span>${this._labelsHtml(item)}</button></div>`; }
+  _itemHtml(item) { const draggable = globalThis.HaListManagerItemSort.enabled(this); const interval = this._intervalText(item); return `<div class="item${draggable ? " manual-sort" : ""} ${item.completed ? "completed" : ""} ${this._status(item)}" data-item-id="${esc(item.id)}">${draggable ? `<button type="button" class="sort-grip" data-sort-grip="${esc(item.id)}" title="${esc(haListManagerTodoCardText("ui.sort_item_grip", {}, this._hass))}" aria-label="${esc(haListManagerTodoCardText("ui.sort_item_grip", {}, this._hass))}"><ha-icon icon="mdi:drag-vertical"></ha-icon></button>` : ""}<button class="check" data-item-action="${esc(item.id)}" aria-label="${haListManagerTodoCardText("ui.actions", {}, this._hass)}"><ha-icon icon="${item.completed ? "mdi:checkbox-marked" : "mdi:checkbox-blank-outline"}"></ha-icon></button><button class="item-main" data-edit="${esc(item.id)}"><span class="item-name-row"><span class="task-name"><strong>${esc(this._name(item))}</strong>${item.monitoring_paused ? `<ha-icon class="pause-marker" icon="mdi:pause-circle-outline" title="${haListManagerTodoCardText("todo.monitoring_paused", {}, this._hass)}" aria-label="${haListManagerTodoCardText("todo.monitoring_paused", {}, this._hass)}"></ha-icon>` : ""}</span>${interval ? `<span class="interval">${esc(interval)}</span>` : ""}</span>${this._config.show_descriptions && item.description ? `<small>${esc(item.description)}</small>` : ""}<span class="due-holder" data-due-id="${esc(item.id)}">${this._dueHtml(item)}</span>${this._labelsHtml(item)}</button></div>`; }
   _contentHtml() {
     const groups = this._groups(); if (!this._list) return `<div class="empty">${haListManagerTodoCardText("errors.select_todo_list", {}, this._hass)}</div>`; if (!groups.length) return `<div class="empty"><ha-icon icon="mdi:checkbox-marked-circle-outline"></ha-icon><span>${this._items.length ? haListManagerTodoCardText("todo.no_filter_matches", {}, this._hass) : haListManagerTodoCardText("ui.no_tasks_yet", {}, this._hass)}</span></div>`;
-    return groups.map(({ category, items }) => { const collapsed = this._collapsed(category.id); const next = this._nextDue(items); const due = items.some((item) => this._isDue(item)); const notDue = items.filter((item) => item.completed || (this._due(item) && !this._isDue(item))).length; const style = category.color ? `--category-color:${esc(category.color)};--category-text-color:${categoryTextColor(category.color)}` : ""; const icon = this._categoryIcon(category); const iconHint = icon.missing ? ` title="${esc(haListManagerTodoCardText("ui.unavailable_icon", {icon: icon.requested}, this._hass))}" aria-label="${esc(haListManagerTodoCardText("ui.missing_icon_replacement", {icon: icon.requested}, this._hass))}"` : ""; return `<section class="category" data-category-id="${esc(category.id)}" style="${style}"><button class="category-head ${category.color ? "colored" : ""}" data-category="${esc(category.id)}" aria-expanded="${collapsed ? "false" : "true"}"><span class="category-icon ${this._config.cat_double_sized_icon && this._config.show_cat_next_due && next ? "large" : ""}"${iconHint}><ha-icon icon="${esc(icon.icon)}"></ha-icon></span><span class="category-title"><strong>${esc(category.name)}</strong>${this._config.show_cat_next_due && next ? `<small>${this._config.show_title_info_icon ? `<ha-icon icon="mdi:calendar-clock"></ha-icon>` : ""}${esc(this._formatDue(next))}</small>` : ""}</span>${this._config.show_cat_exclamation_mark && due ? `<span class="warning" aria-label="${haListManagerTodoCardText("todo.due_tasks", {}, this._hass)}">⚠</span>` : ""}${this._config.show_category_count ? `<span class="count">${notDue}/${items.length}</span>` : ""}<ha-icon icon="mdi:chevron-${collapsed ? "down" : "up"}"></ha-icon></button>${collapsed ? "" : `<div class="items">${items.map((item) => this._itemHtml(item)).join("")}</div>`}</section>`; }).join("");
+    return groups.map(({ category, items }) => { const collapsed = this._collapsed(category.id); const next = this._nextDue(items); const due = items.some((item) => this._isDue(item)); const notDue = items.filter((item) => item.completed || item.monitoring_paused || (this._due(item) && !this._isDue(item))).length; const style = category.color ? `--category-color:${esc(category.color)};--category-text-color:${categoryTextColor(category.color)}` : ""; const icon = this._categoryIcon(category); const iconHint = icon.missing ? ` title="${esc(haListManagerTodoCardText("ui.unavailable_icon", {icon: icon.requested}, this._hass))}" aria-label="${esc(haListManagerTodoCardText("ui.missing_icon_replacement", {icon: icon.requested}, this._hass))}"` : ""; return `<section class="category" data-category-id="${esc(category.id)}" style="${style}"><button class="category-head ${category.color ? "colored" : ""}" data-category="${esc(category.id)}" aria-expanded="${collapsed ? "false" : "true"}"><span class="category-icon ${this._config.cat_double_sized_icon && this._config.show_cat_next_due && next ? "large" : ""}"${iconHint}><ha-icon icon="${esc(icon.icon)}"></ha-icon></span><span class="category-title"><strong>${esc(category.name)}</strong>${this._config.show_cat_next_due && next ? `<small>${this._config.show_title_info_icon ? `<ha-icon icon="mdi:calendar-clock"></ha-icon>` : ""}${esc(this._formatDue(next))}</small>` : ""}</span>${this._config.show_cat_exclamation_mark && due ? `<span class="warning" aria-label="${haListManagerTodoCardText("todo.due_tasks", {}, this._hass)}">⚠</span>` : ""}${this._config.show_category_count ? `<span class="count">${notDue}/${items.length}</span>` : ""}<ha-icon icon="mdi:chevron-${collapsed ? "down" : "up"}"></ha-icon></button>${collapsed ? "" : `<div class="items">${items.map((item) => this._itemHtml(item)).join("")}</div>`}</section>`; }).join("");
   }
-  _categoryOptions() { return this._categories.slice().sort((a, b) => a.name.localeCompare(b.name, haListManagerTodoCardTextLocale(this._hass), { sensitivity: "base" })).map((category) => { const icon = this._categoryIcon(category); const hint = icon.missing ? ` title="${esc(haListManagerTodoCardText("ui.unavailable_icon", {icon: icon.requested}, this._hass))}"` : ""; return `<button type="button" data-category-option="${esc(category.id)}"><span class="category-option-icon" style="${category.color ? `--category-color:${esc(category.color)}` : ""}"${hint}><ha-icon icon="${esc(icon.icon)}"></ha-icon></span><span><strong>${esc(category.name)}</strong><small>${category.scope === "global" ? haListManagerTodoCardText("ui.global", {}, this._hass) : category.dynamic ? haListManagerTodoCardText("ui.dynamic", {}, this._hass) : haListManagerTodoCardText("ui.this_list", {}, this._hass)}</small></span></button>`; }).join(""); }
+  _categoryOptions() { return this._selectionOptions("categories").filter((category) => !category.uncategorized).sort((a, b) => a.name.localeCompare(b.name, haListManagerTodoCardTextLocale(this._hass), { sensitivity: "base" })).map((category) => { const icon = this._categoryIcon(category); const hint = icon.missing ? ` title="${esc(haListManagerTodoCardText("ui.unavailable_icon", {icon: icon.requested}, this._hass))}"` : ""; return `<button type="button" data-category-option="${esc(category.id)}"><span class="category-option-icon" style="${category.color ? `--category-color:${esc(category.color)}` : ""}"${hint}><ha-icon icon="${esc(icon.icon)}"></ha-icon></span><span><strong>${esc(category.name)}</strong><small>${category.scope === "global" ? haListManagerTodoCardText("ui.global", {}, this._hass) : category.dynamic ? haListManagerTodoCardText("ui.dynamic", {}, this._hass) : haListManagerTodoCardText("ui.this_list", {}, this._hass)}</small></span></button>`; }).join(""); }
   _noticeHtml(key, message, tone = "error") {
     if (!message) return "";
     const icon = tone === "success" ? "check-circle-outline" : tone === "warning" ? "alert-outline" : "alert-circle-outline";
@@ -1459,10 +1641,11 @@ class HaListManagerTodoCard extends HTMLElement {
     const popup = this._selectionPopup; if (!popup) return "";
     const query = popup.query.trim().toLocaleLowerCase(), selectedNames = this._selectedSelectionNames();
     const options = this._selectionOptions(popup.kind).filter((entry) => !query || entry.name.toLocaleLowerCase().includes(query));
-    return options.length ? options.map((entry) => {
+    const renderOption = (entry) => {
       const selected = popup.kind === "labels" ? selectedNames.has(entry.name.toLocaleLowerCase()) : entry.uncategorized ? !popup.parent.category_id && !String(popup.parent.category_name || "").trim() : popup.parent.category_id === entry.id || popup.parent.category_name === entry.name;
-      return `<button type="button" class="selection-chip ${selected ? "selected" : ""}" data-selection-option="${esc(entry.id)}" aria-pressed="${selected}" style="${entry.color ? `--selection-color:${esc(entry.color)};--selection-ink:${categoryTextColor(entry.color)}` : ""}"><ha-icon icon="${esc(entry.icon || (popup.kind === "labels" ? "mdi:tag-outline" : "mdi:shape-outline"))}"></ha-icon><span>${esc(entry.name)}</span>${selected ? '<ha-icon class="selection-check" icon="mdi:check"></ha-icon>' : ""}</button>`;
-    }).join("") : `<p class="label-empty">${haListManagerTodoCardText("selection.empty", {}, this._hass)}</p>`;
+      return `<button type="button" class="selection-chip ${selected ? "selected" : ""}" data-selection-option="${esc(entry.id)}" aria-pressed="${selected}" style="${entry.color ? `--selection-color:${esc(entry.color)};--selection-ink:${categoryTextColor(entry.color)}` : ""}"><ha-icon icon="${esc(entry.icon || (popup.kind === "labels" ? "mdi:tag-outline" : "mdi:shape-outline"))}"></ha-icon><span>${esc(entry.name)}${popup.kind === "labels" ? globalThis.HaListManagerDialogSections.labelMarker(entry, haListManagerTodoCardText("labels.filter_only", {}, this._hass)) : ""}</span>${selected ? '<ha-icon class="selection-check" icon="mdi:check"></ha-icon>' : ""}</button>`;
+    };
+    return options.length ? (popup.kind === "labels" ? globalThis.HaListManagerDialogSections.renderLabelGroups(options, renderOption, haListManagerTodoCardText("labels.filter_only", {}, this._hass), haListManagerTodoCardText("labels.other", {}, this._hass)) : options.map(renderOption).join("")) : `<p class="label-empty">${haListManagerTodoCardText("selection.empty", {}, this._hass)}</p>`;
   }
   _mountSelectionPopup() {
     const host = this.shadowRoot.querySelector("[data-selection-popup-host]"); if (!host) return;
@@ -1535,7 +1718,7 @@ class HaListManagerTodoCard extends HTMLElement {
   _bindSelectedLabelRemovals(root) {
     root.querySelectorAll("[data-remove-label]").forEach((button) => this._listen(button, "click", () => { if (this._dialog) { this._dialog.label_ids = this._dialog.label_ids.filter((id) => id !== button.dataset.removeLabel); this._render(); } }));
   }
-  _selectedLabelsHtml(d) { const selected = this._labels.filter((label) => d.label_ids?.includes(label.id)); return selected.length ? `<div class="selected-labels">${selected.map((label) => `<button type="button" class="selected-label" data-remove-label="${esc(label.id)}" style="${label.color ? `--label-color:${esc(label.color)}` : ""}"><ha-icon icon="${esc(label.icon || "mdi:label-outline")}"></ha-icon><span>${esc(label.name)}</span><ha-icon class="remove-label" icon="mdi:close"></ha-icon></button>`).join("")}</div>` : ""; }
+  _selectedLabelsHtml(d) { const selected = this._labels.filter((label) => d.label_ids?.includes(label.id)); return selected.length ? `<div class="selected-labels">${selected.map((label) => `<button type="button" class="selected-label" data-remove-label="${esc(label.id)}" style="${label.color ? `--label-color:${esc(label.color)}` : ""}"><ha-icon icon="${esc(label.icon || "mdi:label-outline")}"></ha-icon><span>${esc(label.name)}${globalThis.HaListManagerDialogSections.labelMarker(label, haListManagerTodoCardText("labels.filter_only", {}, this._hass))}</span><ha-icon class="remove-label" icon="mdi:close"></ha-icon></button>`).join("")}</div>` : ""; }
   _editShortcutsHtml() {
     if (!this._dialog?.item || this._config.show_edit_shortcuts === false) return "";
     const button = (kind, icon, key) => {
@@ -1556,7 +1739,7 @@ class HaListManagerTodoCard extends HTMLElement {
   // and open its dropdown when the caption or surrounding picker is clicked.
   _editorCategoryHtml(d) { return `<div class="category-picker"><div class="picker-input-row"><input data-d-category aria-label="${haListManagerTodoCardText("ui.category", {}, this._hass)}" value="${esc(d.category_name)}" placeholder="${haListManagerTodoCardText("ui.category_search_or_create", {}, this._hass)}">${this._selectionButton("categories")}</div><div class="category-options" data-category-options hidden><button type="button" data-category-option=""><span class="category-option-icon"><ha-icon icon="mdi:shape-outline"></ha-icon></span><span><strong>${haListManagerTodoCardText("ui.general", {}, this._hass)}</strong><small>${haListManagerTodoCardText("ui.no_category", {}, this._hass)}</small></span></button>${this._categoryOptions()}</div></div>`; }
   _editorLabelsHtml(d) { return `<fieldset class="label-selector"><legend class="selection-field-heading">${haListManagerTodoCardText("ui.labels_optional", {}, this._hass)}</legend><div data-selected-labels>${this._selectedLabelsHtml(d)}</div><div class="label-combo"><div class="label-search picker-input-row"><ha-icon icon="mdi:magnify"></ha-icon><input data-label-input placeholder="${haListManagerTodoCardText("ui.browse_labels", {}, this._hass)}">${this._selectionButton("labels")}</div><div class="label-options" data-label-options hidden></div></div></fieldset>`; }
-  _editorHtml() { const d = this._dialog; if (!d) return ""; return `<div class="backdrop"><div class="dialog" data-dialog><header><div class="dialog-heading"><h2>${d.item ? haListManagerTodoCardText("todo.edit_task", {}, this._hass) : haListManagerTodoCardText("ui.create_task", {}, this._hass)}</h2>${d.item ? `<span class="unsaved-indicator" data-unsaved-indicator ${this._isDialogDirty() ? "" : "hidden"}><ha-icon icon="mdi:content-save-alert-outline"></ha-icon>${haListManagerTodoCardText("ui.not_saved_yet", {}, this._hass)}</span>` : ""}</div><button data-close><ha-icon icon="mdi:close"></ha-icon></button></header>${this._editShortcutsHtml()}<label>${haListManagerTodoCardText("ui.task", {}, this._hass)}<input data-d-name value="${esc(d.name)}" placeholder="${haListManagerTodoCardText("ui.task_name_example", {}, this._hass)}"></label><label>${haListManagerTodoCardText("ui.description_optional", {}, this._hass)}<textarea data-d-description rows="3" placeholder="${haListManagerTodoCardText("ui.notes_or_details", {}, this._hass)}">${esc(d.description)}</textarea></label><label>${haListManagerTodoCardText("todo.optional_due_date", {}, this._hass)}<div class="due-editor-row"><div class="due-editor-field"><input data-d-date type="date" aria-label="${haListManagerTodoCardText("todo.optional_due_date", {}, this._hass)}" value="${esc(d.due_date)}"></div><div class="due-editor-field"><input data-d-time type="time" aria-label="${haListManagerTodoCardText("ui.time_optional", {}, this._hass)}" value="${esc(d.due_time)}" ${d.due_date ? "" : "disabled"}></div><div class="due-editor-actions"><button type="button" class="icon-button" data-copy-due title="${haListManagerTodoCardText("ui.copy_due_interval", {}, this._hass)}" aria-label="${haListManagerTodoCardText("ui.copy_due_interval", {}, this._hass)}"><ha-icon icon="mdi:content-copy"></ha-icon></button><button type="button" class="icon-button" data-paste-due title="${haListManagerTodoCardText("ui.insert_due_interval", {}, this._hass)}" aria-label="${haListManagerTodoCardText("ui.insert_due_interval", {}, this._hass)}"><ha-icon icon="mdi:content-paste"></ha-icon></button></div></div></label><div class="fields recurrence"><label>${haListManagerTodoCardText("ui.repeat_every_optional", {}, this._hass)}<input data-d-interval type="number" min="1" max="1000000" step="1" value="${esc(d.interval_value)}" placeholder="${haListManagerTodoCardText("todo.no_interval", {}, this._hass)}"></label><label>${haListManagerTodoCardText("ui.unit", {}, this._hass)}<select data-d-unit><option value="H" ${d.interval_unit === "H" ? "selected" : ""}>${haListManagerTodoCardText("ui.hours", {}, this._hass)}</option><option value="D" ${d.interval_unit === "D" ? "selected" : ""}>${haListManagerTodoCardText("ui.days", {}, this._hass)}</option><option value="M" ${d.interval_unit === "M" ? "selected" : ""}>${haListManagerTodoCardText("ui.months", {}, this._hass)}</option></select></label></div>${globalThis.HaListManagerDialogSections.render(this, { kind: "category", title: haListManagerTodoCardText("ui.category", {}, this._hass), summary: this._editorSectionSummary("category"), content: this._editorCategoryHtml(d) })}${globalThis.HaListManagerDialogSections.render(this, { kind: "labels", title: haListManagerTodoCardText("ui.labels", {}, this._hass), summary: this._editorSectionSummary("labels"), content: this._editorLabelsHtml(d) })}<footer><button class="primary" data-save>${d.item ? haListManagerTodoCardText("ui.save", {}, this._hass) : haListManagerTodoCardText("ui.create_task", {}, this._hass)}</button><button data-close>${haListManagerTodoCardText("ui.cancel", {}, this._hass)}</button>${d.item ? `<button data-save-item-template><ha-icon icon="mdi:gesture-tap-button"></ha-icon>${haListManagerTodoCardText("ui.save_as_template", {}, this._hass)}</button><button class="danger" data-request-delete><ha-icon icon="mdi:delete"></ha-icon>${haListManagerTodoCardText("ui.delete_task", {}, this._hass)}</button>` : ""}</footer></div></div>`; }
+  _editorHtml() { const d = this._dialog; if (!d) return ""; return `<div class="backdrop"><div class="dialog" data-dialog><header><div class="dialog-heading"><h2>${d.item ? haListManagerTodoCardText("todo.edit_task", {}, this._hass) : haListManagerTodoCardText("ui.create_task", {}, this._hass)}</h2>${d.item ? `<span class="unsaved-indicator" data-unsaved-indicator ${this._isDialogDirty() ? "" : "hidden"}><ha-icon icon="mdi:content-save-alert-outline"></ha-icon>${haListManagerTodoCardText("ui.not_saved_yet", {}, this._hass)}</span>` : ""}</div><button data-close><ha-icon icon="mdi:close"></ha-icon></button></header>${this._editShortcutsHtml()}<label>${haListManagerTodoCardText("ui.task", {}, this._hass)}<input data-d-name value="${esc(d.name)}" placeholder="${haListManagerTodoCardText("ui.task_name_example", {}, this._hass)}"></label><label>${haListManagerTodoCardText("ui.description_optional", {}, this._hass)}<textarea data-d-description rows="3" placeholder="${haListManagerTodoCardText("ui.notes_or_details", {}, this._hass)}">${esc(d.description)}</textarea></label><label>${haListManagerTodoCardText("todo.optional_due_date", {}, this._hass)}<div class="due-editor-row"><div class="due-editor-field"><input data-d-date type="date" aria-label="${haListManagerTodoCardText("todo.optional_due_date", {}, this._hass)}" value="${esc(d.due_date)}"></div><div class="due-editor-field"><input data-d-time type="time" aria-label="${haListManagerTodoCardText("ui.time_optional", {}, this._hass)}" value="${esc(d.due_time)}" ${d.due_date ? "" : "disabled"}></div><div class="due-editor-actions"><button type="button" class="icon-button" data-copy-due title="${haListManagerTodoCardText("ui.copy_due_interval", {}, this._hass)}" aria-label="${haListManagerTodoCardText("ui.copy_due_interval", {}, this._hass)}"><ha-icon icon="mdi:content-copy"></ha-icon></button><button type="button" class="icon-button" data-paste-due title="${haListManagerTodoCardText("ui.insert_due_interval", {}, this._hass)}" aria-label="${haListManagerTodoCardText("ui.insert_due_interval", {}, this._hass)}"><ha-icon icon="mdi:content-paste"></ha-icon></button></div></div></label><div class="fields recurrence"><label>${haListManagerTodoCardText("ui.repeat_every_optional", {}, this._hass)}<input data-d-interval type="number" min="1" max="1000000" step="1" value="${esc(d.interval_value)}" placeholder="${haListManagerTodoCardText("todo.no_interval", {}, this._hass)}"></label><label>${haListManagerTodoCardText("ui.unit", {}, this._hass)}<select data-d-unit><option value="H" ${d.interval_unit === "H" ? "selected" : ""}>${haListManagerTodoCardText("ui.hours", {}, this._hass)}</option><option value="D" ${d.interval_unit === "D" ? "selected" : ""}>${haListManagerTodoCardText("ui.days", {}, this._hass)}</option><option value="M" ${d.interval_unit === "M" ? "selected" : ""}>${haListManagerTodoCardText("ui.months", {}, this._hass)}</option></select></label></div><div class="monitoring-settings"><label class="monitoring-option"><input type="checkbox" data-d-paused ${d.monitoring_paused ? "checked" : ""}><span>${haListManagerTodoCardText("todo.pause_monitoring", {}, this._hass)}</span></label><p class="field-help">${haListManagerTodoCardText("todo.pause_help", {}, this._hass)}</p><p class="field-help last-check-info"><span>${haListManagerTodoCardText("todo.last_checked", {}, this._hass)}:</span> ${this._formatChecked(d.item || {}) ? esc(this._formatChecked(d.item)) : haListManagerTodoCardText("todo.no_check", {}, this._hass)}</p></div>${globalThis.HaListManagerDialogSections.render(this, { kind: "category", title: haListManagerTodoCardText("ui.category", {}, this._hass), summary: this._editorSectionSummary("category"), content: this._editorCategoryHtml(d) })}${globalThis.HaListManagerDialogSections.render(this, { kind: "labels", title: haListManagerTodoCardText("ui.labels", {}, this._hass), summary: this._editorSectionSummary("labels"), content: this._editorLabelsHtml(d) })}<footer><button class="primary" data-save>${d.item ? haListManagerTodoCardText("ui.save", {}, this._hass) : haListManagerTodoCardText("ui.create_task", {}, this._hass)}</button><button data-close>${haListManagerTodoCardText("ui.cancel", {}, this._hass)}</button>${d.item ? `<button data-save-item-template><ha-icon icon="mdi:gesture-tap-button"></ha-icon>${haListManagerTodoCardText("ui.save_as_template", {}, this._hass)}</button><button class="danger" data-request-delete><ha-icon icon="mdi:delete"></ha-icon>${haListManagerTodoCardText("ui.delete_task", {}, this._hass)}</button>` : ""}</footer></div></div>`; }
   _copyDueSettings(button) {
     const d = this._dialog; if (!d) return;
     const copyObj = {
@@ -1592,7 +1775,7 @@ class HaListManagerTodoCard extends HTMLElement {
       this._render();
     } catch (_error) { window.alert(haListManagerTodoCardText("errors.paste_values_invalid", {}, this._hass)); }
   }
-  _actionHtml() { const d = this._actionDialog; if (!d) return ""; const item = d.item; const options = [{ value: "done", label: item.completed ? haListManagerTodoCardText("ui.reopen", {}, this._hass) : haListManagerTodoCardText("ui.mark_completed", {}, this._hass), icon: item.completed ? "mdi:checkbox-blank-outline" : "mdi:checkbox-marked-outline" }, { value: "edit", label: haListManagerTodoCardText("todo.edit_task", {}, this._hass), icon: "mdi:pencil" }, { value: "template", label: haListManagerTodoCardText("ui.save_as_template", {}, this._hass), icon: "mdi:gesture-tap-button" }, { value: "remove", label: haListManagerTodoCardText("ui.remove_due_date", {}, this._hass), icon: "mdi:calendar-remove" }, { value: "next", label: haListManagerTodoCardText("todo.set_next_due", {}, this._hass), icon: "mdi:calendar-refresh" }, { value: "now", label: haListManagerTodoCardText("ui.next_due_from_now", {}, this._hass), icon: "mdi:calendar-start" }, { value: "delete", label: haListManagerTodoCardText("ui.delete_task", {}, this._hass), icon: "mdi:delete" }]; return `<div class="backdrop"><div class="dialog action-dialog" data-dialog><header><div><h2>${haListManagerTodoCardText("ui.choose_action", {}, this._hass)}</h2><p>${esc(this._name(item))}</p></div><button data-close><ha-icon icon="mdi:close"></ha-icon></button></header><div class="actions">${options.map((option) => `<label class="action ${this._available(item, option.value) ? "" : "disabled"}"><input type="radio" name="todo-action" value="${option.value}" ${d.action === option.value ? "checked" : ""} ${this._available(item, option.value) ? "" : "disabled"}><ha-icon icon="${option.icon}"></ha-icon><span>${option.label}</span></label>`).join("")}</div><footer><button class="primary" data-run-action>${haListManagerTodoCardText("ui.execute", {}, this._hass)}</button><button data-close>${haListManagerTodoCardText("ui.cancel", {}, this._hass)}</button></footer></div></div>`; }
+  _actionHtml() { const d = this._actionDialog; if (!d) return ""; const item = d.item; const options = [{ value: "qr", label: haListManagerTodoCardText("todoqr.create", {}, this._hass), icon: "mdi:qrcode" }, { value: "done", label: item.completed ? haListManagerTodoCardText("ui.reopen", {}, this._hass) : haListManagerTodoCardText("ui.mark_completed", {}, this._hass), icon: item.completed ? "mdi:checkbox-blank-outline" : "mdi:checkbox-marked-outline" }, { value: "edit", label: haListManagerTodoCardText("todo.edit_task", {}, this._hass), icon: "mdi:pencil" }, { value: "template", label: haListManagerTodoCardText("ui.save_as_template", {}, this._hass), icon: "mdi:gesture-tap-button" }, { value: "remove", label: haListManagerTodoCardText("ui.remove_due_date", {}, this._hass), icon: "mdi:calendar-remove" }, { value: "next", label: haListManagerTodoCardText("todo.set_next_due", {}, this._hass), icon: "mdi:calendar-refresh" }, { value: "now", label: haListManagerTodoCardText("ui.next_due_from_now", {}, this._hass), icon: "mdi:calendar-start" }, { value: "delete", label: haListManagerTodoCardText("ui.delete_task", {}, this._hass), icon: "mdi:delete" }, { value: "pause", label: haListManagerTodoCardText(item.monitoring_paused ? "todo.resume_monitoring" : "todo.pause_monitoring", {}, this._hass), icon: item.monitoring_paused ? "mdi:play-circle-outline" : "mdi:pause-circle-outline" }, { value: "checked", label: haListManagerTodoCardText("todo.set_last_checked", {}, this._hass), icon: "mdi:check" }]; return `<div class="backdrop"><div class="dialog action-dialog" data-dialog><header><div><h2>${haListManagerTodoCardText("ui.choose_action", {}, this._hass)}</h2><p>${esc(this._name(item))}</p></div><button data-close><ha-icon icon="mdi:close"></ha-icon></button></header><div class="actions">${options.map((option) => `<label class="action ${this._available(item, option.value) ? "" : "disabled"}"><input type="radio" name="todo-action" value="${option.value}" ${d.action === option.value ? "checked" : ""} ${this._available(item, option.value) ? "" : "disabled"}><ha-icon icon="${option.icon}"></ha-icon><span>${option.label}</span></label>`).join("")}</div><footer><button class="primary" data-run-action>${haListManagerTodoCardText("ui.execute", {}, this._hass)}</button><button data-close>${haListManagerTodoCardText("ui.cancel", {}, this._hass)}</button></footer></div></div>`; }
   _templateDialogHtml() {
     const d = this._templateDialog;
     if (!d) return "";
@@ -1612,7 +1795,24 @@ class HaListManagerTodoCard extends HTMLElement {
   _titleInfo() { const next = this._nextDue(this._items); if (!this._config.show_title_info || !next) return ""; return `<small class="title-info">${this._config.show_title_info_icon ? `<ha-icon icon="mdi:calendar-clock"></ha-icon>` : ""}${esc(this._formatDue(next))}</small>`; }
 
   // iOS native date/time styling can override border-box widths; the fields below opt out of that renderer.
-  _styles() { return `[hidden]{display:none!important}:host{display:block;container-type:inline-size}:host([data-expanded-view]){position:fixed!important;top:var(--expanded-top,56px)!important;right:var(--expanded-right,0)!important;bottom:var(--expanded-bottom,0)!important;left:var(--expanded-left,0)!important;z-index:9998;min-width:0!important;max-width:none!important;padding:16px;overflow:hidden;background:var(--primary-background-color,#111)}:host([data-expanded-view]) ha-card{height:100%;min-height:0!important;overflow:auto;box-shadow:0 16px 48px rgba(0,0,0,.45)}*{box-sizing:border-box}ha-card{padding:12px 14px 18px;background:var(--ha-card-background,var(--card-background-color));color:var(--primary-text-color)}button,input,textarea,select{font:inherit}.title{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-content:center;align-items:center;gap:6px;width:100%;height:50px;min-height:50px;margin:0 0 8px;color:var(--primary-text-color);text-align:left}.title-icon{display:grid;place-items:center;width:35px;height:35px;padding:5px;border-radius:50%;color:var(--primary-color)}.title-icon ha-icon{--mdc-icon-size:24px}.title-expand-toggle{border:0;background:transparent;cursor:pointer}.title-static-icon{pointer-events:none}.title-expand-toggle:hover,.title-expand-toggle:focus-visible{outline:0;background:color-mix(in srgb,var(--primary-text-color) 12%,transparent)}.title-copy{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto;align-items:center;gap:1px;min-width:0;width:100%;padding:0;color:var(--primary-text-color);background:transparent;text-align:left}.title-copy[data-toggle-list]:hover,.title-copy[data-toggle-expanded-view]:hover{background:color-mix(in srgb,var(--primary-text-color) 5%,transparent)}.list-collapsed{height:76px;padding:12px 14px}.list-collapsed .title{margin:0}.title-heading{grid-column:1;grid-row:1;display:flex;align-items:center;gap:8px;min-width:0}.title h2{min-width:0;overflow:hidden;margin:0;font-size:24px;font-weight:400;text-overflow:ellipsis;white-space:nowrap}.title-meta{grid-column:1;grid-row:2;display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;min-width:0;color:var(--secondary-text-color)}.title .open{white-space:nowrap}.title .warning{display:inline-flex;align-items:center;justify-content:center;font-size:18px;line-height:1;color:var(--primary-text-color)}.title-info{display:flex;align-items:center;gap:5px;color:var(--secondary-text-color)}.title-info ha-icon{--mdc-icon-size:17px}.title-actions{display:flex;flex:0 0 auto;justify-content:flex-end}.title-actions-wide{display:flex;gap:6px}.title-action{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 11px;border:1px solid var(--divider-color);border-radius:19px;color:var(--primary-color);background:transparent}.title-action ha-icon{--mdc-icon-size:20px}.title-action span{font-size:13px}.compact-header-actions{display:none;position:relative}.compact-actions-menu{position:absolute;z-index:30;top:calc(100% + 6px);right:0;display:grid;width:max-content;min-width:190px;overflow:hidden;border:1px solid var(--divider-color);border-radius:10px;background:var(--card-background-color);box-shadow:0 8px 26px rgba(0,0,0,.38)}.compact-actions-menu button{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 14px;border-bottom:1px solid var(--divider-color);text-align:left}.compact-actions-menu button:last-child{border-bottom:0}.compact-actions-menu button:hover{background:var(--secondary-background-color)}.compact-actions-menu ha-icon{--mdc-icon-size:20px;color:var(--primary-color)}.send-status{display:flex;align-items:center;gap:7px;margin:8px 0;padding:8px 10px;border-left:3px solid var(--success-color,#43a047);border-radius:5px;background:color-mix(in srgb,var(--success-color,#43a047) 10%,transparent);font-size:13px}.send-status ha-icon{--mdc-icon-size:19px;color:var(--success-color,#43a047)}.input-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;margin:8px 0 14px}.task-input{position:relative;min-width:0}.task-input>input{padding-right:42px!important}.clear-input{position:absolute;right:5px;top:5px;display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:50%;color:var(--secondary-text-color);background:transparent}.clear-input:hover{color:var(--primary-text-color);background:color-mix(in srgb,var(--primary-text-color) 10%,transparent)}.clear-input ha-icon{--mdc-icon-size:20px}.input-row input,.dialog input,.dialog textarea,.dialog select{width:100%;min-height:38px;padding:6px 10px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--secondary-background-color);outline:none}.input-row input{height:44px;min-height:44px}.input-row .primary{height:44px;min-height:44px}.dialog textarea{resize:vertical}.input-row input:focus,.dialog input:focus,.dialog textarea:focus,.dialog select:focus{border-color:var(--primary-color)}button{border:0;color:var(--primary-text-color);background:transparent;cursor:pointer}.primary{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:0 12px;border-radius:7px;color:#fff;background:var(--primary-color)}.option-row{display:flex;flex-wrap:wrap;gap:6px;margin:7px 0 10px;padding:6px;border-radius:8px;background:var(--secondary-background-color)}.option-row button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 10px;border:1px solid var(--divider-color);border-radius:9px;color:var(--secondary-text-color);background:var(--card-background-color);cursor:pointer}.option-row button:not(:disabled):hover,.option-row button:not(:disabled):focus-visible{color:var(--primary-color);border-color:var(--primary-color);outline:0;background:color-mix(in srgb,var(--primary-color) 10%,var(--card-background-color))}.option-row button:disabled{opacity:.45;cursor:default}.option-row ha-icon{--mdc-icon-size:19px}.option-row button.active{color:var(--primary-color);border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,var(--card-background-color))}.todo-card-layout{display:block}.todo-list-column{min-width:0}.todo-chips{min-width:0;margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color)}.todo-chips h3{display:flex;align-items:center;gap:6px;margin:0 0 8px;color:var(--secondary-text-color);font-size:13px;font-weight:500}.todo-chips h3 span,.todo-chips h3 .chip-category-toggle-all{display:grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border:0;border-radius:11px;color:inherit;background:var(--secondary-background-color);font-size:12px}.todo-chips h3 .chip-category-toggle-all:hover,.todo-chips h3 .chip-category-toggle-all:focus-visible{color:var(--primary-color);outline:1px solid var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--secondary-background-color))}.todo-chips>div{display:flex;flex-wrap:wrap;gap:7px}.todo-chip{display:inline-flex;align-items:center;gap:5px;min-height:32px;padding:4px 11px;border:1px solid var(--divider-color);border-radius:17px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.todo-chip ha-icon{--mdc-icon-size:18px;color:var(--chip-color,var(--primary-color))}.todo-chip.colored{border-color:color-mix(in srgb,var(--chip-color) 70%,var(--divider-color));background:color-mix(in srgb,var(--chip-color) 20%,var(--card-background-color))}.todo-chip:hover{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))}.todo-chip.colored:hover{border-color:var(--chip-color,var(--primary-color));background:color-mix(in srgb,var(--chip-color) 30%,var(--card-background-color))}.view-panel.chips-position-auto .todo-card-layout,.chips-position-right .todo-card-layout,:host([data-expanded-view]) .chips-position-auto .todo-card-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,300px);align-items:start;gap:16px}.view-panel.chips-position-auto .todo-chips,.chips-position-right .todo-chips,:host([data-expanded-view]) .chips-position-auto .todo-chips{margin:0;padding:0 0 0 16px;border-top:0;border-left:1px solid var(--divider-color)}button:disabled{opacity:.45;cursor:default}.error{display:flex;gap:8px;margin:10px 0;padding:10px;border-radius:8px;color:var(--error-color);background:color-mix(in srgb,var(--error-color) 12%,transparent)}main{display:grid;gap:4px}.category{overflow:hidden;border:0;border-radius:7px}.category-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto;align-items:center;width:100%;min-height:38px;padding:3px 7px;text-align:left;background:var(--category-color,var(--secondary-background-color))}.category-head.colored{color:var(--category-text-color,#fff)}.category-icon{display:grid;place-items:center;width:calc(var(--ha-list-manager-category-icon-size) + 3px);height:calc(var(--ha-list-manager-category-icon-size) + 3px);margin-right:5px;color:inherit;background:transparent}.category-icon ha-icon{--mdc-icon-size:var(--ha-list-manager-category-icon-size)}.category-icon.large{width:calc(var(--ha-list-manager-category-large-icon-size) + 3px);height:calc(var(--ha-list-manager-category-large-icon-size) + 3px)}.category-icon.large ha-icon{--mdc-icon-size:var(--ha-list-manager-category-large-icon-size)}.category-title{display:flex;flex-direction:column;gap:1px}.category-title strong{font-size:var(--ha-list-manager-category-font-size)}.category-title small{display:flex;align-items:center;gap:3px;color:var(--secondary-text-color);font-size:var(--ha-list-manager-category-secondary-font-size)}.category-title small ha-icon{--mdc-icon-size:var(--ha-list-manager-category-icon-size)}.count{color:var(--secondary-text-color);font-size:var(--ha-list-manager-category-secondary-font-size)}.category-head.colored .count,.category-head.colored .category-title small{color:inherit;opacity:.85}.category-head .warning{display:inline-flex;align-items:center;justify-content:center;margin:0 5px;font-size:var(--ha-list-manager-category-icon-size);line-height:1;color:inherit}.category-head>ha-icon:last-child{--mdc-icon-size:var(--ha-list-manager-category-icon-size)}.items{display:grid;gap:0;padding:0 6px 0 8px}.item{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;border-bottom:0}.items>.item:first-child,.item+.item{padding-top:var(--ha-list-manager-item-divider-after-spacing)}.item:not(:last-child){padding-bottom:var(--ha-list-manager-item-divider-before-spacing)}.item-dividers .item{position:relative}.item-dividers .item:not(:last-child){padding-bottom:calc(var(--ha-list-manager-item-divider-before-spacing) + 1px)}.item-dividers .item:not(:last-child)::after{content:"";position:absolute;z-index:1;left:0;right:0;bottom:0;height:1px;background:var(--divider-color);pointer-events:none}.item:has(.drag){grid-template-columns:auto auto minmax(0,1fr)}.drag{align-self:center;color:var(--secondary-text-color);cursor:grab}.check{align-self:center;padding:0 7px 0 0}.check ha-icon{--mdc-icon-size:19px}.item-main{display:flex;flex-direction:column;align-items:stretch;align-self:center;gap:1px;min-width:0;padding:0;text-align:left}.item-name-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;width:100%}.item-main strong{overflow:hidden;font-size:var(--ha-list-manager-item-font-size);font-weight:500;line-height:1;text-overflow:ellipsis}.interval{color:var(--secondary-text-color);font-size:var(--ha-list-manager-secondary-font-size);line-height:1;white-space:nowrap}.item-main small{color:var(--secondary-text-color);font-size:var(--ha-list-manager-secondary-font-size);line-height:1;white-space:pre-wrap}.completed .item-main strong{text-decoration:line-through;color:var(--secondary-text-color)}.due-holder:empty{display:none}.due{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;width:100%;font-size:var(--ha-list-manager-tertiary-font-size);line-height:1;color:var(--secondary-text-color)}.due-date{display:flex;align-items:center;gap:4px;min-width:0}.due-date ha-icon{flex:0 0 auto;--mdc-icon-size:15px}.due-remaining{white-space:nowrap;text-align:right}.due.soon{color:var(--warning-color,#f0a000)}.due.overdue{color:var(--error-color);font-weight:600}.empty{display:flex;align-items:center;justify-content:center;gap:8px;min-height:90px;color:var(--secondary-text-color)}.empty ha-icon{--mdc-icon-size:28px}.backdrop{--dialog-inset-top:max(18px,env(safe-area-inset-top,0px),var(--safe-area-inset-top,0px));--dialog-inset-bottom:max(18px,env(safe-area-inset-bottom,0px),var(--safe-area-inset-bottom,0px));position:fixed;z-index:1000;inset:0;display:grid;place-items:center;padding:var(--dialog-inset-top) max(18px,env(safe-area-inset-right,0px),var(--safe-area-inset-right,0px)) var(--dialog-inset-bottom) max(18px,env(safe-area-inset-left,0px),var(--safe-area-inset-left,0px));overflow:auto;background:rgba(0,0,0,.58);overscroll-behavior:contain}.backdrop.top{z-index:1200}@supports(height:100dvh){.backdrop{height:100dvh;bottom:auto}.dialog{max-height:calc(100dvh - var(--dialog-inset-top,18px) - var(--dialog-inset-bottom,18px))}}.dialog{position:relative;width:min(620px,100%);min-width:0;max-height:calc(100vh - var(--dialog-inset-top,18px) - var(--dialog-inset-bottom,18px));overscroll-behavior:contain;overflow:auto;padding:18px;border-radius:14px;color:var(--primary-text-color);background:var(--card-background-color);box-shadow:0 12px 40px rgba(0,0,0,.45)}.dialog header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.dialog h2{margin:0 0 12px;font-size:23px}.dialog-heading{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;margin-bottom:12px}.dialog-heading h2{margin:0}.unsaved-indicator{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:14px;font-size:12px;color:var(--warning-color,#ff9800);background:color-mix(in srgb,var(--warning-color,#ff9800) 14%,transparent)}.unsaved-indicator ha-icon{--mdc-icon-size:16px}.dialog header p{margin:-12px 0 14px;color:var(--secondary-text-color)}.dialog header>button{padding:3px}.dialog header>button ha-icon{--mdc-icon-size:30px}.dialog>label{display:grid;gap:5px;margin:10px 0;color:var(--secondary-text-color)}.due-editor-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.7fr) auto;align-items:stretch;gap:6px}.due-editor-field{min-width:0;min-inline-size:0;max-width:100%;overflow:hidden}.due-editor-field>input{appearance:none;-webkit-appearance:none;display:block;box-sizing:border-box;width:100%;inline-size:100%;min-width:0;min-inline-size:0;max-width:100%;max-inline-size:100%;height:38px;min-height:38px}.due-editor-field>input::-webkit-date-and-time-value{min-width:0;min-inline-size:0;text-align:start}.due-editor-actions{display:flex;gap:6px}.due-editor-actions .icon-button{width:38px;flex:0 0 38px}.due-editor-row .icon-button{display:grid;place-items:center;min-height:38px;padding:0;border:1px solid var(--divider-color);border-radius:7px;background:var(--secondary-background-color)}.due-editor-row .icon-button ha-icon{--mdc-icon-size:23px}.due-editor-row .icon-button.pressed{filter:brightness(.7)}.fields{display:grid;grid-template-columns:minmax(90px,1fr) minmax(120px,1fr);gap:10px}.fields label{display:grid;gap:7px;color:var(--secondary-text-color)}.recurrence{grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}.recurrence>label{min-width:0;grid-template-rows:auto 38px}.recurrence input,.recurrence select{min-width:0;height:38px}.category-picker{position:relative}.category-options{position:relative;z-index:5;margin-top:4px;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:9px;background:var(--card-background-color);box-shadow:0 8px 24px rgba(0,0,0,.25)}.category-options button{display:flex;align-items:center;gap:10px;width:100%;padding:9px 12px;text-align:left}.category-options button:hover{background:var(--secondary-background-color)}.category-options button>span:last-child{display:flex;flex-direction:column}.category-options small{color:var(--secondary-text-color)}.category-option-icon{display:grid;place-items:center;width:29px;height:29px;border-radius:50%;color:var(--category-color,var(--primary-color));background:color-mix(in srgb,var(--category-color,var(--primary-color)) 20%,transparent)}.template-source-summary{display:grid;gap:8px;margin-top:16px;padding:12px 14px;border-left:4px solid var(--primary-color);border-radius:8px;background:color-mix(in srgb,var(--primary-color) 10%,var(--secondary-background-color))}.template-source-summary>strong{font-size:15px}.template-source-summary dl{display:grid;gap:6px;margin:0}.template-source-summary dl>div{display:grid;grid-template-columns:110px minmax(0,1fr);gap:10px}.template-source-summary dt{color:var(--secondary-text-color)}.template-source-summary dd{min-width:0;margin:0;overflow-wrap:anywhere}.template-source-summary p{margin:2px 0 0;color:var(--secondary-text-color);font-size:13px;line-height:1.45}.edit-shortcuts{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 14px;position:static}.edit-shortcut{display:grid;place-items:center;width:44px;height:44px;min-width:44px;padding:0;border:1px solid var(--divider-color);border-radius:10px;color:var(--primary-color);background:var(--secondary-background-color);touch-action:manipulation}.edit-shortcut ha-icon{--mdc-icon-size:24px}.edit-shortcut:disabled{opacity:.45;cursor:default}.dialog footer{display:flex;flex-wrap:wrap;gap:9px;margin-top:16px}.dialog footer button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:43px;padding:0 16px;border:1px solid var(--divider-color);border-radius:22px}.dialog footer .primary{border-color:var(--primary-color)}.danger{color:var(--error-color)!important;border-color:var(--error-color)!important}.danger.filled{color:#fff!important;background:var(--error-color)}.actions{display:grid;gap:7px}.action{display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:center;gap:10px;min-height:48px;padding:8px 12px;border:1px solid var(--divider-color);border-radius:9px;background:var(--secondary-background-color)}.action input{width:20px;height:20px;min-height:0;padding:0;accent-color:var(--primary-color)}.action.disabled{opacity:.4}.remember{display:flex!important;grid-template-columns:auto 1fr!important;align-items:center;gap:9px!important}.remember input{width:20px;min-height:20px}.confirmation{text-align:center;width:min(480px,100%)}.confirmation footer{justify-content:center}.confirm-icon{--mdc-icon-size:48px;color:var(--error-color)}.share-icon{color:var(--primary-color)}.share-targets{display:flex;flex-direction:column;gap:7px;margin:10px 0;text-align:left}.share-targets label{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;background:var(--secondary-background-color);cursor:pointer}.share-targets input{width:20px;height:20px;accent-color:var(--primary-color)}@container(max-width:600px){.view-panel.chips-position-auto .todo-card-layout,.chips-position-right .todo-card-layout,:host([data-expanded-view]) .chips-position-auto .todo-card-layout{display:block}.view-panel.chips-position-auto .todo-chips,.chips-position-right .todo-chips,:host([data-expanded-view]) .chips-position-auto .todo-chips{margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color);border-left:0}ha-card{padding:10px}.list-collapsed .title{margin:0}.option-row button{display:grid;place-items:center;flex:0 0 38px;width:38px;height:38px;min-height:38px;padding:0;gap:0;border-radius:9px}.option-row button>span{display:none}.title h2{font-size:21px;font-weight:400}.title-actions-wide{display:none}.compact-header-actions{display:block}.compact-actions-toggle{width:38px;padding:0}.input-row{grid-template-columns:1fr}.input-row .primary{height:42px;min-height:42px}.dialog{padding:14px}}@media(max-width:480px){.due-editor-row{grid-template-columns:minmax(0,1fr)}.due-editor-actions{grid-column:1/-1;justify-self:end}}@media(max-width:600px){ha-card,.list-collapsed{padding:10px}.title{height:54px;min-height:54px;margin:0 0 4px}.list-collapsed .title{margin:0}}@container(max-width:420px){.due{gap:6px}.due-date{font-size:11px}}`;
+  _chipStyles() {
+    const size = this._config.chip_font_size;
+    const listedStyle = "ha-card button.chip-listed{opacity:.45}ha-card button.chip-listed:hover{opacity:.7}ha-card button.chip-listed:focus-visible{opacity:1}";
+    if (size == null) return listedStyle;
+    const growth = Math.max(0, size - 16);
+    const gap = 7 + growth / 2;
+    const inline = "ha-card button[data-quick-chip],ha-card button[data-todo-chip],ha-card button[data-dish]";
+    const popup = "ha-card button[data-dialog-chip],ha-card button[data-dialog-todo-chip],ha-card button[data-dialog-dish]";
+    return `${listedStyle}${inline},${popup}{box-sizing:border-box;max-width:100%;font-size:${size}px;line-height:1.35;overflow-wrap:anywhere;touch-action:manipulation}
+      ${inline}{min-height:${32 + growth * 2}px;padding:${4 + growth / 4}px ${11 + growth / 2}px;border-radius:${17 + growth}px}
+      ${popup}{min-height:${38 + growth * 2}px;padding:${6 + growth / 4}px ${13 + growth / 2}px;border-radius:${20 + growth}px}
+      ${inline.split(",").map(selector => `${selector} ha-icon`).join(",")},${popup.split(",").map(selector => `${selector} ha-icon`).join(",")}{--mdc-icon-size:${Math.max(18, size + 2)}px;flex-shrink:0}
+      ha-card .chip-category-items,ha-card .chip-category-flow,ha-card .dialog-chip-grid,ha-card .todo-chip-category-items,ha-card .todo-chip-category-expanded>div,ha-card .todo-chip-flow,ha-card .todo-chip-dialog-grid,ha-card .normal-chips>div,ha-card .dish-chips>div,ha-card .quick-chips>div,ha-card .quick-chips-panel>div,ha-card .todo-chips>div{gap:${gap}px}
+      ha-card .chip-category-header strong,ha-card .chip-category-selector strong,ha-card .todo-chip-category-head strong,ha-card .todo-chip-category-selector strong{font-size:${size}px;line-height:1.35}
+      ha-card button.chip-category-header,ha-card button.chip-category-selector,ha-card button.todo-chip-category-head,ha-card button.todo-chip-category-selector{min-height:${40 + growth * 2}px}`;
+  }
+
+  _styles() { return `${globalThis.HaListManagerItemSort.styles()}.task-name{display:flex;align-items:center;gap:5px;min-width:0}.task-name strong{min-width:0}.pause-marker{flex:0 0 18px;width:18px;--mdc-icon-size:18px;color:var(--secondary-text-color)}.task-dates{display:flex;flex-direction:column;gap:4px;min-width:0;max-width:100%}.task-dates.inline{flex-direction:row;flex-wrap:wrap;align-items:center;column-gap:8px}.task-dates.inline .due{width:auto;display:flex;flex-wrap:wrap}.last-checked{display:inline-flex;align-items:center;gap:4px;font-size:var(--ha-list-manager-tertiary-font-size);line-height:1;color:var(--secondary-text-color)}.task-dates .task-date-icon{flex:0 0 18px;width:18px;height:18px;--mdc-icon-size:18px}.due.paused{color:var(--primary-text-color);font-weight:normal}.due.paused .due-value{text-decoration:line-through}.date-separator{margin-right:4px}.monitoring-option{display:flex;align-items:center;gap:8px}.monitoring-option input{flex:0 0 20px;width:20px;height:20px}.monitoring-settings .field-help{color:var(--secondary-text-color);font-size:13px;line-height:1.45}[hidden]{display:none!important}:host{display:block;container-type:inline-size}:host([data-expanded-view]){position:fixed!important;top:var(--expanded-top,56px)!important;right:var(--expanded-right,0)!important;bottom:var(--expanded-bottom,0)!important;left:var(--expanded-left,0)!important;z-index:9998;min-width:0!important;max-width:none!important;padding:16px;overflow:hidden;background:var(--primary-background-color,#111)}:host([data-expanded-view]) ha-card{height:100%;min-height:0!important;overflow:auto;box-shadow:0 16px 48px rgba(0,0,0,.45)}*{box-sizing:border-box}ha-card{padding:12px 14px 18px;background:var(--ha-card-background,var(--card-background-color));color:var(--primary-text-color)}button,input,textarea,select{font:inherit}.title{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-content:center;align-items:center;gap:6px;width:100%;height:50px;min-height:50px;margin:0 0 8px;color:var(--primary-text-color);text-align:left}.title-icon{display:grid;place-items:center;width:35px;height:35px;padding:5px;border-radius:50%;color:var(--primary-color)}.title-icon ha-icon{--mdc-icon-size:24px}.title-expand-toggle{border:0;background:transparent;cursor:pointer}.title-static-icon{pointer-events:none}.title-expand-toggle:hover,.title-expand-toggle:focus-visible{outline:0;background:color-mix(in srgb,var(--primary-text-color) 12%,transparent)}.title-copy{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto;align-items:center;gap:1px;min-width:0;width:100%;padding:0;color:var(--primary-text-color);background:transparent;text-align:left}.title-copy[data-toggle-list]:hover,.title-copy[data-toggle-expanded-view]:hover{background:color-mix(in srgb,var(--primary-text-color) 5%,transparent)}.list-collapsed{height:76px;padding:12px 14px}.list-collapsed .title{margin:0}.title-heading{grid-column:1;grid-row:1;display:flex;align-items:center;gap:8px;min-width:0}.title h2{min-width:0;overflow:hidden;margin:0;font-size:24px;font-weight:400;text-overflow:ellipsis;white-space:nowrap}.title-meta{grid-column:1;grid-row:2;display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;min-width:0;color:var(--secondary-text-color)}.title .open{white-space:nowrap}.title .warning{display:inline-flex;align-items:center;justify-content:center;font-size:18px;line-height:1;color:var(--primary-text-color)}.title-info{display:flex;align-items:center;gap:5px;color:var(--secondary-text-color)}.title-info ha-icon{--mdc-icon-size:17px}.title-actions{display:flex;flex:0 0 auto;justify-content:flex-end}.title-actions-wide{display:flex;gap:6px}.title-action{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 11px;border:1px solid var(--divider-color);border-radius:19px;color:var(--primary-color);background:transparent}.title-action ha-icon{--mdc-icon-size:20px}.title-action span{font-size:13px}.compact-header-actions{display:none;position:relative}.compact-actions-menu{position:absolute;z-index:30;top:calc(100% + 6px);right:0;display:grid;width:max-content;min-width:190px;overflow:hidden;border:1px solid var(--divider-color);border-radius:10px;background:var(--card-background-color);box-shadow:0 8px 26px rgba(0,0,0,.38)}.compact-actions-menu button{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 14px;border-bottom:1px solid var(--divider-color);text-align:left}.compact-actions-menu button:last-child{border-bottom:0}.compact-actions-menu button:hover{background:var(--secondary-background-color)}.compact-actions-menu ha-icon{--mdc-icon-size:20px;color:var(--primary-color)}.send-status{display:flex;align-items:center;gap:7px;margin:8px 0;padding:8px 10px;border-left:3px solid var(--success-color,#43a047);border-radius:5px;background:color-mix(in srgb,var(--success-color,#43a047) 10%,transparent);font-size:13px}.send-status ha-icon{--mdc-icon-size:19px;color:var(--success-color,#43a047)}.input-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;margin:8px 0 14px}.task-input{position:relative;min-width:0}.task-input>input{padding-right:42px!important}.clear-input{position:absolute;right:5px;top:5px;display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:50%;color:var(--secondary-text-color);background:transparent}.clear-input:hover{color:var(--primary-text-color);background:color-mix(in srgb,var(--primary-text-color) 10%,transparent)}.clear-input ha-icon{--mdc-icon-size:20px}.input-row input,.dialog input,.dialog textarea,.dialog select{width:100%;min-height:38px;padding:6px 10px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--secondary-background-color);outline:none}.input-row input{height:44px;min-height:44px}.input-row .primary{height:44px;min-height:44px}.dialog textarea{resize:vertical}.input-row input:focus,.dialog input:focus,.dialog textarea:focus,.dialog select:focus{border-color:var(--primary-color)}button{border:0;color:var(--primary-text-color);background:transparent;cursor:pointer}.primary{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:0 12px;border-radius:7px;color:#fff;background:var(--primary-color)}.option-row{display:flex;flex-wrap:wrap;gap:6px;margin:7px 0 10px;padding:6px;border-radius:8px;background:var(--secondary-background-color)}.option-row button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 10px;border:1px solid var(--divider-color);border-radius:9px;color:var(--secondary-text-color);background:var(--card-background-color);cursor:pointer}.option-row button:not(:disabled):hover,.option-row button:not(:disabled):focus-visible{color:var(--primary-color);border-color:var(--primary-color);outline:0;background:color-mix(in srgb,var(--primary-color) 10%,var(--card-background-color))}.option-row button:disabled{opacity:.45;cursor:default}.option-row ha-icon{--mdc-icon-size:19px}.option-row button.active{color:var(--primary-color);border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,var(--card-background-color))}.todo-card-layout{display:block}.todo-list-column{min-width:0}.todo-chips{min-width:0;margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color)}.todo-chips h3{display:flex;align-items:center;gap:6px;margin:0 0 8px;color:var(--secondary-text-color);font-size:13px;font-weight:500}.todo-chips h3 span,.todo-chips h3 .chip-category-toggle-all{display:grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border:0;border-radius:11px;color:inherit;background:var(--secondary-background-color);font-size:12px}.todo-chips h3 .chip-category-toggle-all:hover,.todo-chips h3 .chip-category-toggle-all:focus-visible{color:var(--primary-color);outline:1px solid var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--secondary-background-color))}.todo-chips>div{display:flex;flex-wrap:wrap;gap:7px}.todo-chip{display:inline-flex;align-items:center;gap:5px;min-height:32px;padding:4px 11px;border:1px solid var(--divider-color);border-radius:17px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.todo-chip ha-icon{--mdc-icon-size:18px;color:var(--chip-color,var(--primary-color))}.todo-chip.colored{border-color:color-mix(in srgb,var(--chip-color) 70%,var(--divider-color));background:color-mix(in srgb,var(--chip-color) 20%,var(--card-background-color))}.todo-chip:hover{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))}.todo-chip.colored:hover{border-color:var(--chip-color,var(--primary-color));background:color-mix(in srgb,var(--chip-color) 30%,var(--card-background-color))}.view-panel.chips-position-auto .todo-card-layout,.chips-position-right .todo-card-layout,:host([data-expanded-view]) .chips-position-auto .todo-card-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,300px);align-items:start;gap:16px}.view-panel.chips-position-auto .todo-chips,.chips-position-right .todo-chips,:host([data-expanded-view]) .chips-position-auto .todo-chips{margin:0;padding:0 0 0 16px;border-top:0;border-left:1px solid var(--divider-color)}button:disabled{opacity:.45;cursor:default}.error{display:flex;gap:8px;margin:10px 0;padding:10px;border-radius:8px;color:var(--error-color);background:color-mix(in srgb,var(--error-color) 12%,transparent)}main{display:grid;gap:4px}.category{overflow:hidden;border:0;border-radius:7px}.category-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto;align-items:center;width:100%;min-height:38px;padding:3px 7px;text-align:left;background:var(--category-color,var(--secondary-background-color))}.category-head.colored{color:var(--category-text-color,#fff)}.category-icon{display:grid;place-items:center;width:calc(var(--ha-list-manager-category-icon-size) + 3px);height:calc(var(--ha-list-manager-category-icon-size) + 3px);margin-right:5px;color:inherit;background:transparent}.category-icon ha-icon{--mdc-icon-size:var(--ha-list-manager-category-icon-size)}.category-icon.large{width:calc(var(--ha-list-manager-category-large-icon-size) + 3px);height:calc(var(--ha-list-manager-category-large-icon-size) + 3px)}.category-icon.large ha-icon{--mdc-icon-size:var(--ha-list-manager-category-large-icon-size)}.category-title{display:flex;flex-direction:column;gap:1px}.category-title strong{font-size:var(--ha-list-manager-category-font-size)}.category-title small{display:flex;align-items:center;gap:3px;color:var(--secondary-text-color);font-size:var(--ha-list-manager-category-secondary-font-size)}.category-title small ha-icon{--mdc-icon-size:var(--ha-list-manager-category-icon-size)}.count{color:var(--secondary-text-color);font-size:var(--ha-list-manager-category-secondary-font-size)}.category-head.colored .count,.category-head.colored .category-title small{color:inherit;opacity:.85}.category-head .warning{display:inline-flex;align-items:center;justify-content:center;margin:0 5px;font-size:var(--ha-list-manager-category-icon-size);line-height:1;color:inherit}.category-head>ha-icon:last-child{--mdc-icon-size:var(--ha-list-manager-category-icon-size)}.items{display:grid;gap:0;padding:0 6px 0 8px}.item{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;border-bottom:0}.items>.item:first-child,.item+.item{padding-top:var(--ha-list-manager-item-divider-after-spacing)}.item:not(:last-child){padding-bottom:var(--ha-list-manager-item-divider-before-spacing)}.item-dividers .item{position:relative}.item-dividers .item:not(:last-child){padding-bottom:calc(var(--ha-list-manager-item-divider-before-spacing) + 1px)}.item-dividers .item:not(:last-child)::after{content:"";position:absolute;z-index:1;left:0;right:0;bottom:0;height:1px;background:var(--divider-color);pointer-events:none}.check{align-self:center;padding:0 7px 0 0}.check ha-icon{--mdc-icon-size:19px}.item-main{display:flex;flex-direction:column;align-items:stretch;align-self:center;gap:1px;min-width:0;padding:0;text-align:left}.item-name-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;width:100%}.item-main strong{overflow:hidden;font-size:var(--ha-list-manager-item-font-size);font-weight:500;line-height:1;text-overflow:ellipsis}.interval{color:var(--secondary-text-color);font-size:var(--ha-list-manager-secondary-font-size);line-height:1;white-space:nowrap}.item-main small{color:var(--secondary-text-color);font-size:var(--ha-list-manager-secondary-font-size);line-height:1;white-space:pre-wrap}.completed .item-main strong{text-decoration:line-through;color:var(--secondary-text-color)}.due-holder:empty{display:none}.due{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;width:100%;font-size:var(--ha-list-manager-tertiary-font-size);line-height:1;color:var(--secondary-text-color)}.due-date{display:flex;align-items:center;gap:4px;min-width:0}.due-date ha-icon{flex:0 0 auto;--mdc-icon-size:15px}.due-remaining{white-space:nowrap;text-align:right}.due.soon{color:var(--warning-color,#f0a000)}.due.overdue{color:var(--error-color);font-weight:600}.empty{display:flex;align-items:center;justify-content:center;gap:8px;min-height:90px;color:var(--secondary-text-color)}.empty ha-icon{--mdc-icon-size:28px}.backdrop{--dialog-inset-top:max(18px,env(safe-area-inset-top,0px),var(--safe-area-inset-top,0px));--dialog-inset-bottom:max(18px,env(safe-area-inset-bottom,0px),var(--safe-area-inset-bottom,0px));position:fixed;z-index:1000;inset:0;display:grid;place-items:center;padding:var(--dialog-inset-top) max(18px,env(safe-area-inset-right,0px),var(--safe-area-inset-right,0px)) var(--dialog-inset-bottom) max(18px,env(safe-area-inset-left,0px),var(--safe-area-inset-left,0px));overflow:auto;background:rgba(0,0,0,.58);overscroll-behavior:contain}.backdrop.top{z-index:1200}@supports(height:100dvh){.backdrop{height:100dvh;bottom:auto}.dialog{max-height:calc(100dvh - var(--dialog-inset-top,18px) - var(--dialog-inset-bottom,18px))}}.dialog{position:relative;width:min(620px,100%);min-width:0;max-height:calc(100vh - var(--dialog-inset-top,18px) - var(--dialog-inset-bottom,18px));overscroll-behavior:contain;overflow:auto;padding:18px;border-radius:14px;color:var(--primary-text-color);background:var(--card-background-color);box-shadow:0 12px 40px rgba(0,0,0,.45)}.dialog header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.dialog h2{margin:0 0 12px;font-size:23px}.dialog-heading{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;margin-bottom:12px}.dialog-heading h2{margin:0}.unsaved-indicator{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:14px;font-size:12px;color:var(--warning-color,#ff9800);background:color-mix(in srgb,var(--warning-color,#ff9800) 14%,transparent)}.unsaved-indicator ha-icon{--mdc-icon-size:16px}.dialog header p{margin:-12px 0 14px;color:var(--secondary-text-color)}.dialog header>button{padding:3px}.dialog header>button ha-icon{--mdc-icon-size:30px}.dialog>label{display:grid;gap:5px;margin:10px 0;color:var(--secondary-text-color)}.due-editor-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.7fr) auto;align-items:stretch;gap:6px}.due-editor-field{min-width:0;min-inline-size:0;max-width:100%;overflow:hidden}.due-editor-field>input{appearance:none;-webkit-appearance:none;display:block;box-sizing:border-box;width:100%;inline-size:100%;min-width:0;min-inline-size:0;max-width:100%;max-inline-size:100%;height:38px;min-height:38px}.due-editor-field>input::-webkit-date-and-time-value{min-width:0;min-inline-size:0;text-align:start}.due-editor-actions{display:flex;gap:6px}.due-editor-actions .icon-button{width:38px;flex:0 0 38px}.due-editor-row .icon-button{display:grid;place-items:center;min-height:38px;padding:0;border:1px solid var(--divider-color);border-radius:7px;background:var(--secondary-background-color)}.due-editor-row .icon-button ha-icon{--mdc-icon-size:23px}.due-editor-row .icon-button.pressed{filter:brightness(.7)}.fields{display:grid;grid-template-columns:minmax(90px,1fr) minmax(120px,1fr);gap:10px}.fields label{display:grid;gap:7px;color:var(--secondary-text-color)}.recurrence{grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}.recurrence>label{min-width:0;grid-template-rows:auto 38px}.recurrence input,.recurrence select{min-width:0;height:38px}.category-picker{position:relative}.category-options{position:relative;z-index:5;margin-top:4px;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:9px;background:var(--card-background-color);box-shadow:0 8px 24px rgba(0,0,0,.25)}.category-options button{display:flex;align-items:center;gap:10px;width:100%;padding:9px 12px;text-align:left}.category-options button:hover{background:var(--secondary-background-color)}.category-options button>span:last-child{display:flex;flex-direction:column}.category-options small{color:var(--secondary-text-color)}.category-option-icon{display:grid;place-items:center;width:29px;height:29px;border-radius:50%;color:var(--category-color,var(--primary-color));background:color-mix(in srgb,var(--category-color,var(--primary-color)) 20%,transparent)}.template-source-summary{display:grid;gap:8px;margin-top:16px;padding:12px 14px;border-left:4px solid var(--primary-color);border-radius:8px;background:color-mix(in srgb,var(--primary-color) 10%,var(--secondary-background-color))}.template-source-summary>strong{font-size:15px}.template-source-summary dl{display:grid;gap:6px;margin:0}.template-source-summary dl>div{display:grid;grid-template-columns:110px minmax(0,1fr);gap:10px}.template-source-summary dt{color:var(--secondary-text-color)}.template-source-summary dd{min-width:0;margin:0;overflow-wrap:anywhere}.template-source-summary p{margin:2px 0 0;color:var(--secondary-text-color);font-size:13px;line-height:1.45}.edit-shortcuts{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 14px;position:static}.edit-shortcut{display:grid;place-items:center;width:44px;height:44px;min-width:44px;padding:0;border:1px solid var(--divider-color);border-radius:10px;color:var(--primary-color);background:var(--secondary-background-color);touch-action:manipulation}.edit-shortcut ha-icon{--mdc-icon-size:24px}.edit-shortcut:disabled{opacity:.45;cursor:default}.dialog footer{display:flex;flex-wrap:wrap;gap:9px;margin-top:16px}.dialog footer button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:43px;padding:0 16px;border:1px solid var(--divider-color);border-radius:22px}.dialog footer .primary{border-color:var(--primary-color)}.danger{color:var(--error-color)!important;border-color:var(--error-color)!important}.danger.filled{color:#fff!important;background:var(--error-color)}.actions{display:grid;gap:7px}.action{display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:center;gap:10px;min-height:48px;padding:8px 12px;border:1px solid var(--divider-color);border-radius:9px;background:var(--secondary-background-color)}.action input{width:20px;height:20px;min-height:0;padding:0;accent-color:var(--primary-color)}.action.disabled{opacity:.4}.remember{display:flex!important;grid-template-columns:auto 1fr!important;align-items:center;gap:9px!important}.remember input{width:20px;min-height:20px}.confirmation{text-align:center;width:min(480px,100%)}.confirmation footer{justify-content:center}.confirm-icon{--mdc-icon-size:48px;color:var(--error-color)}.share-icon{color:var(--primary-color)}.share-targets{display:flex;flex-direction:column;gap:7px;margin:10px 0;text-align:left}.share-targets label{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;background:var(--secondary-background-color);cursor:pointer}.share-targets input{width:20px;height:20px;accent-color:var(--primary-color)}@container(max-width:600px){.view-panel.chips-position-auto .todo-card-layout,.chips-position-right .todo-card-layout,:host([data-expanded-view]) .chips-position-auto .todo-card-layout{display:block}.view-panel.chips-position-auto .todo-chips,.chips-position-right .todo-chips,:host([data-expanded-view]) .chips-position-auto .todo-chips{margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color);border-left:0}ha-card{padding:10px}.list-collapsed .title{margin:0}.option-row button{display:grid;place-items:center;flex:0 0 38px;width:38px;height:38px;min-height:38px;padding:0;gap:0;border-radius:9px}.option-row button>span{display:none}.title h2{font-size:21px;font-weight:400}.title-actions-wide{display:none}.compact-header-actions{display:block}.compact-actions-toggle{width:38px;padding:0}.input-row{grid-template-columns:1fr}.input-row .primary{height:42px;min-height:42px}.dialog{padding:14px}}@media(max-width:480px){.due-editor-row{grid-template-columns:minmax(0,1fr)}.due-editor-actions{grid-column:1/-1;justify-self:end}}@media(max-width:600px){ha-card,.list-collapsed{padding:10px}.title{height:54px;min-height:54px;margin:0 0 4px}.list-collapsed .title{margin:0}}@container(max-width:420px){.due{gap:6px}.due-date,.last-checked{font-size:11px}}${this._chipStyles()}`;
   }
   _labelStyles() { return `.dismissible-message{align-items:center}.dismissible-message>.message-copy{flex:1;min-width:0;overflow-wrap:anywhere}.dismissible-message>.message-close{display:grid;place-items:center;flex:0 0 auto;width:34px;height:34px;margin-left:auto;padding:0;border:0;border-radius:50%;color:inherit;background:transparent}.message-close ha-icon{--mdc-icon-size:20px;color:inherit}.message-close:hover,.message-close:focus-visible{outline:0;background:color-mix(in srgb,currentColor 12%,transparent)}.picker-input-row{position:relative}.picker-input-row>input{width:100%;padding-right:86px!important}.picker-input-row .selection-open{position:absolute;z-index:4;right:4px;top:50%;display:grid;place-items:center;width:34px;height:34px;min-width:34px;min-height:34px;margin:0;padding:0;border:0;border-radius:50%;transform:translateY(-50%);color:var(--primary-color);background:transparent}.selection-open ha-icon{--mdc-icon-size:21px}.selection-open:hover,.selection-open:focus-visible{outline:0;background:color-mix(in srgb,var(--primary-color) 16%,transparent)}.selection-open:disabled,.picker-list-trigger:disabled{opacity:.45;cursor:default}.has-selection-popup>.picker-list-trigger{right:44px}.selection-backdrop{z-index:1100}.selection-popup{width:min(620px,100%);display:flex;flex-direction:column;gap:14px}.selection-popup header,.selection-popup footer{flex:0 0 auto;margin:0}.selection-popup>input{flex:0 0 auto}.selection-chip-grid{display:flex;flex-wrap:wrap;align-content:flex-start;gap:9px;min-height:0;max-height:55vh;overflow:auto;padding:3px}.selection-chip{display:inline-flex;align-items:center;gap:7px;max-width:100%;min-height:42px;padding:7px 12px;border:1px solid color-mix(in srgb,var(--selection-color,var(--primary-color)) 64%,var(--divider-color));border-radius:23px;background:color-mix(in srgb,var(--selection-color,var(--primary-color)) 16%,var(--card-background-color));color:var(--primary-text-color)}.selection-chip span{overflow-wrap:anywhere}.selection-chip>ha-icon:not(.selection-check){flex:0 0 auto;--mdc-icon-size:20px;box-sizing:content-box;padding:4px;border-radius:50%;color:var(--selection-ink,#fff);background:var(--selection-color,var(--primary-color))}.selection-chip.selected{border:2px solid var(--selection-color,var(--primary-color));padding:6px 11px;background:color-mix(in srgb,var(--selection-color,var(--primary-color)) 27%,var(--card-background-color))}.selection-chip .selection-check{color:var(--primary-text-color);--mdc-icon-size:18px}.selection-chip:hover,.selection-chip:focus-visible{outline:2px solid var(--primary-color);outline-offset:1px}.picker-trigger-host{position:relative}.picker-trigger-host input{padding-right:44px!important}.picker-list-trigger{position:absolute!important;z-index:4;right:4px;top:50%;display:grid!important;place-items:center;width:34px!important;height:34px!important;min-width:34px!important;min-height:34px!important;padding:0!important;transform:translateY(-50%);border:0!important;border-radius:50%!important;color:var(--primary-color)!important;background:transparent!important;cursor:pointer}.picker-list-trigger:hover,.picker-list-trigger:focus-visible,.picker-list-trigger.active{outline:0;background:color-mix(in srgb,var(--primary-color) 16%,transparent)!important}.picker-list-trigger ha-icon{--mdc-icon-size:21px}.picker-current{box-shadow:inset 3px 0 0 var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))!important}.item-labels{display:flex;width:100%;flex-wrap:wrap;gap:4px;margin-top:2px}.item-label{display:inline-flex;align-items:center;gap:3px;padding:2px 6px;line-height:1;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 55%,var(--divider-color));border-radius:14px;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 20%,transparent);font-size:var(--ha-list-manager-tertiary-font-size)}.item-label ha-icon{--mdc-icon-size:13px;color:var(--label-color,var(--primary-color))}.label-selector{display:grid;gap:9px;margin:16px 0 0;padding:0;border:0;border-radius:0;color:var(--secondary-text-color);min-inline-size:0}.label-selector legend{padding:0}.selected-labels{display:flex;flex-wrap:wrap;gap:7px}.selected-label{display:inline-flex;align-items:center;gap:5px;min-height:34px;padding:3px 9px;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 58%,var(--divider-color));border-radius:18px;background:color-mix(in srgb,var(--label-color,var(--primary-color)) 22%,transparent)}.selected-label ha-icon{--mdc-icon-size:17px;color:var(--label-color,var(--primary-color))}.selected-label .remove-label{color:var(--secondary-text-color)}.label-search{position:relative;display:grid;grid-template-columns:28px minmax(0,1fr);align-items:center}.label-search>ha-icon{grid-column:1;grid-row:1;position:relative;z-index:1;margin-left:10px;pointer-events:none}.label-search>input{grid-column:1/-1;grid-row:1;padding-left:42px}.label-options{grid-column:1/-1;display:grid;max-height:230px;overflow:auto;margin-top:4px;border:1px solid var(--divider-color);border-radius:9px;background:var(--card-background-color)}.label-options button{display:flex;align-items:center;gap:10px;width:100%;padding:9px 12px;text-align:left}.label-options button>span:last-child{display:flex;min-width:0;flex-direction:column;gap:2px}.label-options button small{color:var(--secondary-text-color)}.label-options button:hover{background:var(--secondary-background-color)}.label-option-icon{display:grid;place-items:center;width:29px;height:29px;border-radius:50%;color:var(--label-color,var(--primary-color));background:color-mix(in srgb,var(--label-color,var(--primary-color)) 20%,transparent)}.label-empty{margin:0;padding:12px;color:var(--secondary-text-color)}.task-input>input.has-chip-trigger{padding-right:78px!important}.clear-input.with-chip-trigger{right:39px}.chip-popup-trigger{position:absolute;z-index:3;right:5px;top:5px;display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:50%;color:var(--primary-color);background:transparent}.chip-popup-trigger:hover{color:var(--primary-text-color);background:color-mix(in srgb,var(--primary-text-color) 10%,transparent)}.chip-popup-trigger ha-icon{--mdc-icon-size:21px}.chips-empty{display:block;padding:7px 2px;color:var(--secondary-text-color);font-size:13px}.todo-chip-groups{display:grid!important;gap:7px;width:100%}.todo-chip-group,.todo-chip-category-expanded{min-width:0;overflow:hidden;border:1px solid var(--divider-color);border-radius:9px}.todo-chip-category-head,.todo-chip-category-selector{display:grid;grid-template-columns:22px minmax(0,1fr) auto 20px;align-items:center;gap:7px;width:100%;min-height:40px;padding:6px 8px;border:0;border-radius:0;color:var(--primary-text-color);background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 15%,var(--card-background-color));text-align:left;cursor:pointer}.todo-chip-category-head:hover{border:0;background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 23%,var(--card-background-color))}.todo-chip-category-head>ha-icon:first-child,.todo-chip-category-selector>ha-icon:first-child{color:var(--category-chip-color,var(--primary-color))}.todo-chip-category-head strong,.todo-chip-category-selector strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.todo-chip-category-head>span,.todo-chip-category-selector>span{display:grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border-radius:11px;background:color-mix(in srgb,var(--primary-text-color) 8%,transparent);font-size:12px}.todo-chip-category-items,.todo-chip-category-expanded>div{display:flex;flex-wrap:wrap;gap:7px;padding:8px;border-top:1px solid var(--divider-color)}.todo-chip-flow{display:flex;flex-wrap:wrap;gap:7px}.todo-chip-flow>.todo-chip-category-expanded{flex:0 0 100%;width:100%}.todo-chip-category-selector{width:auto;border:1px solid color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 52%,var(--divider-color));border-radius:9px}.todo-chip-category-selector:hover,.todo-chip-category-selector.active{border-color:var(--category-chip-color,var(--primary-color));background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 27%,var(--card-background-color))}.layout-compact .todo-chip-category-selector{grid-template-columns:20px minmax(0,auto);min-height:34px;border-radius:18px}.todo-chip-dialog-grid{display:flex;flex-wrap:wrap;gap:7px;margin-top:14px}.chip-action-dialog{width:min(520px,100%)}.chip-menu-actions{display:grid;gap:8px;margin-top:16px}.chip-menu-actions button{display:grid;grid-template-columns:30px minmax(0,1fr);align-items:center;gap:10px;width:100%;padding:11px 13px;border:1px solid var(--divider-color);border-radius:10px;background:var(--secondary-background-color);text-align:left}.chip-menu-actions span{display:flex;flex-direction:column;gap:2px}.chip-menu-actions small{color:var(--secondary-text-color)}`; }
   _lock() {
@@ -1629,6 +1829,7 @@ class HaListManagerTodoCard extends HTMLElement {
     }
   }
   _render() {
+    globalThis.HaListManagerItemSort.cancel(this);
     if (!this._hass || this._nativeTranslationState?.ready === false) return;
     if (!this.shadowRoot) return;
     if (this._selectionPopup && (this._selectionPopup.parent !== this._dialog || this._selectionPopup.listId !== this._listId())) this._selectionPopup = null;
@@ -1679,7 +1880,7 @@ class HaListManagerTodoCard extends HTMLElement {
     const dividerAfterSpacing = this._config.item_divider_after_spacing;
     const appearanceStyle = `--ha-list-manager-item-font-size:${itemFontSize}px;--ha-list-manager-secondary-font-size:${Math.max(10, itemFontSize - 2)}px;--ha-list-manager-tertiary-font-size:${Math.max(9, itemFontSize - 3)}px;--ha-list-manager-category-font-size:${categoryFontSize.toFixed(2)}px;--ha-list-manager-category-secondary-font-size:${categorySecondaryFontSize.toFixed(2)}px;--ha-list-manager-category-icon-size:${categoryIconSize.toFixed(2)}px;--ha-list-manager-category-large-icon-size:${categoryLargeIconSize.toFixed(2)}px;--ha-list-manager-item-divider-before-spacing:${dividerBeforeSpacing}px;--ha-list-manager-item-divider-after-spacing:${dividerAfterSpacing}px`;
     const dividerClass = this._config.show_item_dividers ? "item-dividers" : "";
-    const markup = `<style>${this._styles()}${this._labelStyles()}${globalThis.HaListManagerDialogSections.styles()}</style><ha-card class="view-${view} chips-position-${esc(this._config.chips_position || "auto")} ${dividerClass} ${collapsed ? "list-collapsed" : ""}" style="${appearanceStyle}">${title}${cardBody}${this._editorHtml()}${this._actionHtml()}${this._templateDialogHtml()}${this._confirmationHtml()}${this._chipDialogHtml()}${this._chipMenuHtml()}<div data-selection-popup-host>${this._selectionPopupHtml()}</div></ha-card>`;
+    const markup = `<style>${this._styles()}${this._labelFilterStyles()}${this._filterHostStyles()}${this._labelStyles()}${globalThis.HaListManagerDialogSections.styles()}</style><ha-card class="view-${view} chips-position-${esc(this._config.chips_position || "auto")} ${dividerClass} ${collapsed ? "list-collapsed" : ""}" style="${appearanceStyle}">${title}${cardBody}${this._editorHtml()}${this._actionHtml()}${this._templateDialogHtml()}${this._confirmationHtml()}${this._chipDialogHtml()}${this._chipMenuHtml()}${this._renderLabelFilterDialog()}<div data-selection-popup-host>${this._selectionPopupHtml()}</div></ha-card>`;
     this._clearRenderListeners();
     const template = document.createElement("template");
     template.innerHTML = markup;
@@ -1733,6 +1934,7 @@ class HaListManagerTodoCard extends HTMLElement {
     this._renderListeners.push({ target, type, listener, options });
   }
   _clearRenderListeners(subtree = null) {
+    if (!subtree || subtree.querySelector?.("[data-label-filter-preset]")) { clearTimeout(this._filterPressTimer); this._filterPressTimer = null; }
     const retained = [];
     for (const entry of this._renderListeners) {
       if (subtree && !subtree.contains(entry.target)) retained.push(entry);
@@ -1803,17 +2005,18 @@ class HaListManagerTodoCard extends HTMLElement {
     });
   }
 
-  _configureCategory() { const input = this.shadowRoot.querySelector("[data-d-category]"), menu = this.shadowRoot.querySelector("[data-category-options]"); if (!input || !menu || !this._dialog) return; const filter = () => { const query = input.value.trim().toLocaleLowerCase(); menu.querySelectorAll("[data-category-option]").forEach((button) => { const category = this._categories.find((entry) => entry.id === button.dataset.categoryOption); const name = category?.name || haListManagerTodoCardText("ui.general", {}, this._hass); const hide = Boolean(query && !name.toLocaleLowerCase().includes(query)); button.hidden = hide; button.style.display = hide ? "none" : ""; }); menu.hidden = false; }; this._listen(input, "focus", filter); this._listen(input, "input", (event) => { this._dialog.category_id = null; this._dialog.category_name = event.target.value; filter(); }); this._listen(input, "blur", () => setTimeout(() => { menu.hidden = true; }, 120)); menu.querySelectorAll("[data-category-option]").forEach((button) => this._listen(button, "mousedown", (event) => { event.preventDefault(); const category = this._categories.find((entry) => entry.id === button.dataset.categoryOption); this._dialog.category_id = category?.id || null; this._dialog.category_name = category?.name || ""; this._render(); })); }
+  _configureCategory() { const input = this.shadowRoot.querySelector("[data-d-category]"), menu = this.shadowRoot.querySelector("[data-category-options]"); if (!input || !menu || !this._dialog) return; const filter = () => { const query = input.value.trim().toLocaleLowerCase(); menu.querySelectorAll("[data-category-option]").forEach((button) => { const category = this._selectionOptions("categories").find((entry) => !entry.uncategorized && entry.id === button.dataset.categoryOption); const name = category?.name || haListManagerTodoCardText("ui.general", {}, this._hass); const hide = Boolean(query && !name.toLocaleLowerCase().includes(query)); button.hidden = hide; button.style.display = hide ? "none" : ""; }); menu.hidden = false; }; this._listen(input, "focus", filter); this._listen(input, "input", (event) => { this._dialog.category_id = null; this._dialog.category_name = event.target.value; filter(); }); this._listen(input, "blur", () => setTimeout(() => { menu.hidden = true; }, 120)); menu.querySelectorAll("[data-category-option]").forEach((button) => this._listen(button, "mousedown", (event) => { event.preventDefault(); const category = this._selectionOptions("categories").find((entry) => !entry.uncategorized && entry.id === button.dataset.categoryOption); this._dialog.category_id = category && !category.dynamic ? category.id : null; this._dialog.category_name = category?.name || ""; this._render(); })); }
   _configureLabels() {
     const input = this.shadowRoot.querySelector("[data-label-input]"), menu = this.shadowRoot.querySelector("[data-label-options]"), draft = this._dialog;
     if (!input || !menu || !draft) return;
     const available = () => { const query = input.value.trim().toLocaleLowerCase(); return this._labels.filter((label) => !draft.label_ids.includes(label.id) && label.name.toLocaleLowerCase().includes(query)).sort((a, b) => a.name.localeCompare(b.name, haListManagerTodoCardTextLocale(this._hass), { sensitivity: "base" })); };
     const choose = (id) => { if (!id || draft.label_ids.includes(id)) return; draft.label_ids = [...draft.label_ids, id]; this._render(); };
-    const renderMenu = () => { const labels = available(); this._clearRenderListeners(menu); menu.innerHTML = labels.length ? labels.map((label) => `<button type="button" data-label-option="${esc(label.id)}"><span class="label-option-icon" style="${label.color ? `--label-color:${esc(label.color)}` : ""}"><ha-icon icon="${esc(label.icon || "mdi:label-outline")}"></ha-icon></span><span><strong>${esc(label.name)}</strong><small>${esc(label.scope === "global" ? haListManagerTodoCardText("ui.global", {}, this._hass) : label.scope === "list" ? haListManagerTodoCardText("ui.this_list", {}, this._hass) : haListManagerTodoCardText("ui.todo", {}, this._hass))}</small></span></button>`).join("") : `<p class="label-empty">${haListManagerTodoCardText("labels.no_matches", {}, this._hass)}</p>`; menu.hidden = false; menu.querySelectorAll("[data-label-option]").forEach((button) => this._listen(button, "mousedown", (event) => { event.preventDefault(); choose(button.dataset.labelOption); })); };
+    const renderMenu = () => { const labels = available(); this._clearRenderListeners(menu); menu.innerHTML = labels.length ? labels.map((label) => `<button type="button" data-label-option="${esc(label.id)}"><span class="label-option-icon" style="${label.color ? `--label-color:${esc(label.color)}` : ""}"><ha-icon icon="${esc(label.icon || "mdi:label-outline")}"></ha-icon></span><span><strong>${esc(label.name)}${globalThis.HaListManagerDialogSections.labelMarker(label, haListManagerTodoCardText("labels.filter_label", {}, this._hass))}</strong><small>${esc(label.scope === "global" ? haListManagerTodoCardText("ui.global", {}, this._hass) : label.scope === "list" ? haListManagerTodoCardText("ui.this_list", {}, this._hass) : haListManagerTodoCardText("ui.todo", {}, this._hass))}${label.hide_in_items ? ` – ${haListManagerTodoCardText("labels.filter_label", {}, this._hass)}` : ""}</small></span></button>`).join("") : `<p class="label-empty">${haListManagerTodoCardText("labels.no_matches", {}, this._hass)}</p>`; menu.hidden = false; menu.querySelectorAll("[data-label-option]").forEach((button) => this._listen(button, "mousedown", (event) => { event.preventDefault(); choose(button.dataset.labelOption); })); };
     this._listen(input, "focus", renderMenu); this._listen(input, "input", renderMenu); this._listen(input, "keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); choose(available()[0]?.id); } }); this._listen(input, "blur", () => setTimeout(() => { menu.hidden = true; }, 120));
     this._bindSelectedLabelRemovals(this.shadowRoot);
   }
   _bindContent(root = this.shadowRoot, bindCategories = true) {
+    globalThis.HaListManagerItemSort.bind(this, root);
     if (bindCategories) root.querySelectorAll("[data-category]").forEach((button) => this._listen(button, "click", () => this._toggleCategory(button.dataset.category, button)));
     root.querySelectorAll("[data-edit]").forEach((button) => this._listen(button, "click", () => { const item = this._items.find((entry) => entry.id === button.dataset.edit); if (item) this._openEditor(item, "", button.closest("[data-item-id]")); }));
     root.querySelectorAll("[data-item-action]").forEach((button) => {
@@ -1840,12 +2043,7 @@ class HaListManagerTodoCard extends HTMLElement {
       ["pointerup", "pointercancel", "pointerleave"].forEach((type) => this._listen(button, type, cancel));
       this._listen(button, "contextmenu", (event) => event.preventDefault());
     });
-    if (this._config.sort_mode === "manual") root.querySelectorAll("[draggable=true]").forEach((row) => {
-      this._listen(row, "dragstart", (event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", row.dataset.itemId); row.classList.add("dragging"); });
-      this._listen(row, "dragend", () => row.classList.remove("dragging"));
-      this._listen(row, "dragover", (event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; });
-      this._listen(row, "drop", (event) => { event.preventDefault(); this._moveItem(event.dataTransfer.getData("text/plain"), row.dataset.itemId); });
-    });
+
   }
   _refreshFilteredContent() {
     if (this._config.allow_filter) {
@@ -1856,7 +2054,7 @@ class HaListManagerTodoCard extends HTMLElement {
     }
     if (this._config.filter_chips !== false) {
       const chips = this.shadowRoot.querySelector(".todo-chips");
-      if (chips) { this._clearRenderListeners(chips); chips.outerHTML = this._chipsHtml(); this._bindVisibleTemplateActions(this.shadowRoot.querySelector(".todo-chips")); }
+      if (chips) { this._clearRenderListeners(chips); chips.outerHTML = this._chipsHtml(); const nextChips = this.shadowRoot.querySelector(".todo-chips"); globalThis.HaListManagerDialogSections.bindQuick(this); this._bindVisibleTemplateActions(nextChips); this._bindLabelFilterControls(nextChips); }
     }
   }
   _clearInput() {
@@ -1894,11 +2092,13 @@ class HaListManagerTodoCard extends HTMLElement {
     root.querySelectorAll("[data-todo-chip-category]").forEach((button) => this._listen(button, "click", () => this._toggleChipCategory(button.dataset.todoChipCategory, button.dataset.dialogCategory === "1")));
   }
   _bind() {
+    globalThis.HaListManagerDialogSections.bindQuick(this);
     const root = this.shadowRoot;
+    this._listen(root.querySelector("[data-scan-todo-qr]"), "click", () => globalThis.HaListManagerTodoQr.for(this).openCamera());
     globalThis.HaListManagerDialogSections.bind(this, root);
     root.querySelectorAll("[data-dismiss-message]").forEach((button) => { this._listen(button, "pointerdown", (event) => event.preventDefault()); this._listen(button, "click", (event) => { event.preventDefault(); event.stopPropagation(); this._dismissMessage(button.dataset.dismissMessage, button); }); });
     root.querySelectorAll("[data-open-selection]").forEach((button) => { this._listen(button, "pointerdown", (event) => { event.preventDefault(); event.stopPropagation(); }); this._listen(button, "click", (event) => { event.preventDefault(); event.stopPropagation(); this._openSelectionPopup(button.dataset.openSelection, button); }); });
-    this._bindSelectionPopup(root.querySelector("[data-selection-popup-host]") || root); const input = root.querySelector("[data-new-task]"); this._listen(input, "input", (event) => { this._input = event.target.value; const clear = root.querySelector("[data-clear-input]"); if (clear) clear.hidden = !this._input; if (this._config.allow_filter || this._config.filter_chips !== false) this._refreshFilteredContent(); }); this._listen(input, "keydown", (event) => { if (event.key === "Enter" && this._input.trim()) this._openEditor(null, this._input.trim()); }); this._listen(root.querySelector("[data-clear-input]"), "click", () => this._clearInput()); this._listen(root.querySelector("[data-add-task]"), "click", () => { if (this._input.trim()) this._openEditor(null, this._input.trim()); });
+    this._bindSelectionPopup(root.querySelector("[data-selection-popup-host]") || root); const input = root.querySelector("[data-new-task]"); this._listen(input, "input", (event) => { this._input = event.target.value; const clear = root.querySelector("[data-clear-input]"); if (clear) clear.hidden = !this._input; if (this._config.allow_filter || this._config.filter_chips !== false) this._refreshFilteredContent(); }); this._listen(input, "keydown", (event) => { globalThis.HaListManagerDialogSections.handleEnter(this, event, () => { if (this._input.trim() && !this._dialog) { this._openEditor(null, this._input.trim()); } }); }); this._listen(root.querySelector("[data-clear-input]"), "click", () => this._clearInput()); this._listen(root.querySelector("[data-add-task]"), "click", () => { if (this._input.trim()) this._openEditor(null, this._input.trim()); });
     this._listen(root.querySelector("[data-toggle-header-menu]"), "click", () => { this._headerMenuOpen = !this._headerMenuOpen; this._render(); });
     root.querySelectorAll("[data-send-list]").forEach((button) => this._listen(button, "click", () => { this._headerMenuOpen = false; this._requestShare(); }));
     root.querySelectorAll("[data-export-pdf]").forEach((button) => this._listen(button, "click", () => { this._headerMenuOpen = false; this._exportPdf(); }));
@@ -1913,12 +2113,13 @@ class HaListManagerTodoCard extends HTMLElement {
     this._listen(root.querySelector("[data-toggle-important-template]"), "click", () => this._toggleImportantChip(this._chipMenu?.chip));
     this._listen(root.querySelector("[data-toggle-list]"), "click", () => { if (!this._expandedView) this._toggleList(); });
     this._bindContent(root);
-    this._listen(root.querySelector("[data-open-filter]"), "click", () => this._openFilterPortal()); this._listen(root.querySelector("[data-clear-completed]"), "click", () => { this._confirmation = { type: "clear" }; this._lock(); this._render(); });
+    this._listen(root.querySelector("[data-clear-completed]"), "click", () => { this._confirmation = { type: "clear" }; this._lock(); this._render(); });
     this._listen(root.querySelector("[data-toggle-categories]"), "click", () => this._toggleAllCategories());
     this._listen(root.querySelector("[data-toggle-grouping]"), "click", () => this._toggleGrouping());
+    this._listen(root.querySelector("[data-d-paused]"), "change", (event) => { this._dialog.monitoring_paused = event.target.checked; this._updateDialogDirtyState(); });
     root.querySelectorAll("[data-close]").forEach((button) => this._listen(button, "click", () => this._closeDialogs())); this._listen(root.querySelector("[data-d-name]"), "input", (event) => { this._dialog.name = event.target.value; }); this._listen(root.querySelector("[data-d-description]"), "input", (event) => { this._dialog.description = event.target.value; }); this._listen(root.querySelector("[data-d-date]"), "input", (event) => { this._dialog.due_date = event.target.value; const time = root.querySelector("[data-d-time]"); if (time) time.disabled = !event.target.value; }); this._listen(root.querySelector("[data-d-time]"), "input", (event) => { this._dialog.due_time = event.target.value; }); this._listen(root.querySelector("[data-d-interval]"), "input", (event) => { this._dialog.interval_value = event.target.value; }); this._listen(root.querySelector("[data-d-unit]"), "change", (event) => { this._dialog.interval_unit = event.target.value; }); this._listen(root.querySelector("[data-copy-due]"), "click", (event) => this._copyDueSettings(event.currentTarget)); this._listen(root.querySelector("[data-paste-due]"), "click", () => this._pasteDueSettings()); this._listen(root.querySelector("[data-save]"), "click", () => this._saveEditor()); this._listen(root.querySelector("[data-request-delete]"), "click", () => { this._confirmation = { type: "delete", item: this._dialog.item }; this._render(); });
     root.querySelectorAll("[data-save-item-template]").forEach((button) => this._listen(button, "click", () => this._openEditorTemplate(button)));
-    this._listen(root.querySelector("[data-run-action]"), "click", () => { const chosen = root.querySelector('input[name="todo-action"]:checked')?.value; if (chosen) this._execute(this._actionDialog.item, chosen); }); root.querySelectorAll('input[name="todo-action"]').forEach((radio) => this._listen(radio, "change", () => { this._actionDialog.action = radio.value; }));
+    this._listen(root.querySelector("[data-run-action]"), "click", () => globalThis.HaListManagerDialogSections.runAction(this, () => this._runTaskAction())); root.querySelectorAll('input[name="todo-action"]').forEach((radio) => this._listen(radio, "change", () => { this._actionDialog.action = radio.value; }));
     this._listen(root.querySelector("[data-template-name]"), "input", (event) => { this._templateDialog.name = event.target.value; });
     this._listen(root.querySelector("[data-template-item-name]"), "input", (event) => { this._templateDialog.item_name = event.target.value; const save = root.querySelector("[data-save-template]"); if (save) save.disabled = !event.target.value.trim() || this._busy; });
     this._listen(root.querySelector("[data-template-color]"), "input", (event) => { this._templateDialog.color = event.target.value; });
@@ -1931,6 +2132,8 @@ class HaListManagerTodoCard extends HTMLElement {
     root.querySelectorAll("[data-share-profile]").forEach((checkbox) => this._listen(checkbox, "change", () => { const selected = new Set(this._confirmation?.selectedIds || []); if (checkbox.checked) selected.add(checkbox.dataset.shareProfile); else selected.delete(checkbox.dataset.shareProfile); this._confirmation.selectedIds = [...selected]; const send = root.querySelector("[data-confirm-share]"); if (send) send.disabled = selected.size === 0; }));
     this._listen(root, "input", () => this._updateDialogDirtyState());
     this._listen(root, "change", () => this._updateDialogDirtyState());
+    this._bindFilterMenu(root);
+    this._bindLabelFilter(root);
     this._bindDiscardConfirmation();
     this._configureCategory(); this._configureLabels(); this._installPickerListTriggers();
   }
@@ -1943,6 +2146,8 @@ class HaListManagerTodoCardEditor extends HTMLElement {
   _render() {
     if (!this._hass || this._nativeTranslationState?.ready === false) return; if (!this._config) return; if (!this._form) { this._form = document.createElement("ha-form"); this._form.addEventListener("value-changed", (event) => { this._config = { ...this._config, ...event.detail.value }; this.dispatchEvent(new CustomEvent("config-changed", { bubbles: true, composed: true, detail: { config: this._config } })); }); this.shadowRoot.append(this._form); } const definition = HaListManagerTodoCard.getConfigForm(this._hass); this._form.hass = this._hass; this._form.data = this._config; this._form.schema = definition.schema; this._form.computeLabel = definition.computeLabel; this._form.computeHelper = definition.computeHelper; }
 }
+
+globalThis.HaListManagerFilters.install(HaListManagerTodoCard.prototype);
 
 if (!customElements.get("ha-list-manager-todo-card-editor")) customElements.define("ha-list-manager-todo-card-editor", HaListManagerTodoCardEditor);
 if (!customElements.get("ha-list-manager-todo-card")) customElements.define("ha-list-manager-todo-card", HaListManagerTodoCard);

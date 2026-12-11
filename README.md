@@ -19,6 +19,21 @@ The interface and complete wiki are available in English and German.
 
 ![Compact dashboard cards for inventory, shopping and tasks](docs/images/en/overview-desktop.jpg)
 
+## Supported scanners
+
+Under **HA List Manager → Scanners**, choose Eyoyo, a configurable MQTT topic,
+a **Home Assistant entity**, or **USB 2 MQTT Scanner**. Entity scanners read the
+barcode from the entity state or a named attribute, with an optional scan-ID
+attribute. A new ID allows the same barcode to be scanned again; repeated IDs
+are ignored even after a Home Assistant restart. Existing values at activation
+or startup do not add items.
+
+[USB 2 MQTT Scanner](https://github.com/Nisbo/usb-scanner-mqtt) connects USB
+keyboard scanners to MQTT and Home Assistant Discovery. Select its automatically
+detected **Last scan** entity; no topic or JSON mapping is needed. Register a
+physical scanner through only one source. Processing runs centrally without an
+open card; existing list and action assignments still apply.
+
 ## Three kinds of lists
 
 ### Shopping lists
@@ -50,6 +65,32 @@ The interface and complete wiki are available in English and German.
 
 ![Inventory and shopping list in the mobile card layout](docs/images/en/overview-tablet.jpg)
 
+
+### QR actions for existing tasks
+
+For an existing To-do task, open **Choose action → Create QR code …**. Choose
+next due date from now, next due date from the previous date, mark as completed,
+or only set Last checked to now. Copy the image, download a PNG, or print it with
+the task name and action. Renaming the task does not invalidate its code.
+
+**Scan task QR** in the toolbar opens the camera. Confirmation is shown before
+applying an action; the card editor offers an optional direct mode. Registered
+scanners apply actions centrally, independently of their scanner target. Paused
+monitoring stays paused. Repeated readings are suppressed across devices for
+three seconds; retries of the same request remain ignored after a HA restart.
+A later intentional new scan remains possible.
+
+### Custom product data source
+
+Under **Backend → Settings → Product data source**, choose Open Food Facts
+(the default) or a custom **Open Food Facts v3 compatible** server, such as
+[OFF Proxy Server](https://github.com/Nisbo/off-proxy-server). Enter its base URL
+and optionally an API key. An empty key sends no authorization header.
+Local products are checked first; the source is shared by cards and scanners.
+The two optional Open Food Facts fallbacks for missing products and server errors are
+disabled by default. Connection testing uses only the selected source and
+does not save products. Original image URLs are retained.
+
 ## Alexa shopping
 
 Say “Alexa, add cucumbers to the shopping list” and have the entry arrive in
@@ -79,6 +120,63 @@ Enable dishes and Tandoor separately for each local shopping list. Adding
 ingredients updates the shopping list without booking any inventory stock.
 
 [Guide to dishes and recipes](https://github.com/Nisbo/ha-list-manager/wiki/Chips-Dishes-and-Recipes)
+
+## Your Tandoor cookbook as a dashboard card
+
+![Tandoor cookbook and recipe overview](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tandoor-overview.png)
+
+Choose **Tandoor** in the dashboard card picker. Browse
+cookbooks, search recipes, adjust servings and read ingredients and preparation
+side by side on larger screens. Cooking checkmarks stay local to your browser.
+Choose a shopping list with Tandoor enabled to open the existing ingredient,
+amount and category selection before adding anything.
+
+Use a Home Assistant **Panel** view for one card across the full page; the card
+adapts automatically. A fullscreen button is also available. With **Remember my
+place in this browser** enabled, your cookbook, search, page, open recipe,
+servings, and checkmarks survive a page reload. The card also restores the scroll
+position in the cookbook overview and inside the open recipe. Multiple cards
+on the same page can use different **Card IDs** to keep their places separate.
+Click the chef hat to enlarge the card within the dashboard, or the title to
+collapse it. Both controls are enabled by default and can be disabled separately.
+The collapsed state is remembered independently of the reading-position option.
+Search recipe names, and optionally include ingredients and recipe text with the
+checkboxes below the search field. These choices are remembered with your search.
+
+The card uses the existing Tandoor connection and also supports browsing without
+a shopping list. Private API credentials remain in the backend.
+
+[Tandoor cookbook card guide](https://github.com/Nisbo/ha-list-manager/wiki/Chips-Dishes-and-Recipes#tandoor-cookbook-card)
+
+## Watchlist
+
+![Watchlist with Continue watching, New episodes, and the series library](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/watchlist-dashboard.png)
+
+Add **HA List Manager · Watchlist** in the dashboard card picker. Enter your [TMDB API Read Access Token](https://www.themoviedb.org/settings/api) under **HA List Manager → Watchlist → Settings** to enable online search.
+
+Add films, film collections and series directly in the card. Mark films, seasons or individual episodes as watched and use genres or labels to filter your watchlist. Create labels or enable all global labels under **Labels → Watchlist**. Choose shared or personal watch progress. **Continue watching** opens the episode list at your next episode based on the episodes you marked as watched. **New episodes** shows upcoming episodes with air dates from TMDB. Favorites belong to your Home Assistant account. The optional **Show all** switch lists titles favorited by any user once. Each browser remembers the last open view.
+
+[Watchlist guide with screenshots and a demo TV script](https://github.com/Nisbo/ha-list-manager/wiki/Watchlist)
+
+## TV Guide
+
+![TV Guide with current broadcasts and highlighted favorites](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tv-guide-overview.png)
+
+Add Open-EPG or custom XMLTV feeds under **HA List Manager → TV Guide** and choose your stations. Use **Detect stations** to find matches while changing channels on your media player. Set the daily refresh time in your Home Assistant time zone and use the same station order in TV Guide and TV Remote.
+
+Browse listings with **Now**, **Tonight**, and a configurable prime-time window. Search programme titles and descriptions, highlight personal favorites, or look up a title on TMDB and add it to your Watchlist. **Open live** can send a channel command to a media player or run a script. With a fixed TV destination, the card can highlight the last station requested for that destination.
+
+[TV Guide, TV destinations, station mappings, and script example](https://github.com/Nisbo/ha-list-manager/wiki/TV-Guide)
+
+## TV Remote
+
+![TV Remote with station logos, power control, and extra buttons](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tv-remote-overview.png)
+
+Add **TV Remote** to switch channels from your dashboard with station logos, names, or both. Set a fixed or preselected destination in the card editor. Media players and scripts can share reusable station mappings, and you can test each mapping in the administration panel.
+
+Configure power controls and extra buttons for actions such as toggling lights or running scripts. The card can highlight the last station command and use the media player's artwork as its background.
+
+[TV Remote card and power controls](https://github.com/Nisbo/ha-list-manager/wiki/TV-Remote)
 
 ## Categories and labels across all three list types
 

@@ -34,6 +34,9 @@ class ListRecord:
     created_at: str
     updated_at: str
     capitalize_first_letter: bool = False
+    auto_delete_completed: bool = False
+    auto_delete_delay_minutes: int = 0
+    auto_delete_confirm: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
@@ -69,6 +72,9 @@ class ListItemRecord:
     offer_only: bool = False
     inventory_source_type: str | None = None
     inventory_source_id: str | None = None
+    completed_delete_at: str | None = None
+    last_checked_at: str | None = None
+    monitoring_paused: bool = False
     labels: tuple["LabelRecord", ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
@@ -150,6 +156,7 @@ class LabelRecord:
     updated_at: str
     product_count: int = 0
     item_count: int = 0
+    hide_in_items: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
@@ -297,6 +304,9 @@ class ScannerRecord:
     action: str | None
     created_at: str
     updated_at: str
+    source_type: str = "eyoyo"
+    mqtt: dict[str, Any] | None = None
+    entity: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
@@ -307,7 +317,7 @@ class ScannerRecord:
 class ScannerTargetRecord:
     """The list and mode currently receiving scanner events."""
 
-    list_id: str
+    list_id: str | None
     action: str
     updated_at: str
 

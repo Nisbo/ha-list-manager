@@ -4,9 +4,11 @@ from typing import Final
 
 DOMAIN: Final = "ha_list_manager"
 INTEGRATION_NAME: Final = "HA List Manager"
-VERSION: Final = "1.0.1"
+VERSION: Final = "1.1.0"
 DATABASE_FILENAME: Final = "ha_list_manager.db"
-DATABASE_SCHEMA_VERSION: Final = 4
+DATABASE_SCHEMA_VERSION: Final = 17
+EVENT_WATCHLIST_CHANGED: Final = f"{DOMAIN}_watchlist_changed"
+EVENT_TV_GUIDE_CHANGED: Final = f"{DOMAIN}_tv_guide_changed"
 LIST_TYPES: Final = ("shopping", "todo", "inventory")
 LIST_PROVIDERS: Final = ("local", "bring")
 SCANNER_ACTIONS: Final = ("add", "remove", "register", "correct")

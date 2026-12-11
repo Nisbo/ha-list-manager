@@ -9,6 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from .database import HaListManagerDatabase
 
 if TYPE_CHECKING:
+    from .completed_cleanup import CompletedCleanupManager
     from .alexa import AlexaInboxManager
     from .entity_history import EntityHistoryManager
     from .external_lists import ExternalListManager
@@ -17,6 +18,8 @@ if TYPE_CHECKING:
     from .scanner import ScannerManager
     from .scripts import ListScriptManager
     from .tandoor import TandoorClient
+    from .watchlist_sync import WatchlistSync
+    from .tv_guide import TvGuide
 
 
 @dataclass(slots=True)
@@ -25,6 +28,7 @@ class HaListManagerRuntime:
 
     database: HaListManagerDatabase
     config_entry: ConfigEntry
+    cleanup: "CompletedCleanupManager | None" = None
     alexa: "AlexaInboxManager | None" = None
     scanner: "ScannerManager | None" = None
     notifications: "NotificationManager | None" = None
@@ -32,6 +36,8 @@ class HaListManagerRuntime:
     external_lists: "ExternalListManager | None" = None
     legacy_import: "LegacyImportManager | None" = None
     entity_history: "EntityHistoryManager | None" = None
+    watchlist_sync: "WatchlistSync | None" = None
+    tv_guide: "TvGuide | None" = None
     tandoor: "TandoorClient | None" = None
     tandoor_config: tuple[str, str] | None = None
     tandoor_image_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))

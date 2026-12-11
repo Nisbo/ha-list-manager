@@ -1,5 +1,9 @@
+import "./ha-list-manager-frontend-refresh.js";
+import "./ha-list-manager-scanner-ui.js?v=1.1.0b3-toolbar2";
+import "./ha-list-manager-camera.js";
+import "./ha-list-manager-filters.js";
 import "./ha-list-manager-product-editor.js";
-import "./ha-list-manager-dialog-sections.js";
+import "./ha-list-manager-dialog-sections.js?v=1.1.0b3-labels";
 
 // Text is loaded and formatted by Home Assistant from translations/*.json.
 function haListManagerInventoryCardTextLocale(hass = null) {
@@ -117,9 +121,10 @@ class HaListManagerClient {
   }
   setInventoryHidden(entryId, hidden) { return haListManagerInventoryCardTextRequest(this.hass, { type: `${HA_LM_API}/inventory/visibility`, entry_id: entryId, hidden }); }
   deleteInventory(entryId) { return haListManagerInventoryCardTextRequest(this.hass, { type: `${HA_LM_API}/inventory/delete`, entry_id: entryId }); }
-  updateProduct(product, listId) {
+  updateProduct(product, listId, renameOptions = {}) {
     return haListManagerInventoryCardTextRequest(this.hass, {
       type: `${HA_LM_API}/products/update`,
+      ...renameOptions,
       product_id: product.id,
       list_id: listId,
       ean: product.ean || null,
@@ -134,7 +139,6 @@ class HaListManagerClient {
   }
   getScannerTarget() { return haListManagerInventoryCardTextRequest(this.hass, { type: `${HA_LM_API}/scanner/target/get` }); }
   setScannerTarget(listId, action) { return haListManagerInventoryCardTextRequest(this.hass, { type: `${HA_LM_API}/scanner/target/set`, list_id: listId, action }); }
-  clearScannerTarget() { return haListManagerInventoryCardTextRequest(this.hass, { type: `${HA_LM_API}/scanner/target/clear` }); }
   listPendingScans(listId) { return haListManagerInventoryCardTextRequest(this.hass, { type: `${HA_LM_API}/scanner/queue/list_for_list`, list_id: listId }); }
   viewPendingScan(scanId, sessionId, open = true) { return haListManagerInventoryCardTextRequest(this.hass, { type: `${HA_LM_API}/scanner/queue/view`, scan_id: scanId, session_id: sessionId, open }); }
   editPendingScan(scanId, sessionId) { return haListManagerInventoryCardTextRequest(this.hass, { type: `${HA_LM_API}/scanner/queue/edit`, scan_id: scanId, session_id: sessionId }); }
@@ -154,7 +158,7 @@ function inventoryState(entry) {
   return "stock-normal";
 }
 
-const CARD_VERSION = "1.0.1";
+const CARD_VERSION = "1.1.0";
 const PICKER_RESULT_LIMIT = 100;
 const MODES = (hass = null) => ({
   add: { label: haListManagerInventoryCardText("ui.stock_in", {}, hass), icon: "mdi:package-variant-plus", color: "var(--success-color,#2e7d32)", help: haListManagerInventoryCardText("inventory.stock_in_activated", {}, hass) },
@@ -207,11 +211,11 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._selectedEntryIds = new Set();
     this._mode = "add";
     this._filter = "all";
+    globalThis.HaListManagerFilters.init(this);
+    this._renderListeners = [];
     this._selectedCategoryIds = null;
-    this._selectedLabelIds = null;
     this._groupCategories = true;
     this._categoryMenuOpen = false;
-    this._labelMenuOpen = false;
     this._showDetails = true;
     this._showHidden = false;
     this._inputValue = "";
@@ -247,9 +251,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._controlCodesOpen = false;
     this._unsubscribes = [];
     this._subscribing = false;
-    this._scannerStarting = false;
-    this._cameraScanner = null;
-    this._cameraOverlay = null;
+    this._cameraReader = null;
     this._modeTimer = null;
     this._modeDeadline = 0;
     this._modeRemaining = 0;
@@ -263,6 +265,8 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._expandedScrollFrame = null;
     this._onExpandedViewResize = () => this._scheduleExpandedViewBounds();
     this._onExpandedViewKeydown = (event) => {
+      if (event.key === "Escape" && this._labelFilterDialog) {event.preventDefault();event.stopPropagation();this._cancelFilterView();return;}
+      if (event.key === "Escape" && this._filterMenuOpen) {event.preventDefault();event.stopPropagation();this._closeFilterMenu(true);return;}
       if (event.key === "Escape" && this._expandedView) this._setExpandedView(false);
     };
   }
@@ -317,6 +321,7 @@ class HaListManagerInventoryCard extends HTMLElement {
           { name: "show_plus_minus", selector: { boolean: {} }, default: true },
           { name: "show_images", selector: { boolean: {} }, default: true },
           { name: "show_details_default", selector: { boolean: {} }, default: true },
+          { name: "show_hidden_labels", selector: { boolean: {} }, default: false },
           { name: "show_hidden_default", selector: { boolean: {} }, default: false },
           { name: "group_categories", selector: { boolean: {} }, default: true },
           { name: "show_category_count", selector: { boolean: {} }, default: true },
@@ -325,6 +330,9 @@ class HaListManagerInventoryCard extends HTMLElement {
         { type: "expandable", label: haListManagerInventoryCardText("ui.toolbar_and_actions", {}, hass), icon: "mdi:dots-horizontal-circle-outline", schema: [
           { name: "option_row_position", selector: { select: { mode: "dropdown", options: [{ value: "top", label: haListManagerInventoryCardText("ui.top", {}, hass) }, { value: "bottom", label: haListManagerInventoryCardText("ui.bottom", {}, hass) }] } }, default: "top" },
           { name: "show_edit_shortcuts", selector: { boolean: {} }, default: true },
+          { name: "save_dialog_on_enter", selector: { boolean: {} }, default: false },
+          { name: "focus_dialog_input", selector: { boolean: {} }, default: false },
+          { name: "refocus_after_add", selector: { boolean: {} }, default: false },
           { name: "show_stock_filter_button", selector: { boolean: {} }, default: true },
           { name: "show_hidden_button", selector: { boolean: {} }, default: true },
           { name: "show_details_button", selector: { boolean: {} }, default: true },
@@ -348,6 +356,12 @@ class HaListManagerInventoryCard extends HTMLElement {
           { name: "browser_chips_for_products", selector: { boolean: {} }, default: false },
           { name: "allow_save_browser_chips", selector: { boolean: {} }, default: true },
           { name: "filter_chips", selector: { boolean: {} }, default: true },
+          { name: "listed_chip_display", selector: { select: { mode: "dropdown", options: [
+            { value: "normal", label: haListManagerInventoryCardText("chips.listed_normal", {}, hass) },
+            { value: "dim", label: haListManagerInventoryCardText("chips.listed_dim", {}, hass) },
+            { value: "hide", label: haListManagerInventoryCardText("chips.listed_hide", {}, hass) },
+          ] } }, default: "normal" },
+          { name: "chip_font_size", selector: { number: { min: 12, max: 24, step: 1, mode: "box", unit_of_measurement: "px" } } },
           { name: "category_chip_layout", selector: { select: { mode: "dropdown", options: [
             { value: "none", label: haListManagerInventoryCardText("ui.no_category_chips", {}, hass) },
             { value: "stacked", label: haListManagerInventoryCardText("ui.stacked", {}, hass) },
@@ -375,10 +389,12 @@ class HaListManagerInventoryCard extends HTMLElement {
       ],
       computeLabel: (schema, localize) => {
         if (typeof localize === "function") return HaListManagerInventoryCard.getConfigForm({ ...(hass || {}), localize }).computeLabel(schema);
-        return ({ label_grouping: haListManagerInventoryCardText("ui.label_grouping", {}, hass), entity: haListManagerInventoryCardText("ui.inventory_list", {}, hass), title: haListManagerInventoryCardText("ui.title", {}, hass), title_icon: haListManagerInventoryCardText("ui.title_icon", {}, hass), title_icon_color_rgb: haListManagerInventoryCardText("ui.title_icon_color", {}, hass), content_display: haListManagerInventoryCardText("ui.show_content", {}, hass), collapsible: haListManagerInventoryCardText("ui.list_collapsible", {}, hass), view_mode: haListManagerInventoryCardText("ui.appearance", {}, hass), input_row_position: haListManagerInventoryCardText("ui.input_row_position", {}, hass), show_quantity_box: haListManagerInventoryCardText("ui.show_amount_field", {}, hass), show_submit_button: haListManagerInventoryCardText("ui.show_transaction_button", {}, hass), allow_filter: haListManagerInventoryCardText("ui.filter_items_typing", {}, hass), auto_expand_search: haListManagerInventoryCardText("ui.auto_expand_search", {}, hass), allow_suggestions: haListManagerInventoryCardText("products.show_suggestions", {}, hass), show_camera_scan_button: haListManagerInventoryCardText("scanner.show_camera", {}, hass), show_mode_toggle: haListManagerInventoryCardText("ui.show_mode_selector", {}, hass), mode_panel_expanded: haListManagerInventoryCardText("inventory.mode_picker_initially_open", {}, hass), show_scanner_target_button: haListManagerInventoryCardText("ui.show_scanner_target_button", {}, hass), default_action: haListManagerInventoryCardText("inventory.initial_mode", {}, hass), mode_timeout: haListManagerInventoryCardText("ui.mode_reset_seconds", {}, hass), quantity_position: haListManagerInventoryCardText("ui.stock_display_position", {}, hass), show_plus_minus: haListManagerInventoryCardText("shopping.show_quantity_buttons", {}, hass), show_images: haListManagerInventoryCardText("ui.show_product_images", {}, hass), show_details_default: haListManagerInventoryCardText("products.details_initially_visible", {}, hass), show_hidden_default: haListManagerInventoryCardText("ui.show_hidden_items_default", {}, hass), group_categories: haListManagerInventoryCardText("categories.group_by_category", {}, hass), show_category_count: haListManagerInventoryCardText("ui.show_category_item_counts", {}, hass), category_sort: haListManagerInventoryCardText("ui.category_sort_order", {}, hass), show_item_dividers: haListManagerInventoryCardText("ui.show_dividers", {}, hass), item_divider_before_spacing: haListManagerInventoryCardText("ui.divider_top_spacing", {}, hass), item_divider_after_spacing: haListManagerInventoryCardText("ui.divider_bottom_spacing", {}, hass), item_font_size: haListManagerInventoryCardText("ui.entry_text_size", {}, hass), category_font_scale: haListManagerInventoryCardText("categories.name_size", {}, hass), option_row_position: haListManagerInventoryCardText("ui.toolbar_position", {}, hass), show_edit_shortcuts: haListManagerInventoryCardText("shopping.show_edit_shortcuts", {}, hass), show_stock_filter_button: haListManagerInventoryCardText("ui.show_stock_filter", {}, hass), show_hidden_button: haListManagerInventoryCardText("ui.show_hidden_items_toggle", {}, hass), show_details_button: haListManagerInventoryCardText("ui.show_product_details_toggle", {}, hass), show_category_toggle_button: haListManagerInventoryCardText("categories.show_collapse_control", {}, hass), show_label_filter_button: haListManagerInventoryCardText("ui.show_label_filter", {}, hass), show_category_filter_button: haListManagerInventoryCardText("ui.show_category_filter", {}, hass), show_group_button: haListManagerInventoryCardText("ui.show_group_action", {}, hass), show_product_database_button: haListManagerInventoryCardText("products.show_database", {}, hass), show_pdf_export_button: haListManagerInventoryCardText("ui.show_pdf_export", {}, hass), show_restock_flag: haListManagerInventoryCardText("ui.show_restock_flag", {}, hass), show_chips: haListManagerInventoryCardText("chips.show", {}, hass), show_chip_popup_button: haListManagerInventoryCardText("ui.show_chip_input_button", {}, hass), show_browser_chips: haListManagerInventoryCardText("ui.use_browser_chips", {}, hass), browser_chips_for_products: haListManagerInventoryCardText("chips.create_browser_product_chips", {}, hass), allow_save_browser_chips: haListManagerInventoryCardText("ui.allow_permanent_save", {}, hass), filter_chips: haListManagerInventoryCardText("ui.filter_chips_typing", {}, hass), category_chip_layout: haListManagerInventoryCardText("chips.category_appearance", {}, hass), category_chip_colors: haListManagerInventoryCardText("ui.grouped_chips_category_color", {}, hass), show_important_chips: haListManagerInventoryCardText("chips.show_important", {}, hass), chips_limit: haListManagerInventoryCardText("ui.initial_visible_chips", {}, hass), chips_position: haListManagerInventoryCardText("ui.position", {}, hass), chip_color_mode: haListManagerInventoryCardText("ui.color_display", {}, hass), chip_color_global_rgb: haListManagerInventoryCardText("ui.global_chip_color", {}, hass), chip_color_list_type_rgb: haListManagerInventoryCardText("chips.inventory_color", {}, hass), chip_color_list_rgb: haListManagerInventoryCardText("chips.list_color", {}, hass), chip_color_browser_rgb: haListManagerInventoryCardText("ui.browser_chip_color", {}, hass), important_chip_color_rgb: haListManagerInventoryCardText("ui.important_chip_color", {}, hass) })[schema.name] || schema.label || schema.name;
+        if (schema.name === "show_hidden_labels") return haListManagerInventoryCardText("labels.show_hidden", {}, hass);
+        return ({ label_grouping: haListManagerInventoryCardText("ui.label_grouping", {}, hass), entity: haListManagerInventoryCardText("ui.inventory_list", {}, hass), title: haListManagerInventoryCardText("ui.title", {}, hass), title_icon: haListManagerInventoryCardText("ui.title_icon", {}, hass), title_icon_color_rgb: haListManagerInventoryCardText("ui.title_icon_color", {}, hass), content_display: haListManagerInventoryCardText("ui.show_content", {}, hass), collapsible: haListManagerInventoryCardText("ui.list_collapsible", {}, hass), view_mode: haListManagerInventoryCardText("ui.appearance", {}, hass), input_row_position: haListManagerInventoryCardText("ui.input_row_position", {}, hass), show_quantity_box: haListManagerInventoryCardText("ui.show_amount_field", {}, hass), show_submit_button: haListManagerInventoryCardText("ui.show_transaction_button", {}, hass), allow_filter: haListManagerInventoryCardText("ui.filter_items_typing", {}, hass), auto_expand_search: haListManagerInventoryCardText("ui.auto_expand_search", {}, hass), allow_suggestions: haListManagerInventoryCardText("products.show_suggestions", {}, hass), show_camera_scan_button: haListManagerInventoryCardText("scanner.show_camera", {}, hass), show_mode_toggle: haListManagerInventoryCardText("ui.show_mode_selector", {}, hass), mode_panel_expanded: haListManagerInventoryCardText("inventory.mode_picker_initially_open", {}, hass), show_scanner_target_button: haListManagerInventoryCardText("ui.show_scanner_target_button", {}, hass), default_action: haListManagerInventoryCardText("inventory.initial_mode", {}, hass), mode_timeout: haListManagerInventoryCardText("ui.mode_reset_seconds", {}, hass), quantity_position: haListManagerInventoryCardText("ui.stock_display_position", {}, hass), show_plus_minus: haListManagerInventoryCardText("shopping.show_quantity_buttons", {}, hass), show_images: haListManagerInventoryCardText("ui.show_product_images", {}, hass), show_details_default: haListManagerInventoryCardText("products.details_initially_visible", {}, hass), show_hidden_default: haListManagerInventoryCardText("ui.show_hidden_items_default", {}, hass), group_categories: haListManagerInventoryCardText("categories.group_by_category", {}, hass), show_category_count: haListManagerInventoryCardText("ui.show_category_item_counts", {}, hass), category_sort: haListManagerInventoryCardText("ui.category_sort_order", {}, hass), show_item_dividers: haListManagerInventoryCardText("ui.show_dividers", {}, hass), item_divider_before_spacing: haListManagerInventoryCardText("ui.divider_top_spacing", {}, hass), item_divider_after_spacing: haListManagerInventoryCardText("ui.divider_bottom_spacing", {}, hass), item_font_size: haListManagerInventoryCardText("ui.entry_text_size", {}, hass), category_font_scale: haListManagerInventoryCardText("categories.name_size", {}, hass), option_row_position: haListManagerInventoryCardText("ui.toolbar_position", {}, hass), show_edit_shortcuts: haListManagerInventoryCardText("shopping.show_edit_shortcuts", {}, hass), save_dialog_on_enter: haListManagerInventoryCardText("ui.save_dialog_on_enter", {}, hass), focus_dialog_input: haListManagerInventoryCardText("ui.focus_dialog_input", {}, hass), refocus_after_add: haListManagerInventoryCardText("ui.refocus_after_add", {}, hass), show_stock_filter_button: haListManagerInventoryCardText("ui.show_stock_filter", {}, hass), show_hidden_button: haListManagerInventoryCardText("ui.show_hidden_items_toggle", {}, hass), show_details_button: haListManagerInventoryCardText("ui.show_product_details_toggle", {}, hass), show_category_toggle_button: haListManagerInventoryCardText("categories.show_collapse_control", {}, hass), show_label_filter_button: haListManagerInventoryCardText("ui.show_label_filter", {}, hass), show_category_filter_button: haListManagerInventoryCardText("ui.show_category_filter", {}, hass), show_group_button: haListManagerInventoryCardText("ui.show_group_action", {}, hass), show_product_database_button: haListManagerInventoryCardText("products.show_database", {}, hass), show_pdf_export_button: haListManagerInventoryCardText("ui.show_pdf_export", {}, hass), show_restock_flag: haListManagerInventoryCardText("ui.show_restock_flag", {}, hass), show_chips: haListManagerInventoryCardText("chips.show", {}, hass), show_chip_popup_button: haListManagerInventoryCardText("ui.show_chip_input_button", {}, hass), show_browser_chips: haListManagerInventoryCardText("ui.use_browser_chips", {}, hass), browser_chips_for_products: haListManagerInventoryCardText("chips.create_browser_product_chips", {}, hass), allow_save_browser_chips: haListManagerInventoryCardText("ui.allow_permanent_save", {}, hass), listed_chip_display: haListManagerInventoryCardText("chips.listed_display", {}, hass), chip_font_size: haListManagerInventoryCardText("chips.font_size", {}, hass), filter_chips: haListManagerInventoryCardText("ui.filter_chips_typing", {}, hass), category_chip_layout: haListManagerInventoryCardText("chips.category_appearance", {}, hass), category_chip_colors: haListManagerInventoryCardText("ui.grouped_chips_category_color", {}, hass), show_important_chips: haListManagerInventoryCardText("chips.show_important", {}, hass), chips_limit: haListManagerInventoryCardText("ui.initial_visible_chips", {}, hass), chips_position: haListManagerInventoryCardText("ui.position", {}, hass), chip_color_mode: haListManagerInventoryCardText("ui.color_display", {}, hass), chip_color_global_rgb: haListManagerInventoryCardText("ui.global_chip_color", {}, hass), chip_color_list_type_rgb: haListManagerInventoryCardText("chips.inventory_color", {}, hass), chip_color_list_rgb: haListManagerInventoryCardText("chips.list_color", {}, hass), chip_color_browser_rgb: haListManagerInventoryCardText("ui.browser_chip_color", {}, hass), important_chip_color_rgb: haListManagerInventoryCardText("ui.important_chip_color", {}, hass) })[schema.name] || schema.label || schema.name;
       },
       computeHelper: (schema, localize) => {
         if (typeof localize === "function") return HaListManagerInventoryCard.getConfigForm({ ...(hass || {}), localize }).computeHelper(schema);
+        if (schema.name === "show_hidden_labels") return haListManagerInventoryCardText("labels.show_hidden_help", {}, hass);
         if (schema.name === "entity") return haListManagerInventoryCardText("help.inventory_backend_list", {}, hass);
         if (schema.name === "title") return haListManagerInventoryCardText("help.inventory_card_title", {}, hass);
         if (schema.name === "title_icon") return haListManagerInventoryCardText("help.title_icon", {}, hass);
@@ -413,6 +429,9 @@ class HaListManagerInventoryCard extends HTMLElement {
         if (schema.name === "category_sort") return haListManagerInventoryCardText("help.category_sort_order", {}, hass);
         if (schema.name === "option_row_position") return haListManagerInventoryCardText("help.inventory_toolbar_position", {}, hass);
         if (schema.name === "show_edit_shortcuts") return haListManagerInventoryCardText("help.shopping_edit_shortcuts", {}, hass);
+        if (schema.name === "save_dialog_on_enter") return haListManagerInventoryCardText("help.inventory_enter_actions", {}, hass);
+        if (schema.name === "focus_dialog_input") return haListManagerInventoryCardText("help.inventory_dialog_focus", {}, hass);
+        if (schema.name === "refocus_after_add") return haListManagerInventoryCardText("help.refocus_after_add", {}, hass);
         if (schema.name === "show_stock_filter_button") return haListManagerInventoryCardText("help.inventory_stock_filter", {}, hass);
         if (schema.name === "show_hidden_button") return haListManagerInventoryCardText("help.hidden_items_toggle", {}, hass);
         if (schema.name === "show_details_button") return haListManagerInventoryCardText("help.product_details_toggle", {}, hass);
@@ -433,6 +452,8 @@ class HaListManagerInventoryCard extends HTMLElement {
         if (schema.name === "category_chip_layout") return haListManagerInventoryCardText("help.category_chip_layouts", {}, hass);
         if (schema.name === "category_chip_colors") return haListManagerInventoryCardText("help.quick_entry_category_color", {}, hass);
         if (schema.name === "show_important_chips") return haListManagerInventoryCardText("help.prioritize_important_inventory_chips", {}, hass);
+        if (schema.name === "listed_chip_display") return haListManagerInventoryCardText("chips.listed_inventory_help", {}, hass);
+        if (schema.name === "chip_font_size") return haListManagerInventoryCardText("chips.font_size_help", {}, hass);
         if (schema.name === "chips_limit") return haListManagerInventoryCardText("help.initial_plain_chips_limit", {}, hass);
         if (schema.name === "chips_position") return haListManagerInventoryCardText("help.inventory_chip_placement", {}, hass);
         if (schema.name === "chip_color_mode") return haListManagerInventoryCardText("help.inventory_chip_color_source", {}, hass);
@@ -445,7 +466,7 @@ class HaListManagerInventoryCard extends HTMLElement {
       },
     };
   }
-  static getStubConfig(hass = null) { return { title: haListManagerInventoryCardText("ui.inventory", {}, hass), title_icon: "mdi:package-variant-closed", content_display: "card_and_large", collapsible: true, view_mode: "auto", input_row_position: "top", show_quantity_box: true, show_submit_button: true, allow_filter: true, auto_expand_search: true, allow_suggestions: true, show_camera_scan_button: true, show_mode_toggle: true, mode_panel_expanded: true, show_scanner_target_button: true, default_action: "add", mode_timeout: 0, quantity_position: "end", show_plus_minus: true, show_images: true, show_details_default: true, show_hidden_default: false, group_categories: true, label_grouping: "disabled", show_category_count: true, category_sort: "alphabetical", show_item_dividers: true, item_divider_before_spacing: 10, item_divider_after_spacing: 10, item_font_size: 16, category_font_scale: 110, option_row_position: "top", show_edit_shortcuts: true, show_stock_filter_button: true, show_hidden_button: true, show_details_button: true, show_category_toggle_button: true, show_label_filter_button: true, show_category_filter_button: true, show_group_button: true, show_product_database_button: true, show_pdf_export_button: false, show_restock_flag: true, show_chips: true, show_chip_popup_button: true, show_browser_chips: true, browser_chips_for_products: false, allow_save_browser_chips: true, filter_chips: true, category_chip_layout: "none", category_chip_colors: true, show_important_chips: true, chips_limit: 8, chips_position: "auto", chip_color_mode: "scope_fallback", chip_color_global_rgb: [96, 125, 139], chip_color_list_type_rgb: [3, 169, 244], chip_color_list_rgb: [67, 160, 71], chip_color_browser_rgb: [121, 85, 72], important_chip_color_rgb: [244, 67, 54] }; }
+  static getStubConfig(hass = null) { return { title: haListManagerInventoryCardText("ui.inventory", {}, hass), title_icon: "mdi:package-variant-closed", content_display: "card_and_large", collapsible: true, view_mode: "auto", input_row_position: "top", show_quantity_box: true, show_submit_button: true, allow_filter: true, auto_expand_search: true, allow_suggestions: true, show_camera_scan_button: true, show_mode_toggle: true, mode_panel_expanded: true, show_scanner_target_button: true, default_action: "add", mode_timeout: 0, quantity_position: "end", show_plus_minus: true, show_images: true, show_details_default: true, show_hidden_default: false, group_categories: true, label_grouping: "disabled", show_category_count: true, category_sort: "alphabetical", show_item_dividers: true, item_divider_before_spacing: 10, item_divider_after_spacing: 10, item_font_size: 16, category_font_scale: 110, option_row_position: "top", show_edit_shortcuts: true, save_dialog_on_enter: false, focus_dialog_input: false, refocus_after_add: false, show_stock_filter_button: true, show_hidden_button: true, show_details_button: true, show_category_toggle_button: true, show_label_filter_button: true, show_category_filter_button: true, show_group_button: true, show_product_database_button: true, show_pdf_export_button: false, show_restock_flag: true, show_chips: true, show_chip_popup_button: true, show_browser_chips: true, browser_chips_for_products: false, allow_save_browser_chips: true, filter_chips: true, category_chip_layout: "none", category_chip_colors: true, show_important_chips: true, chips_limit: 8, chips_position: "auto", chip_color_mode: "scope_fallback", chip_color_global_rgb: [96, 125, 139], chip_color_list_type_rgb: [3, 169, 244], chip_color_list_rgb: [67, 160, 71], chip_color_browser_rgb: [121, 85, 72], important_chip_color_rgb: [244, 67, 54] }; }
 
   setConfig(config) {
     this._config = { ...HaListManagerInventoryCard.getStubConfig(this._hass), ...config };
@@ -456,6 +477,10 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._config.item_divider_before_spacing = normalizeAppearanceNumber(this._config.item_divider_before_spacing, 10, 0, 32);
     this._config.item_divider_after_spacing = normalizeAppearanceNumber(this._config.item_divider_after_spacing, 10, 0, 32);
     this._config.item_font_size = normalizeAppearanceNumber(this._config.item_font_size, 16, 12, 24);
+    if (!["normal", "dim", "hide"].includes(this._config.listed_chip_display)) this._config.listed_chip_display = "normal";
+    const chipFontSize = this._config.chip_font_size;
+    this._config.chip_font_size = chipFontSize == null || chipFontSize === "" || !Number.isFinite(Number(chipFontSize))
+      ? null : Math.max(12, Math.min(24, Math.round(Number(chipFontSize))));
     this._config.category_font_scale = normalizeAppearanceNumber(this._config.category_font_scale, 110, 80, 160);
     if (!MODES(this._hass)[this._config.default_action]) this._config.default_action = "add";
     if (!["beginning", "end", "controls"].includes(this._config.quantity_position)) this._config.quantity_position = "end";
@@ -476,7 +501,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._groupCategories = this._config.group_categories !== false;
     if (this._config.show_stock_filter_button === false) this._filter = "all";
     if (this._config.show_category_filter_button === false) { this._selectedCategoryIds = null; this._categoryMenuOpen = false; }
-    if (this._config.show_label_filter_button === false) { this._selectedLabelIds = null; this._labelMenuOpen = false; }
+
     if (this._config.show_group_button === false) { this._groupSelectionMode = false; this._selectedEntryIds.clear(); }
     if (!this._loadedListId) this._mode = this._config.default_action;
     if (this._loadedListId !== this._listId()) {
@@ -490,6 +515,7 @@ class HaListManagerInventoryCard extends HTMLElement {
   set hass(value) {
     const first = !this._hass;
     this._hass = value;
+    globalThis.HaListManagerFrontendRefresh.attach(this);
     if (this.isConnected) this._watchConnection();
     const translationsChanged = haListManagerInventoryCardTextUpdateTranslations(this, this._hass);
     this._restoreInventoryUndo();
@@ -497,6 +523,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     if (translationsChanged) this._render();
   }
   connectedCallback() {
+    globalThis.HaListManagerFrontendRefresh.attach(this);
     this._watchConnection();
     this._mode = this._config.default_action || "add";
     this._clearModeTimer();
@@ -516,8 +543,88 @@ class HaListManagerInventoryCard extends HTMLElement {
       this._startPendingScanView(pendingDialog);
     }
   }
-  disconnectedCallback() { this._stopPendingScanView(); this._watchConnection(null); this._loadRequestId += 1; this._loading = false; this._loadingListId = null; clearTimeout(this._undoTimer); clearTimeout(this._undoCountdownTimer); clearTimeout(this._chipLongPressTimer); this._chipLongPressTimer = null; this._lastInventoryBooking = null; this._setExpandedView(false); this._unsubscribes.forEach((unsubscribe) => unsubscribe()); this._unsubscribes = []; this._clearModeTimer(); this._stopCameraScan(); }
+  disconnectedCallback() {
+    globalThis.HaListManagerFrontendRefresh.detach(this); globalThis.HaListManagerScannerUi.cancel(this); globalThis.HaListManagerProductEditor.cancelRename(this); this._clearRenderListeners(); this._unlockScroll(); this._labelFilterDialog=null;this._filterMenuOpen=false; this._invalidateSavedLabelFilters(); this._stopPendingScanView(); this._watchConnection(null); this._loadRequestId += 1; this._loading = false; this._loadingListId = null; clearTimeout(this._undoTimer); clearTimeout(this._undoCountdownTimer); clearTimeout(this._chipLongPressTimer); this._chipLongPressTimer = null; this._lastInventoryBooking = null; this._setExpandedView(false); this._unsubscribes.forEach((unsubscribe) => unsubscribe()); this._unsubscribes = []; this._clearModeTimer(); this._stopCameraScan(); }
   getCardSize() { return this._config.content_display === "large_only" ? 1 : Math.max(3, Math.ceil(this._entries.length * 0.75) + 2); }
+
+  _identity() { return this._config.card_id || this._config.entity || this._listId() || "inventory"; }
+  _filterModesEnabled() { return this._config.show_stock_filter_button !== false; }
+  _filterModeHeading() { return haListManagerInventoryCardText("filters.stock_heading",{},this._hass); }
+  _filterModes() { return [["all","ui.all"],["zero","ui.zero_stock"],["zero_one","inventory.stock_zero_to_one"],["minimum","ui.at_or_below_minimum_stock"],["below","filters.stock_below"]].map(([value,key])=>({value,label:haListManagerInventoryCardText(key,{},this._hass)})); }
+  _stockFilterKey() { return `ha-list-manager:inventory-stock-filter:${encodeURIComponent(this._hass?.user?.id || "")}:${encodeURIComponent(this._listId() || "")}`; }
+  _filterMode() {
+    if (!this._filterModesEnabled()) return "all";
+    const key=this._stockFilterKey();
+    if (this._stockFilterScope !== key) {
+      let value=this._stockFilterScope ? "all" : this._filter;
+      try { value=localStorage.getItem(key) || value; } catch (_error) {}
+      this._filter=this._filterModes().some(mode=>mode.value===value) ? value : "all";
+      this._stockFilterScope=key;
+    }
+    return this._filter;
+  }
+  _setFilterMode(mode) {
+    if (!this._filterModes().some(entry=>entry.value===mode)) return;
+    this._stockFilterScope=this._stockFilterKey();this._filter=mode;
+    try {localStorage.setItem(this._stockFilterScope,mode);} catch (_error) {}
+  }
+  _lockScroll() { if (!this._filterScrollLocked) {this._filterScrollLocked=true;this._filterOldOverflow=document.body.style.overflow;document.body.style.overflow="hidden";} }
+  _unlockScroll() { if (this._filterScrollLocked) {document.body.style.overflow=this._expandedView ? "hidden" : this._filterOldOverflow || "";this._filterScrollLocked=false;} }
+  _capturePageScrollAnchor(preferred = null) {
+    if (this._expandedView) return null;
+    const scrollers = [];
+    for (let node = this; node; node = node.parentElement || node.getRootNode?.().host) {
+      if (node.scrollTop > 0 && node.scrollHeight > node.clientHeight) scrollers.push(node);
+    }
+    if (!scrollers.length) return null;
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
+    const selector = "[data-entry-id],[data-group-id],[data-item-id],[data-chip-category],[data-quick-chip],[data-dish],[data-category],[data-label-filter-preset],[data-open-label-filter]";
+    const action = preferred || this._pageActionAnchor || this.shadowRoot.activeElement?.closest?.(selector);
+    const candidates = [action, ...this.shadowRoot.querySelectorAll(selector)].filter(Boolean);
+    for (const node of candidates) {
+      // Fixed dialogs have their own scroll area and must never anchor the page behind them.
+      if (node.closest?.(".backdrop,.filter-menu")) continue;
+      const bounds = node.getBoundingClientRect();
+      if (bounds.height > 0 && bounds.bottom > 0 && bounds.top < viewportHeight) return { node, top: bounds.top, scrollers };
+    }
+    return null;
+  }
+
+  _restorePageScrollAnchor(anchor) {
+    if (!anchor) return;
+    if (!anchor.node.isConnected) {
+      const attribute=anchor.node.getAttributeNames?.().find(name=>name.startsWith("data-"));
+      const value=attribute ? anchor.node.getAttribute(attribute) : null;
+      anchor.node=attribute ? [...this.shadowRoot.querySelectorAll(`[${attribute}]`)].find(node=>node.getAttribute(attribute)===value && !node.closest(".backdrop,.filter-menu")) : null;
+    }
+    if (!anchor.node?.isConnected) return;
+    // Safari cannot rely on native scroll anchoring. Correct only the measured
+    // layout shift, synchronously; browsers that already anchored need no change.
+    let remaining = anchor.node.getBoundingClientRect().top - anchor.top;
+    for (const scroller of anchor.scrollers) {
+      if (Math.abs(remaining) < 0.5) break;
+      const before = scroller.scrollTop;
+      scroller.scrollTop += remaining;
+      remaining -= scroller.scrollTop - before;
+    }
+  }
+
+  _listen(target, type, listener, options) {
+    if (!target) return;
+    target.addEventListener(type, listener, options);
+    this._renderListeners.push({ target, type, listener, options });
+  }
+
+  _clearRenderListeners(subtree = null) {
+    if (!subtree || subtree.querySelector?.("[data-label-filter-preset]")) { clearTimeout(this._filterPressTimer); this._filterPressTimer = null; }
+    const retained = [];
+    for (const entry of this._renderListeners) {
+      if (subtree && !subtree.contains(entry.target)) retained.push(entry);
+      else entry.target.removeEventListener(entry.type, entry.listener, entry.options);
+    }
+    this._renderListeners = retained;
+  }
+
 
   _listId() {
     return this._hass?.states?.[this._config.entity]?.attributes?.list_id || this._config.list_id || null;
@@ -546,7 +653,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._groupingPreference = { key, mode };
     try { localStorage.setItem(key, mode); } catch (_error) {}
     this._categoryMenuOpen = false;
-    this._labelMenuOpen = false;
+
     this._render();
   }
 
@@ -639,10 +746,27 @@ class HaListManagerInventoryCard extends HTMLElement {
   }
   _categoryChipLayout() { return this._config.category_chip_layout || "none"; }
   _categoryChipsEnabled() { return this._categoryChipLayout() !== "none"; }
+  _listedChips(chips) {
+    const mode = this._config.listed_chip_display;
+    if (!mode || mode === "normal") return chips;
+    const normalize = (value) => String(value || "").trim().normalize("NFKC").toLocaleLowerCase();
+    const products = new Set();
+    const names = new Set();
+    const productNames = new Map(this._products.map((product) => [product.id, product.name]));
+    for (const item of this._entries) {
+      if (item.product_id) products.add(item.product_id);
+      for (const name of [item.name, item.product?.name, productNames.get(item.product_id)]) {
+        const key = normalize(name);
+        if (key) names.add(key);
+      }
+    }
+    return chips.map((chip) => ({ ...chip, listed: chip.product_id ? products.has(chip.product_id) : names.has(normalize(chip.name)) }))
+      .filter((chip) => mode !== "hide" || !chip.listed);
+  }
   _displayChips() {
     return this._renderMemo("displayChips", () => {
       const chips = this._categoryChipsEnabled() ? [...this._effectiveChips(), ...this._categoryProductChips()] : this._effectiveChips();
-      return chips.map((chip) => ({ ...chip, important: this._isChipImportant(chip) })).sort((left, right) => {
+      return this._listedChips(chips).map((chip) => ({ ...chip, important: this._isChipImportant(chip) })).sort((left, right) => {
         if (this._config.show_important_chips !== false && left.important !== right.important) return left.important ? -1 : 1;
         return this._compareNames(left.name, right.name, true);
       });
@@ -902,6 +1026,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._watchedConnection = connection;
     this._onConnectionReady ||= () => {
       if (this.isConnected) {
+        this._invalidateSavedLabelFilters();
         this._scanSessionId = this._newScanSessionId();
         const dialog = this._pendingScanDialog();
         if (dialog) { dialog.scanEditing = false; this._startPendingScanView(dialog); }
@@ -920,7 +1045,10 @@ class HaListManagerInventoryCard extends HTMLElement {
         if (this.isConnected && event.data?.list_id === this._listId()) this._load(true);
       }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_INVENTORY_EVENT }));
       subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-        if (this.isConnected && (!event.data?.list_id || event.data.list_id === this._listId())) this._load(true, true);
+        if (!this.isConnected || (event.data?.list_id && event.data.list_id !== this._listId())) return;
+        if (event.data?.label_filters) {
+          this._loadSavedLabelFilters().catch(error=>{this._error=error?.message || String(error);this._refreshMetadataUi();});
+        } else this._load(true, true);
       }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_LISTS_EVENT }));
       subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
         if (!this.isConnected) return;
@@ -958,6 +1086,7 @@ class HaListManagerInventoryCard extends HTMLElement {
         haListManagerInventoryCardTextRequest(this._hass, { type: `${HA_LM_API}/chips/list`, list_id: listId }),
         haListManagerInventoryCardTextRequest(this._hass, { type: `${HA_LM_API}/chips/important/list`, list_id: listId }),
         client.previewRestock(listId),
+        (this._savedFiltersStale || this._savedFilterScope !== this._filterOwnerKey()) ? this._loadSavedLabelFilters(false) : Promise.resolve(),
       ]);
       if (requestId !== this._loadRequestId || listId !== this._listId()) return;
       const previousLabels = this._labels;
@@ -1110,11 +1239,6 @@ class HaListManagerInventoryCard extends HTMLElement {
     return this._scannerTarget?.list_id === this._listId();
   }
 
-  _scannerTargetName() {
-    const list = this._inventoryLists.find((item) => item.id === this._scannerTarget?.list_id);
-    return list?.name || haListManagerInventoryCardText("ui.another_inventory_list", {}, this._hass);
-  }
-
   async _syncActiveScannerMode() {
     if (!this._scannerTargetIsCurrentList()) return;
     const result = await this._run(
@@ -1124,36 +1248,16 @@ class HaListManagerInventoryCard extends HTMLElement {
     if (result) this._scannerTarget = result.target;
   }
 
-  async _activateScannerTarget() {
+  async _toggleScannerTarget() {
     const result = await this._run(
-      () => new HaListManagerClient(this._hass).setScannerTarget(this._listId(), this._mode),
-      haListManagerInventoryCardText("errors.inventory_target_enable_failed", {}, this._hass),
+      () => globalThis.HaListManagerScannerUi.toggle(this, {
+        list_id: this._listId(), action: this._mode,
+        mode_label: MODES(this._hass)[this._mode].label,
+      }),
+      haListManagerInventoryCardText("scanner_target.failed", {}, this._hass),
     );
     if (result) this._scannerTarget = result.target;
     this._render();
-  }
-
-  async _toggleScannerTarget() {
-    if (this._scannerTargetIsCurrentList()) {
-      const result = await this._run(
-        () => new HaListManagerClient(this._hass).clearScannerTarget(),
-        haListManagerInventoryCardText("errors.scanner_target_disable_failed", {}, this._hass),
-      );
-      if (result) this._scannerTarget = null;
-      this._render();
-      return;
-    }
-    if (this._scannerTarget?.list_id) {
-      this._requestConfirmation(
-        haListManagerInventoryCardText("scanner.confirm_switch_target", {}, this._hass),
-        haListManagerInventoryCardText("scanner.confirm_switch_target_mode", {p0:(this._scannerTargetName()), p1:(this._config.title || haListManagerInventoryCardText("ui.inventory", {}, this._hass)), p2:(MODES(this._hass)[this._mode].label)}, this._hass),
-        haListManagerInventoryCardText("ui.change_scanner_target", {}, this._hass),
-        () => this._activateScannerTarget(),
-        false,
-      );
-      return;
-    }
-    await this._activateScannerTarget();
   }
 
   _newScanSessionId() {
@@ -1513,12 +1617,14 @@ class HaListManagerInventoryCard extends HTMLElement {
   }
 
   async _adjustFromInput(entry, delta) {
+    const refocus = delta > 0 ? globalThis.HaListManagerDialogSections.prepareAddFocus(this, "[data-product-input]") : undefined;
     const result = await this._adjust(entry.id, delta);
     if (result?.entry) {
       this._rememberBrowserChip(entry.product?.name || result.entry.product?.name, entry.product || result.entry.product);
       this._inputValue = "";
       this._selectedProduct = null;
-      this._render();
+      this._render(Boolean(refocus));
+      refocus?.();
     }
     return result;
   }
@@ -1634,86 +1740,33 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._render();
   }
 
-  async _loadCameraScannerLibrary() {
-    if (window.Html5QrcodeScanner) return;
-    if (!window.__sliHtml5QrcodePromise) {
-      window.__sliHtml5QrcodePromise = new Promise((resolve, reject) => {
-        const script = document.createElement("script");
-        script.src = "https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js";
-        script.onload = resolve;
-        script.onerror = () => reject(new Error(haListManagerInventoryCardText("errors.scanner_library_load_failed", {}, this._hass)));
-        document.head.appendChild(script);
-      }).finally(() => { window.__sliHtml5QrcodePromise = null; });
-    }
-    await window.__sliHtml5QrcodePromise;
-  }
-
   async _startCameraScan() {
-    if (this._scannerStarting || this._cameraScanner) return;
-    const hostname = String(window.location?.hostname || "").toLowerCase();
-    const local = ["localhost", "127.0.0.1", "::1"].includes(hostname);
-    if (!window.isSecureContext && !local) {
-      this._error = haListManagerInventoryCardText("ui.camera_https_required", {}, this._hass);
-      this._render();
-      return;
-    }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      this._error = haListManagerInventoryCardText("scanner.camera_unavailable", {}, this._hass);
-      this._render();
-      return;
-    }
-    this._scannerStarting = true;
-    const overlay = document.createElement("div");
-    const readerId = `ha-list-manager-inventory-camera-${Math.random().toString(36).slice(2)}`;
-    overlay.className = "ha-list-manager-inventory-camera-overlay";
-    overlay.innerHTML = `<div class="ha-list-manager-inventory-camera-dialog"><div id="${readerId}"></div><button type="button">${haListManagerInventoryCardText("ui.close", {}, this._hass)}</button></div>`;
-    Object.assign(overlay.style, { position: "fixed", inset: "0", zIndex: "10000", display: "grid", placeItems: "center", padding: "16px", background: "rgba(0,0,0,.7)" });
-    const panel = overlay.firstElementChild;
-    Object.assign(panel.style, { width: "min(460px,100%)", maxHeight: "calc(100vh - 32px)", overflow: "auto", padding: "16px", borderRadius: "12px", background: "var(--card-background-color,#fff)", color: "var(--primary-text-color,#212121)" });
-    const close = overlay.querySelector("button");
-    Object.assign(close.style, { minHeight: "42px", marginTop: "12px", padding: "0 18px", border: "0", borderRadius: "21px", color: "#fff", background: "var(--primary-color,#03a9f4)", cursor: "pointer" });
-    close.addEventListener("click", () => this._stopCameraScan());
-    overlay.addEventListener("click", (event) => { if (event.target === overlay) this._stopCameraScan(); });
-    document.body.appendChild(overlay);
-    this._cameraOverlay = overlay;
-    try {
-      await this._loadCameraScannerLibrary();
-      if (!this._scannerStarting || !overlay.isConnected || !window.Html5QrcodeScanner) return;
-      const permission = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-      permission.getTracks().forEach((track) => track.stop());
-      if (!this._scannerStarting || !overlay.isConnected) return;
-      this._cameraScanner = new window.Html5QrcodeScanner(readerId, { fps: 10, qrbox: 250, showTorchButton: true }, false);
-      this._cameraScanner.render((decodedText) => this._handleCameraScan(decodedText));
-    } catch (error) {
-      await this._stopCameraScan();
-      this._error = error?.message || haListManagerInventoryCardText("ui.camera_start_failed", {}, this._hass);
-      this._render();
-    } finally {
-      this._scannerStarting = false;
-    }
+    if (this._busy || this._cameraActionPending) return;
+    if (!this._cameraReader) this._cameraReader = new globalThis.HaListManagerCamera({
+      hass: () => this._hass, allowText: true,
+      onCapture: (capture) => this._handleCameraScan(capture.ean, capture),
+      onError: (message) => { this._error = message; this._render(); },
+    });
+    await this._cameraReader.open({list_id:this._listId()});
   }
 
-  async _handleCameraScan(decodedText) {
-    if (this._busy) return;
+  async _handleCameraScan(decodedText, capture = null) {
+    if (this._busy || this._cameraActionPending || capture && (!this.isConnected || capture.list_id !== this._listId())) return;
     const value = String(decodedText || "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "";
-    await this._stopCameraScan();
     if (!value) return;
-    this._inputValue = value;
-    this._selectedProduct = null;
-    this._render();
-    const input = this.shadowRoot.querySelector("[data-product-input]");
-    if (input) input.value = value;
-    await this._performInputAction();
+    this._cameraActionPending = true;
+    try {
+      await this._stopCameraScan();
+      this._inputValue = value;
+      this._selectedProduct = null;
+      this._render();
+      const input = this.shadowRoot.querySelector("[data-product-input]");
+      if (input) input.value = value;
+      await this._performInputAction();
+    } finally { this._cameraActionPending = false; }
   }
 
-  async _stopCameraScan() {
-    const scanner = this._cameraScanner;
-    this._cameraScanner = null;
-    try { if (scanner) await scanner.clear(); } catch (_error) { /* Scanner may already be stopped. */ }
-    this._cameraOverlay?.remove();
-    this._cameraOverlay = null;
-    this._scannerStarting = false;
-  }
+  _stopCameraScan() { return this._cameraReader?.stop() || Promise.resolve(); }
 
   _openAddDialog(product, value, quantity) {
     const isEan = /^\d{4,32}$/.test(value.trim());
@@ -2513,10 +2566,11 @@ class HaListManagerInventoryCard extends HTMLElement {
     const draft = this._dialog?.draft || {};
     const selectedNames = this._selectedPopupLabelNames(popup);
     const options = this._selectionChoices(popup.kind).filter((choice) => [choice.name, choice.hint].some((value) => String(value || "").toLocaleLowerCase().includes(query)));
-    return options.length ? options.map((choice) => {
+    const renderOption = (choice) => {
       const selected = popup.kind === "labels" ? popup.selected.has(choice.id) || selectedNames.has(choice.name.toLocaleLowerCase()) : choice.id === "__default__" ? !draft.category_id && !String(draft.category_name || "").trim() : choice.id === draft.category_id || Boolean(draft.category_name) && choice.name.localeCompare(draft.category_name, undefined, { sensitivity: "base" }) === 0;
-      return `<button type="button" class="selection-chip ${selected ? "selected" : ""}" data-selection-option="${escapeHtml(choice.id)}" aria-pressed="${selected}" style="${choice.color ? `--selection-color:${escapeHtml(choice.color)};--selection-text:${categoryTextColor(choice.color)}` : ""}"><ha-icon icon="${escapeHtml(choice.icon || (popup.kind === "labels" ? "mdi:tag-outline" : "mdi:shape-outline"))}"></ha-icon><span>${escapeHtml(choice.name)}${choice.hint ? `<small>${escapeHtml(choice.hint)}</small>` : ""}</span>${selected ? '<ha-icon class="selection-check" icon="mdi:check"></ha-icon>' : ""}</button>`;
-    }).join("") : `<p class="field-help">${haListManagerInventoryCardText("selection.empty", {}, this._hass)}</p>`;
+      return `<button type="button" class="selection-chip ${selected ? "selected" : ""}" data-selection-option="${escapeHtml(choice.id)}" aria-pressed="${selected}" style="${choice.color ? `--selection-color:${escapeHtml(choice.color)};--selection-text:${categoryTextColor(choice.color)}` : ""}"><ha-icon icon="${escapeHtml(choice.icon || (popup.kind === "labels" ? "mdi:tag-outline" : "mdi:shape-outline"))}"></ha-icon><span>${escapeHtml(choice.name)}${popup.kind === "labels" ? globalThis.HaListManagerDialogSections.labelMarker(choice, haListManagerInventoryCardText("labels.filter_only", {}, this._hass)) : ""}${choice.hint ? `<small>${escapeHtml(choice.hint)}</small>` : ""}</span>${selected ? '<ha-icon class="selection-check" icon="mdi:check"></ha-icon>' : ""}</button>`;
+    };
+    return options.length ? (popup.kind === "labels" ? globalThis.HaListManagerDialogSections.renderLabelGroups(options, renderOption, haListManagerInventoryCardText("labels.filter_only", {}, this._hass), haListManagerInventoryCardText("labels.other", {}, this._hass)) : options.map(renderOption).join("")) : `<p class="field-help">${haListManagerInventoryCardText("selection.empty", {}, this._hass)}</p>`;
   }
 
   _renderSelectionPopup() {
@@ -2736,7 +2790,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     });
     if (result.local) Object.assign(this._dialog.draft, { original_name: product.original_name || product.name || this._dialog.draft.original_name, brand: product.brand || "", package_quantity: product.package_quantity || "", image_url: product.image_url || "", off_changes: [] });
     else this._stageProductRefresh(this._dialog.draft, product);
-    this._setDialogStatus(keepCustomName ? haListManagerInventoryCardText("ui.product_data_loaded_unsaved", {}, this._hass) : (result.local ? haListManagerInventoryCardText("products.local_match_found", {}, this._hass) : haListManagerInventoryCardText("ui.product_data_loaded_unsaved", {}, this._hass)), "success", "ean");
+    this._setDialogStatus(keepCustomName ? haListManagerInventoryCardText(result.lookup_source === "custom" ? "product_source.loaded_custom" : "product_source.loaded_off", {}, this._hass) : (result.local ? haListManagerInventoryCardText("products.local_match_found", {}, this._hass) : haListManagerInventoryCardText(result.lookup_source === "custom" ? "product_source.loaded_custom" : "product_source.loaded_off", {}, this._hass)), "success", "ean");
     this._render();
   }
 
@@ -2744,7 +2798,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     const knownLabels = [...this._labels, ...((this._dialog?.entry?.product?.labels) || [])].filter((label, index, all) => all.findIndex((item) => item.id === label.id) === index);
     const labels = this._labels.filter((label) => this._selectionLabelAllowed(label));
     const selected = knownLabels.filter((label) => selectedIds.includes(label.id) && labels.some((available) => available.id === label.id));
-    const chips = selected.map((label) => `<button type="button" class="selected-label" data-remove-label="${escapeHtml(label.id)}" style="${label.color ? `--label-color:${escapeHtml(label.color)}` : ""}" title="${haListManagerInventoryCardText("ui.remove_named", {p0:(escapeHtml(label.name))}, this._hass)}"><ha-icon icon="${escapeHtml(label.icon || "mdi:label-outline")}"></ha-icon><span>${escapeHtml(label.name)}</span><ha-icon class="remove-label" icon="mdi:close"></ha-icon></button>`).join("");
+    const chips = selected.map((label) => `<button type="button" class="selected-label" data-remove-label="${escapeHtml(label.id)}" style="${label.color ? `--label-color:${escapeHtml(label.color)}` : ""}" title="${haListManagerInventoryCardText("ui.remove_named", {p0:(escapeHtml(label.name))}, this._hass)}"><ha-icon icon="${escapeHtml(label.icon || "mdi:label-outline")}"></ha-icon><span>${escapeHtml(label.name)}${globalThis.HaListManagerDialogSections.labelMarker(label, haListManagerInventoryCardText("labels.filter_only", {}, this._hass))}</span><ha-icon class="remove-label" icon="mdi:close"></ha-icon></button>`).join("");
     return `<div class="label-selector"><span class="selection-field-heading">${haListManagerInventoryCardText("ui.labels_optional", {}, this._hass)}</span>${chips ? `<div class="selected-labels">${chips}</div>` : ""}<div class="label-combo"><div class="label-search"><ha-icon icon="mdi:magnify"></ha-icon><input type="text" placeholder="${haListManagerInventoryCardText("ui.browse_labels", {}, this._hass)}" autocomplete="off" data-label-input ${!labels.length ? "disabled" : ""}>${this._selectionButton("labels")}</div><div class="label-picker-options" data-label-options hidden></div></div>${!labels.length ? `<p class="field-help">${haListManagerInventoryCardText("labels.none_created", {}, this._hass)}</p>` : ""}</div>`;
   }
 
@@ -2831,7 +2885,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     const renderOptions = () => {
       const available = matches();
       menu.innerHTML = available.length
-        ? available.map((label) => `<button type="button" data-label-option="${escapeHtml(label.id)}" style="${label.color ? `--label-color:${escapeHtml(label.color)}` : ""}"><span class="label-option-icon"><ha-icon icon="${escapeHtml(label.icon || "mdi:label-outline")}"></ha-icon></span><span><strong>${escapeHtml(label.name)}</strong><small>${escapeHtml(label.scope === "global" ? haListManagerInventoryCardText("ui.global", {}, this._hass) : label.scope === "list" ? haListManagerInventoryCardText("inventory.this_inventory", {}, this._hass) : haListManagerInventoryCardText("ui.inventory", {}, this._hass))}</small></span></button>`).join("")
+        ? available.map((label) => `<button type="button" data-label-option="${escapeHtml(label.id)}" style="${label.color ? `--label-color:${escapeHtml(label.color)}` : ""}"><span class="label-option-icon"><ha-icon icon="${escapeHtml(label.icon || "mdi:label-outline")}"></ha-icon></span><span><strong>${escapeHtml(label.name)}${globalThis.HaListManagerDialogSections.labelMarker(label, haListManagerInventoryCardText("labels.filter_label", {}, this._hass))}</strong><small>${escapeHtml(label.scope === "global" ? haListManagerInventoryCardText("ui.global", {}, this._hass) : label.scope === "list" ? haListManagerInventoryCardText("inventory.this_inventory", {}, this._hass) : haListManagerInventoryCardText("ui.inventory", {}, this._hass))}${label.hide_in_items ? ` – ${haListManagerInventoryCardText("labels.filter_label", {}, this._hass)}` : ""}</small></span></button>`).join("")
         : `<p class="label-empty">${haListManagerInventoryCardText("labels.no_matches", {}, this._hass)}</p>`;
       menu.hidden = false;
       menu.querySelectorAll("[data-label-option]").forEach((button) => button.addEventListener("mousedown", (event) => {
@@ -2862,6 +2916,13 @@ class HaListManagerInventoryCard extends HTMLElement {
   }
 
   async _saveDialog() {
+    if (this._dialogSavePending || this._busy) return;
+    this._dialogSavePending = true;
+    try { return await this._saveDialogDraft(); }
+    finally { this._dialogSavePending = false; }
+  }
+
+  async _saveDialogDraft() {
     this._syncDialogDraft();
     const draft = this._dialog?.draft;
     if (!draft || this._dialog.pendingScan && !this._canEditPendingScan()) return;
@@ -2888,7 +2949,7 @@ class HaListManagerInventoryCard extends HTMLElement {
       const dialog = this._dialog;
       if (!String(draft.name).trim()) { this._setDialogStatus(haListManagerInventoryCardText("errors.enter_product_name", {}, this._hass), "error"); this._render(); return; }
       const knownLabels = [...this._labels, ...(this._dialog.entry.product.labels || [])].filter((label, index, all) => all.findIndex((item) => item.id === label.id) === index);
-      const result = await this._run(() => client.updateProduct({ ...dialog.entry.product, ...draft, labels: knownLabels.filter((label) => (draft.label_ids || []).includes(label.id)), name: draft.name.trim() }, this._listId()), haListManagerInventoryCardText("errors.product_save_failed", {}, this._hass));
+      const result = await this._run(() => globalThis.HaListManagerProductEditor.saveProduct(this, options => client.updateProduct({ ...dialog.entry.product, ...draft, labels: knownLabels.filter((label) => (draft.label_ids || []).includes(label.id)), name: draft.name.trim() }, this._listId(), options)), haListManagerInventoryCardText("errors.product_save_failed", {}, this._hass));
       if (result?.product) {
         this._products = this._products.map((product) => product.id === result.product.id ? result.product : product);
         this._entries = this._entries.map((entry) => entry.product_id === result.product.id ? { ...entry, product: result.product } : entry);
@@ -2929,6 +2990,7 @@ class HaListManagerInventoryCard extends HTMLElement {
       if (!String(draft.name).trim()) { this._setDialogStatus(haListManagerInventoryCardText("errors.enter_product_name", {}, this._hass), "error"); this._render(); return; }
       const value = draft.ean?.trim() || draft.name.trim();
       const pendingScan = this._dialog.pendingScan;
+      const refocus = pendingScan ? undefined : globalThis.HaListManagerDialogSections.prepareAddFocus(this, "[data-product-input]");
       const defaultScanStock = pendingScan?.action === "add" ? Number(pendingScan.quantity || 1) : 0;
       const details = { corrected_stock: pendingScan && (pendingScan.action === "correct" || stock !== defaultScanStock) ? stock : null, minimum_stock: minimum, category_id: draft.category_id || null, category: draft.category_id ? null : (draft.category_name?.trim() || null), name: draft.name.trim(), original_name: draft.original_name?.trim() || null, brand: draft.brand?.trim() || null, package_quantity: draft.package_quantity?.trim() || null, product_category: null, image_url: draft.image_url?.trim() || null, label_ids: draft.label_ids || [] };
       const result = await this._run(() => pendingScan
@@ -2945,6 +3007,9 @@ class HaListManagerInventoryCard extends HTMLElement {
         this._inputValue = "";
         this._selectedProduct = null;
         this._touchModeTimer();
+        this._render(Boolean(refocus));
+        refocus?.();
+        return;
       }
     }
     this._render();
@@ -3113,8 +3178,9 @@ class HaListManagerInventoryCard extends HTMLElement {
   }
 
   _renderLabelBadges(labels) {
+    labels = labels.filter(label => !label.hide_in_items || this._config.show_hidden_labels);
     if (!labels.length) return "";
-    return `<span class="labels">${labels.map((label) => `<span class="label-chip" style="${label.color ? `--label-color:${escapeHtml(label.color)}` : ""}"><ha-icon icon="${escapeHtml(label.icon || "mdi:label-outline")}"></ha-icon>${escapeHtml(label.name)}</span>`).join("")}</span>`;
+    return `<span class="labels">${labels.map((label) => `<span class="label-chip" style="${label.color ? `--label-color:${escapeHtml(label.color)}` : ""}"><ha-icon icon="${escapeHtml(label.icon || "mdi:label-outline")}"></ha-icon>${escapeHtml(label.name)}${globalThis.HaListManagerDialogSections.labelMarker(label, haListManagerInventoryCardText("labels.filter_only", {}, this._hass))}</span>`).join("")}</span>`;
   }
 
   _passesFilter(unit) {
@@ -3127,14 +3193,12 @@ class HaListManagerInventoryCard extends HTMLElement {
       const key = category?.id || "__uncategorized__";
       if (!this._selectedCategoryIds.has(key)) return false;
     }
-    if (this._selectedLabelIds !== null) {
-      const labelKeys = this._unitLabelKeys(unit);
-      if (![...labelKeys].some((key) => this._selectedLabelIds.has(key))) return false;
-    }
-    if (this._filter === "zero" && entry.stock !== 0) return false;
-    if (this._filter === "zero_one" && (entry.stock < 0 || entry.stock > 1)) return false;
-    if (this._filter === "minimum" && (entry.minimum_stock === null || entry.stock > entry.minimum_stock)) return false;
-    if (this._filter === "below" && (entry.minimum_stock === null || entry.stock >= entry.minimum_stock)) return false;
+    if (!this._matchesLabelFilter({labels:this._unitLabels(unit)},this._renderMemo("active-label-filter",()=>this._activeLabelFilter()))) return false;
+    const stockFilter = this._filterMode();
+    if (stockFilter === "zero" && entry.stock !== 0) return false;
+    if (stockFilter === "zero_one" && (entry.stock < 0 || entry.stock > 1)) return false;
+    if (stockFilter === "minimum" && (entry.minimum_stock === null || entry.stock > entry.minimum_stock)) return false;
+    if (stockFilter === "below" && (entry.minimum_stock === null || entry.stock >= entry.minimum_stock)) return false;
     return true;
   }
 
@@ -3235,7 +3299,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     if (window.__shoppingListImprovedPdfExporterPromise) return window.__shoppingListImprovedPdfExporterPromise;
     window.__shoppingListImprovedPdfExporterPromise = new Promise((resolve, reject) => {
       const script = document.createElement("script");
-      script.src = `/ha_list_manager_static/ha-list-manager-pdf-export.js?v=${CARD_VERSION}`;
+      script.src = globalThis.HaListManagerFrontendRefresh.assetUrl("ha-list-manager-pdf-export.js");
       script.async = true;
       script.onload = () => window.HaListManagerPdfExporter
         ? resolve(window.HaListManagerPdfExporter)
@@ -3353,7 +3417,7 @@ class HaListManagerInventoryCard extends HTMLElement {
   }
 
   _renderOverlayMarkup() {
-    return `<div data-inventory-dialog-region style="display:contents">${this._renderDialogContents()}</div><div data-inventory-chip-overlay style="display:contents">${this._renderChipDialog()}</div>${this._renderSelectionPopup()}`;
+    return `<div data-inventory-dialog-region style="display:contents">${this._renderDialogContents()}</div><div data-inventory-chip-overlay style="display:contents">${this._renderChipDialog()}</div>${this._renderSelectionPopup()}${this._renderLabelFilterDialog()}`;
   }
 
   _renderDialogRegion() {
@@ -3471,12 +3535,6 @@ class HaListManagerInventoryCard extends HTMLElement {
     const categoryLabel = this._selectedCategoryIds === null ? haListManagerInventoryCardText("ui.all_categories", {}, this._hass) : haListManagerInventoryCardText("ui.category_selection_count", {p0:(selectedCount), p1:(categoryKeys.length)}, this._hass);
     const choice = (key, name, icon = "mdi:shape-outline") => `<label class="category-choice"><input type="checkbox" data-category-choice="${escapeHtml(key)}" ${this._selectedCategoryIds === null || this._selectedCategoryIds.has(key) ? "checked" : ""}><ha-icon icon="${escapeHtml(icon)}"></ha-icon><span>${escapeHtml(name)}</span></label>`;
     const choices = choice("__uncategorized__", haListManagerInventoryCardText("ui.general", {}, this._hass), "mdi:shape-outline") + availableCategories.sort((a, b) => this._compareCategories(a, b)).map((category) => choice(category.id, category.name, category.icon || "mdi:shape-outline")).join("");
-    const labelKeys = ["__unlabeled__", ...this._labels.map((label) => label.id)];
-    const selectedLabelCount = this._selectedLabelIds === null ? labelKeys.length : this._selectedLabelIds.size;
-    const labelFilterLabel = this._selectedLabelIds === null ? haListManagerInventoryCardText("ui.all_labels", {}, this._hass) : haListManagerInventoryCardText("ui.selected_label_count", {p0:(selectedLabelCount), p1:(labelKeys.length)}, this._hass);
-    const labelChoice = (key, name, icon = "mdi:label-outline", color = "") => `<label class="category-choice label-filter-choice" style="${color ? `--label-color:${escapeHtml(color)}` : ""}"><input type="checkbox" data-label-choice="${escapeHtml(key)}" ${this._selectedLabelIds === null || this._selectedLabelIds.has(key) ? "checked" : ""}><ha-icon icon="${escapeHtml(icon)}"></ha-icon><span>${escapeHtml(name)}</span></label>`;
-    const labelChoices = labelChoice("__unlabeled__", haListManagerInventoryCardText("ui.without_label", {}, this._hass), "mdi:label-off-outline") + [...this._labels].sort((a, b) => this._compareNames(a.name, b.name, false, null)).map((label) => labelChoice(label.id, label.name, label.icon || "mdi:label-outline", label.color || "")).join("");
-    const filterLabel = ({ all: haListManagerInventoryCardText("ui.all", {}, this._hass), zero: haListManagerInventoryCardText("ui.zero_stock", {}, this._hass), zero_one: haListManagerInventoryCardText("inventory.stock_zero_to_one", {}, this._hass), minimum: haListManagerInventoryCardText("ui.at_or_below_minimum_stock", {}, this._hass), below: "< Mindestbestand" })[this._filter] || haListManagerInventoryCardText("ui.all", {}, this._hass);
     const categoryGroups = this._groups().filter(({ flat, units }) => !flat && units.length);
     const allCategoriesExpanded = this._allCategoriesExpanded(categoryGroups);
     const categoryToggleLabel = haListManagerInventoryCardText(this._groupingMode() === "labels" ? "ui.all_labels_count" : "ui.all_categories_count", {p0:(allCategoriesExpanded ? haListManagerInventoryCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerInventoryCardText("ui.expand_lowercase", {}, this._hass))}, this._hass);
@@ -3485,14 +3543,13 @@ class HaListManagerInventoryCard extends HTMLElement {
     const groupingLabel = haListManagerInventoryCardText(labelsGrouped ? "ui.group_by_categories" : "ui.group_by_labels", {}, this._hass);
     const groupingToggle = this._groupingEnabled() ? `<button type="button" class="tool-button ${labelsGrouped ? "active" : ""}" data-toggle-grouping aria-pressed="${labelsGrouped}" aria-label="${escapeHtml(groupingLabel)}" title="${escapeHtml(groupingLabel)}"><ha-icon icon="mdi:${labelsGrouped ? "label-multiple-outline" : "shape-outline"}"></ha-icon></button>` : "";
     const pendingButton = `<button class="tool-button text-button pending-scans-button" data-open-pending-scans ${this._pendingScans.length ? "" : "hidden"}><ha-icon icon="mdi:barcode-scan"></ha-icon><span>${haListManagerInventoryCardText("scanner.open_scan_count", {p0:(this._pendingScans.length)}, this._hass)}</span></button>`;
-    const stockFilter = this._config.show_stock_filter_button === false ? "" : `<label class="filter ${this._filter !== "all" ? "active" : ""}" title="${haListManagerInventoryCardText("inventory.stock_filter_value", {p0:(escapeHtml(filterLabel))}, this._hass)}"><ha-icon icon="mdi:filter-variant"></ha-icon><select data-filter aria-label="${haListManagerInventoryCardText("inventory.stock_filter_value", {p0:(escapeHtml(filterLabel))}, this._hass)}"><option value="all">${haListManagerInventoryCardText("ui.all", {}, this._hass)}</option><option value="zero">${haListManagerInventoryCardText("ui.zero_stock", {}, this._hass)}</option><option value="zero_one">${haListManagerInventoryCardText("inventory.stock_zero_to_one", {}, this._hass)}</option><option value="minimum">${haListManagerInventoryCardText("ui.at_or_below_minimum_stock", {}, this._hass)}</option><option value="below">${haListManagerInventoryCardText("ui.below_minimum_stock", {}, this._hass)}</option></select></label>`;
+    const stockFilter = this._renderFilterButton();
     const hiddenToggle = this._config.show_hidden_button === false ? "" : `<button class="tool-button ${this._showHidden ? "active" : ""}" data-toggle-hidden title="${haListManagerInventoryCardText("ui.hidden_items", {}, this._hass)}"><ha-icon icon="mdi:eye-off-outline"></ha-icon></button>`;
     const detailsToggle = this._config.show_details_button === false ? "" : `<button class="tool-button ${this._showDetails ? "active" : ""}" data-toggle-details title="${haListManagerInventoryCardText("ui.show_product_details", {}, this._hass)}"><ha-icon icon="mdi:text-box-outline"></ha-icon></button>`;
-    const labelFilter = this._config.show_label_filter_button === false ? "" : `<div class="label-filter"><button type="button" class="tool-button text-button toolbar-filter-button ${this._selectedLabelIds !== null ? "active" : ""}" data-toggle-label-menu aria-label="${escapeHtml(labelFilterLabel)}" title="${escapeHtml(labelFilterLabel)}"><ha-icon icon="mdi:label-multiple-outline"></ha-icon><span>${escapeHtml(labelFilterLabel)}</span><ha-icon class="filter-menu-chevron" icon="mdi:menu-down"></ha-icon></button>${this._labelMenuOpen ? `<div class="label-menu"><div class="category-menu-actions"><button type="button" data-label-all>${haListManagerInventoryCardText("ui.select_all", {}, this._hass)}</button><button type="button" data-label-none>${haListManagerInventoryCardText("ui.select_none", {}, this._hass)}</button></div><div class="category-choice-list">${labelChoices}</div></div>` : ""}</div>`;
     const categoryFilter = this._config.show_category_filter_button === false ? "" : `<div class="category-filter"><button type="button" class="tool-button text-button toolbar-filter-button ${this._selectedCategoryIds !== null ? "active" : ""}" data-toggle-category-menu aria-label="${escapeHtml(categoryLabel)}" title="${escapeHtml(categoryLabel)}"><ha-icon icon="mdi:shape-outline"></ha-icon><span>${escapeHtml(categoryLabel)}</span><ha-icon class="filter-menu-chevron" icon="mdi:menu-down"></ha-icon></button>${this._categoryMenuOpen ? `<div class="category-menu"><div class="category-menu-actions"><button type="button" data-category-all>${haListManagerInventoryCardText("ui.select_all", {}, this._hass)}</button><button type="button" data-category-none>${haListManagerInventoryCardText("ui.select_none", {}, this._hass)}</button></div><div class="category-choice-list">${choices}</div>${this._groupingEnabled() ? "" : `<label class="category-choice category-group-choice"><input type="checkbox" data-flat-categories ${!this._groupCategories ? "checked" : ""}><ha-icon icon="mdi:format-list-bulleted"></ha-icon><span>${haListManagerInventoryCardText("ui.no_category_grouping", {}, this._hass)}</span></label>`}</div>` : ""}</div>`;
-    if (!stockFilter && !hiddenToggle && !detailsToggle && !categoryToggle && !groupingToggle && !labelFilter && !categoryFilter && !this._pendingScans.length) return "";
+    if (!stockFilter && !hiddenToggle && !detailsToggle && !categoryToggle && !groupingToggle && !categoryFilter && !this._pendingScans.length) return "";
     const tools = `${stockFilter}${hiddenToggle}${detailsToggle}${categoryToggle}${groupingToggle}${pendingButton}`;
-    const filters = `${labelFilter}${categoryFilter}`;
+    const filters = categoryFilter;
     return tools || filters ? `<div class="toolbar">${tools ? `<div class="tools">${tools}</div>` : ""}${filters ? `<div class="toolbar-filters">${filters}</div>` : ""}</div>` : "";
   }
 
@@ -3529,7 +3586,8 @@ class HaListManagerInventoryCard extends HTMLElement {
     const borderColor = useImportantColor && chip.browser ? this._configuredChipColor(this._config.chip_color_browser_rgb, "rgb(121, 85, 72)") : null;
     const style = `${color ? `--chip-color:${escapeHtml(color)};` : ""}${borderColor ? `--chip-border-color:${escapeHtml(borderColor)};` : ""}`;
     const title = chip.browser ? haListManagerInventoryCardText("ui.use_named_hold_actions", {p0:(chip.name)}, this._hass) : chip.product_id ? haListManagerInventoryCardText("ui.use_product_named", {p0:(chip.product_name || chip.name)}, this._hass) : haListManagerInventoryCardText("ui.use_named", {p0:(chip.name)}, this._hass);
-    return `<button type="button" class="quick-chip ${dialog ? "dialog-chip " : ""}${chip.browser ? "browser-chip " : ""}${color ? "colored" : ""}" data-${dialog ? "dialog-" : "quick-"}chip="${escapeHtml(chip.id)}" style="${style}" title="${escapeHtml(title)}">${escapeHtml(chip.name)}</button>`;
+    const listedHint = chip.listed ? " · " + haListManagerInventoryCardText("chips.already_listed", {}, this._hass) : "";
+    return `<button type="button" class="${chip.listed ? "chip-listed " : ""}quick-chip ${dialog ? "dialog-chip " : ""}${chip.browser ? "browser-chip " : ""}${color ? "colored" : ""}" data-${dialog ? "dialog-" : "quick-"}chip="${escapeHtml(chip.id)}" style="${style}" title="${escapeHtml(title + listedHint)}">${escapeHtml(chip.name)}</button>`;
   }
   _renderChipCategoryGroups(chips, dialog = false) {
     const queryOpensGroups = !dialog && this._config.filter_chips !== false && Boolean(this._inputValue.trim());
@@ -3562,24 +3620,25 @@ class HaListManagerInventoryCard extends HTMLElement {
     }).join("")}</div>`;
   }
   _renderChips() {
-    if (this._config.show_chips === false || !this._displayChips().length) return "";
+    const filters=this._renderLabelFilterControls();
+    if (this._config.show_chips === false || !this._displayChips().length) return filters ? `<aside class="quick-chips-panel label-filter-only">${filters}</aside>` : "";
     const filtered = this._filteredChips();
     if (this._categoryChipsEnabled()) {
       const content = filtered.length ? this._renderChipCategoryGroups(filtered) : `<span class="chips-empty">${haListManagerInventoryCardText("ui.no_quick_entry_matches", {}, this._hass)}</span>`;
       const allExpanded = this._allChipCategoriesExpanded(filtered);
-      return `<aside class="quick-chips-panel category-chip-view" aria-label="${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)}"><h3>${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)} <button type="button" class="chip-category-toggle-all" data-toggle-chip-categories aria-expanded="${allExpanded}" aria-label="${haListManagerInventoryCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerInventoryCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerInventoryCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}" title="${haListManagerInventoryCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerInventoryCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerInventoryCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}">${filtered.length}</button></h3>${content}</aside>`;
+      return `<aside class="quick-chips-panel category-chip-view" aria-label="${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)}">${filters}<h3>${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)} <button type="button" class="chip-category-toggle-all" data-toggle-chip-categories aria-expanded="${allExpanded}" aria-label="${haListManagerInventoryCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerInventoryCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerInventoryCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}" title="${haListManagerInventoryCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerInventoryCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerInventoryCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}">${filtered.length}</button></h3>${content}</aside>`;
     }
     const limit = this._config.chips_limit;
     const visible = this._chipsExpanded ? filtered : filtered.slice(0, limit);
     const remaining = Math.max(0, filtered.length - limit);
     const toggle = filtered.length > limit ? `<button type="button" class="chips-toggle" data-toggle-chips><ha-icon icon="mdi:chevron-${this._chipsExpanded ? "up" : "down"}"></ha-icon>${this._chipsExpanded ? haListManagerInventoryCardText("ui.show_less", {}, this._hass) : limit === 0 ? haListManagerInventoryCardText("ui.show_chip_count", {p0:(remaining)}, this._hass) : haListManagerInventoryCardText("ui.show_more_count", {p0:(remaining)}, this._hass)}</button>` : "";
-    return `<aside class="quick-chips-panel" aria-label="${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)}"><h3>${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)} <span>${filtered.length}</span></h3><div class="chip-list">${visible.map((chip) => this._renderChipButton(chip)).join("") || `<span class="chips-empty">${haListManagerInventoryCardText("ui.no_quick_entry_matches", {}, this._hass)}</span>`}</div>${toggle}</aside>`;
+    return `<aside class="quick-chips-panel" aria-label="${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)}">${filters}<h3>${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)} <span>${filtered.length}</span></h3><div class="chip-list">${visible.map((chip) => this._renderChipButton(chip)).join("") || `<span class="chips-empty">${haListManagerInventoryCardText("ui.no_quick_entry_matches", {}, this._hass)}</span>`}</div>${toggle}</aside>`;
   }
   _renderChipDialog() {
     if (!this._chipDialog) return "";
-    const chips = this._displayChips();
-    const content = this._categoryChipsEnabled() ? this._renderChipCategoryGroups(chips, true) : `<div class="dialog-chip-grid">${chips.map((chip) => this._renderChipButton(chip, true)).join("")}</div>`;
-    return `<div class="backdrop chip-dialog-backdrop" data-close-chip-dialog><section class="dialog chip-dialog" role="dialog" aria-modal="true"><div class="dialog-header"><div><h3>${haListManagerInventoryCardText("ui.quick_entries", {}, this._hass)}</h3><p class="field-help">${haListManagerInventoryCardText("ui.inventory_content_summary", {p0:(chips.length), p1:(chips.length === 1 ? haListManagerInventoryCardText("ui.chip", {}, this._hass) : haListManagerInventoryCardText("ui.chips", {}, this._hass))}, this._hass)}</p></div><button class="icon-button" data-close-chip-dialog title="${haListManagerInventoryCardText("ui.close", {}, this._hass)}"><ha-icon icon="mdi:close"></ha-icon></button></div>${content}</section></div>`;
+    const chips=this._displayChips();
+    const content=this._categoryChipsEnabled() ? this._renderChipCategoryGroups(chips,true) : `<div class="dialog-chip-grid">${chips.map(chip=>this._renderChipButton(chip,true)).join("")}</div>`;
+    return `<div class="backdrop chip-dialog-backdrop" data-close-chip-dialog><section class="dialog chip-dialog" role="dialog" aria-modal="true"><header><h2>${haListManagerInventoryCardText("ui.quick_entries",{},this._hass)}</h2>${this._config.show_label_filter_button !== false ? `<button type="button" class="filter-header-button" data-open-label-filter><ha-icon icon="mdi:filter-variant"></ha-icon>${this._filterText("open_button")}</button>` : ""}<button class="icon-button" data-close-chip-dialog aria-label="${haListManagerInventoryCardText("ui.close",{},this._hass)}"><ha-icon icon="mdi:close"></ha-icon></button></header>${this._renderLabelFilterControls()}<section class="dialog-chip-section"><h3>${haListManagerInventoryCardText("ui.chips",{},this._hass)} <span>${chips.length}</span></h3>${content}</section></section></div>`;
   }
   _renderBrowserChipMenu() {
     const menu = this._browserChipMenu;
@@ -3815,15 +3874,15 @@ class HaListManagerInventoryCard extends HTMLElement {
       const inventoryHeader = `<div class="inventory-header">${titleHeader}${headerActions}</div>`;
       const scannerTargetButton = this._config.show_scanner_target_button === false ? "" : `<button class="mode-button scanner ${scannerActive ? "active" : ""}" type="button" title="${scannerActive ? haListManagerInventoryCardText("scanner.deactivate_target", {}, this._hass) : haListManagerInventoryCardText("scanner.activate_this_inventory", {}, this._hass)}" data-toggle-scanner-target><ha-icon icon="mdi:qrcode-scan"></ha-icon></button>`;
       const modePanel = this._config.show_mode_toggle !== false && modePanelExpanded ? `<div class="mode-panel"><div class="modes">${Object.entries(MODES(this._hass)).map(([key, value]) => `<button type="button" class="mode-button mode-${key} ${key === this._mode ? "active" : ""}" style="--mode-color:${value.color}" data-mode="${key}"><ha-icon icon="${value.icon}"></ha-icon><span data-mode-label="${key}">${value.label}${key === this._mode && this._modeRemaining ? ` (${this._modeRemaining})` : ""}</span></button>`).join("")}${scannerTargetButton}</div><p>${escapeHtml(scannerHint)}</p></div>` : "";
-      const showChipButton = this._config.show_chip_popup_button !== false && this._displayChips().length;
+      const showChipButton = this._config.show_chip_popup_button !== false && (this._config.show_label_filter_button !== false || this._displayChips().length);
       const inputActions = `<button type="button" class="clear-input ${showChipButton ? "with-chip-trigger" : ""}" data-clear-input aria-label="${haListManagerInventoryCardText("ui.clear_input", {}, this._hass)}" title="${haListManagerInventoryCardText("ui.clear_input", {}, this._hass)}" ${this._inputValue ? "" : "hidden"}><ha-icon icon="mdi:close-circle"></ha-icon></button>${showChipButton ? `<button type="button" class="chip-popup-trigger" data-open-chip-dialog aria-label="${haListManagerInventoryCardText("chips.open", {}, this._hass)}" title="${haListManagerInventoryCardText("chips.open", {}, this._hass)}"><ha-icon icon="mdi:gesture-tap-button"></ha-icon></button>` : ""}`;
       this._saveInventoryUndo();
       const undoAction = this._lastInventoryBooking && this._lastInventoryBooking.listId === this._listId() && this._lastInventoryBooking.expires > Date.now() ? `<button type="button" class="tool-button" data-undo-booking><ha-icon icon="mdi:undo-variant"></ha-icon><span>${haListManagerInventoryCardText("ui.undo_countdown_prefix", {}, this._hass)}<span data-undo-countdown>${Math.max(0, Math.ceil((this._lastInventoryBooking.expires - Date.now()) / 1000))} s</span>)</span></button>` : "";
       const actionStatus = this._actionStatus ? this._messageMarkup(this._actionStatus, "action", "inventory-action-status", "check-circle-outline", undoAction) : undoAction ? `<div class="inventory-action-status inventory-undo-only">${undoAction}</div>` : "";
       const quantityInput = this._config.show_quantity_box === false ? "" : `<input class="quantity" type="number" min="1" step="1" value="1" placeholder="${haListManagerInventoryCardText("ui.count", {}, this._hass)}" data-quantity>`;
       const submitButton = this._config.show_submit_button === false ? "" : `<button class="action-button" type="button" data-action>${escapeHtml(mode.label)}</button>`;
-      const cameraButton = this._config.show_camera_scan_button === false ? "" : `<button class="scan-button" type="button" title="${haListManagerInventoryCardText("ui.scan_ean_camera", {}, this._hass)}" data-camera-scan><ha-icon icon="mdi:qrcode-scan"></ha-icon></button>`;
-      const inputBlock = `<div class="input-row">${quantityInput}<div class="product-input"><input class="${showChipButton ? "has-chip-trigger" : ""}" type="text" value="${escapeHtml(this._inputValue)}" placeholder="${haListManagerInventoryCardText("ui.item_or_ean", {}, this._hass)}" autocomplete="off" data-product-input>${inputActions}<div class="suggestions" data-suggestions hidden></div></div>${submitButton}${cameraButton}</div>${actionStatus}`;
+      const cameraButton = this._config.show_camera_scan_button === false ? "" : `<button class="camera-scan-trigger" type="button" title="${haListManagerInventoryCardText("scan.camera", {}, this._hass)}" aria-label="${haListManagerInventoryCardText("scan.camera", {}, this._hass)}" data-camera-scan><ha-icon icon="mdi:camera"></ha-icon></button>`;
+      const inputBlock = `<div class="input-row">${quantityInput}<div class="product-input ${cameraButton ? "with-camera" : ""}"><input class="${showChipButton ? "has-chip-trigger" : ""}" type="text" value="${escapeHtml(this._inputValue)}" placeholder="${haListManagerInventoryCardText("ui.item_or_ean", {}, this._hass)}" autocomplete="off" data-product-input>${inputActions}${cameraButton}<div class="suggestions" data-suggestions hidden></div></div>${submitButton}</div>${actionStatus}`;
       const toolbar = this._renderToolbar();
       const registrationButton = this._registrationOffer && this._mode === "correct" && this._registrationOffer.value === this._inputValue.trim() && this._error === this._registrationOffer.message ? `<button type="button" class="tool-button" data-register-missing>${haListManagerInventoryCardText("ui.register", {}, this._hass)}</button>` : "";
       const beforeEntries = `${this._config.input_row_position === "bottom" ? "" : inputBlock}${this._config.option_row_position === "bottom" ? "" : toolbar}${selectionBar}${this._messageMarkup(this._error, "error", "error", "alert-circle-outline", registrationButton)}`;
@@ -3832,8 +3891,14 @@ class HaListManagerInventoryCard extends HTMLElement {
       const cardBody = collapsed ? "" : `<div class="inventory-card-layout"><div class="inventory-list-column">${listContent}</div>${this._renderChips()}</div>`;
       const cardClass = `view-${view} chips-position-${this._config.chips_position} ${dividerClass} ${collapsed ? "list-collapsed" : ""}`;
       const cardStyle = `--active-mode-color:${mode.color};${appearanceStyle}`;
+      // Live inventory updates can arrive immediately after a successful add.
+      const focusedInput = this._config.refocus_after_add && !this._dialog
+        && this.shadowRoot.activeElement?.matches("[data-product-input]")
+        ? this.shadowRoot.activeElement : null;
+      const selection = focusedInput ? [focusedInput.selectionStart, focusedInput.selectionEnd] : null;
       const contents = `${inventoryHeader}${cardBody}${this._renderOverlayMarkup()}`;
-      const existingCard = preserveCard ? this.shadowRoot.querySelector("ha-card") : null;
+      this._clearRenderListeners();
+      const existingCard = preserveCard || focusedInput ? this.shadowRoot.querySelector("ha-card") : null;
       if (existingCard) {
         // Keeping HA's card and stylesheet mounted avoids a transient empty
         // host that can reset dashboard layout/scroll during metadata updates.
@@ -3848,6 +3913,11 @@ class HaListManagerInventoryCard extends HTMLElement {
       if (this._controlCodesOpen) this._drawControlCodes();
       this._restoreExpandedScroll();
       const filter = this.shadowRoot.querySelector("[data-filter]"); if (filter) filter.value = this._filter;
+      if (selection) {
+        const input = this.shadowRoot.querySelector("[data-product-input]");
+        input?.focus({ preventScroll: true });
+        input?.setSelectionRange(...selection);
+      }
       this._inventoryViewDirty = false;
     });
   }
@@ -3908,15 +3978,17 @@ class HaListManagerInventoryCard extends HTMLElement {
       if (dialog) {
         const region = this.shadowRoot.querySelector("[data-inventory-chip-overlay]");
         if (!region) { this._render(); return; }
+        this._clearRenderListeners(region);
         region.innerHTML = this._renderChipDialog();
         this._bindEvents(region);
         return;
       }
       const panel = this.shadowRoot.querySelector(".quick-chips-panel");
       if (!panel) return;
+      this._clearRenderListeners(panel);
       panel.outerHTML = this._renderChips();
       const nextPanel = this.shadowRoot.querySelector(".quick-chips-panel");
-      if (nextPanel) this._bindChipActions(nextPanel);
+      if (nextPanel) {globalThis.HaListManagerDialogSections.bindQuick(this);this._bindChipActions(nextPanel);this._bindLabelFilterControls(nextPanel);}
     });
   }
 
@@ -3965,6 +4037,8 @@ class HaListManagerInventoryCard extends HTMLElement {
   }
 
   _bindEvents(root = this.shadowRoot) {
+    globalThis.HaListManagerDialogSections.bindQuick(this, root);
+    this._bindLabelFilter(root);this._bindFilterMenu(root);
     this._bindMessageDismissals(root);
     this._bindSelectionTriggers(root);
     this._bindSelectionPopup(root);
@@ -4019,19 +4093,19 @@ class HaListManagerInventoryCard extends HTMLElement {
       let changed = false;
       if (this._headerMenuOpen && !event.target.closest(".compact-header-actions")) { this._headerMenuOpen = false; changed = true; }
       if (this._categoryMenuOpen && !event.target.closest(".category-filter")) { this._categoryMenuOpen = false; changed = true; }
-      if (this._labelMenuOpen && !event.target.closest(".label-filter")) { this._labelMenuOpen = false; changed = true; }
+      if (this._filterMenuOpen && !event.target.closest(".filter-menu-host")) this._closeFilterMenu();
       if (changed) this._render();
     });
     root.querySelectorAll("[data-mode]").forEach((button) => button.addEventListener("click", () => this._selectMode(button.dataset.mode)));
     root.querySelector("[data-toggle-scanner-target]")?.addEventListener("click", () => this._toggleScannerTarget());
-    root.querySelector("[data-action]")?.addEventListener("click", () => this._performInputAction());
+    root.querySelector("[data-action]")?.addEventListener("click", async () => { if (this._dialog || this._productPicker) return; await this._performInputAction(); });
     root.querySelector("[data-register-missing]")?.addEventListener("click", () => this._registerMissingProduct());
     root.querySelector("[data-camera-scan]")?.addEventListener("click", () => this._startCameraScan());
     const input = root.querySelector("[data-product-input]");
     input?.addEventListener("input", (event) => { this._inputValue = event.target.value; this._selectedProduct = null; this._updateSuggestions(event.target.value); if (this._config.allow_filter) this._refreshInventoryContent(); if (this._config.filter_chips !== false) this._refreshChipContent(); });
     input?.addEventListener("focus", () => this._updateSuggestions(input.value));
     input?.addEventListener("blur", () => setTimeout(() => { const suggestions = root.querySelector("[data-suggestions]"); if (suggestions) suggestions.hidden = true; }, 120));
-    input?.addEventListener("keydown", (event) => { if (event.key === "Enter") this._performInputAction(); });
+    input?.addEventListener("keydown", (event) => { globalThis.HaListManagerDialogSections.handleEnter(this, event, async () => { if (this._dialog || this._productPicker) return; await this._performInputAction(); }); });
     root.querySelector("[data-clear-input]")?.addEventListener("click", () => this._clearInput());
     root.querySelector("[data-open-chip-dialog]")?.addEventListener("click", () => { this._chipDialog = true; this._refreshChipContent(true); });
     this._bindChipActions(root);
@@ -4043,7 +4117,6 @@ class HaListManagerInventoryCard extends HTMLElement {
     root.querySelector("[data-toggle-important-chip]")?.addEventListener("click", () => this._toggleImportantChip(this._browserChipMenu?.chip));
     root.querySelector("[data-cancel-browser-chip-confirmation]")?.addEventListener("click", () => { this._browserChipMenu.confirmAll = false; this._render(); });
     root.querySelector("[data-confirm-delete-browser-chips]")?.addEventListener("click", () => { this._clearBrowserChips(); this._closeBrowserChipMenu(); });
-    root.querySelector("[data-filter]")?.addEventListener("change", (event) => { this._filter = event.target.value; this._render(); });
     root.querySelector("[data-toggle-hidden]")?.addEventListener("click", () => { this._showHidden = !this._showHidden; this._render(); });
     root.querySelector("[data-toggle-details]")?.addEventListener("click", () => { this._showDetails = !this._showDetails; this._render(); });
     root.querySelectorAll("[data-toggle-group-selection]").forEach((button) => button.addEventListener("click", () => { this._headerMenuOpen = false; this._groupSelectionMode = !this._groupSelectionMode; this._selectedEntryIds.clear(); this._render(); }));
@@ -4061,7 +4134,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     }));
     root.querySelectorAll("[data-close-pending-scans]").forEach((button) => button.addEventListener("click", () => { this._pendingScanPicker = false; this._render(); }));
     root.querySelector("[data-pending-scan-backdrop]")?.addEventListener("click", (event) => { if (event.target === event.currentTarget) { this._pendingScanPicker = false; this._render(); } });
-    root.querySelector("[data-toggle-category-menu]")?.addEventListener("click", () => { this._categoryMenuOpen = !this._categoryMenuOpen; this._labelMenuOpen = false; this._render(); });
+    root.querySelector("[data-toggle-category-menu]")?.addEventListener("click", () => { this._categoryMenuOpen = !this._categoryMenuOpen; this._render(); });
     root.querySelector("[data-category-all]")?.addEventListener("click", () => { this._selectedCategoryIds = null; this._render(); });
     root.querySelector("[data-category-none]")?.addEventListener("click", () => { this._selectedCategoryIds = new Set(); this._render(); });
     root.querySelectorAll("[data-category-choice]").forEach((checkbox) => checkbox.addEventListener("change", () => {
@@ -4073,16 +4146,6 @@ class HaListManagerInventoryCard extends HTMLElement {
       this._render();
     }));
     root.querySelector("[data-flat-categories]")?.addEventListener("change", (event) => { this._groupCategories = !event.target.checked; this._render(); });
-    root.querySelector("[data-toggle-label-menu]")?.addEventListener("click", () => { this._labelMenuOpen = !this._labelMenuOpen; this._categoryMenuOpen = false; this._render(); });
-    root.querySelector("[data-label-all]")?.addEventListener("click", () => { this._selectedLabelIds = null; this._render(); });
-    root.querySelector("[data-label-none]")?.addEventListener("click", () => { this._selectedLabelIds = new Set(); this._render(); });
-    root.querySelectorAll("[data-label-choice]").forEach((checkbox) => checkbox.addEventListener("change", () => {
-      const allKeys = new Set(["__unlabeled__", ...this._labels.map((label) => label.id)]);
-      if (this._selectedLabelIds === null) this._selectedLabelIds = new Set(allKeys);
-      if (checkbox.checked) this._selectedLabelIds.add(checkbox.dataset.labelChoice); else this._selectedLabelIds.delete(checkbox.dataset.labelChoice);
-      if (this._selectedLabelIds.size === allKeys.size) this._selectedLabelIds = null;
-      this._render();
-    }));
     this._bindInventoryRowEvents(root);
     root.querySelector("[data-lookup-ean]")?.addEventListener("click", () => this._lookupDialogEan());
     root.querySelectorAll("[data-off-change]").forEach((input) => input.addEventListener("change", () => { this._syncDialogDraft(); this._applyProductRefresh(input.dataset.offChange, input.checked, this._dialog?.draft); }));
@@ -4159,17 +4222,37 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._applyPendingScanControls();
   }
 
-  _styles() { return `
+  _filterPopupHostStyles() { return `.label-filter-backdrop{z-index:1250}.label-filter-dialog{box-sizing:border-box}.label-filter-dialog header,.chip-dialog header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}.label-filter-dialog h2,.chip-dialog header h2{font-size:24px;font-weight:600;margin:0;min-width:0}.label-filter-dialog label{display:flex;flex-direction:column;gap:8px;font-size:14px;color:var(--secondary-text-color)}.label-filter-dialog input{box-sizing:border-box;width:100%;min-width:0;min-height:44px;padding:10px 12px;border:1px solid var(--divider-color);border-radius:8px;color:var(--primary-text-color);background:var(--secondary-background-color);font:inherit}.label-filter-dialog footer{display:flex;flex-wrap:wrap;gap:9px;margin-top:20px}.label-filter-dialog footer button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:42px;padding:8px 16px;border:1px solid var(--divider-color);border-radius:21px;color:var(--primary-text-color);background:var(--card-background-color);font:inherit;cursor:pointer}.label-filter-dialog footer .primary{background:var(--primary-color);border-color:var(--primary-color);color:var(--text-primary-color,#fff)}.label-filter-dialog .danger{color:var(--error-color);border-color:var(--error-color)}.tools>.filter-menu-host>button{display:flex;align-items:center;gap:8px;min-height:38px;padding:7px 11px;border:1px solid var(--divider-color);border-radius:9px;color:var(--primary-text-color);background:var(--card-background-color);font:inherit;cursor:pointer}.tools>.filter-menu-host>button.active{border-color:var(--primary-color);color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))}.tools>.filter-menu-host>button>span{display:none}.view-panel .tools>.filter-menu-host>button>span{display:inline}.tools{overflow:visible}@media(max-width:600px){.chip-dialog header{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px}.chip-dialog header>h2{grid-column:1;grid-row:1}.chip-dialog header>[data-close-chip-dialog]{grid-column:2;grid-row:1}.chip-dialog header>.filter-header-button{grid-column:1/-1;grid-row:2;justify-self:start}}`; }
+
+  _chipStyles() {
+    const size = this._config.chip_font_size;
+    const listedStyle = "ha-card button.chip-listed{opacity:.45}ha-card button.chip-listed:hover{opacity:.7}ha-card button.chip-listed:focus-visible{opacity:1}";
+    if (size == null) return listedStyle;
+    const growth = Math.max(0, size - 16);
+    const gap = 7 + growth / 2;
+    const inline = "ha-card button[data-quick-chip],ha-card button[data-todo-chip],ha-card button[data-dish]";
+    const popup = "ha-card button[data-dialog-chip],ha-card button[data-dialog-todo-chip],ha-card button[data-dialog-dish]";
+    return `${listedStyle}${inline},${popup}{box-sizing:border-box;max-width:100%;font-size:${size}px;line-height:1.35;overflow-wrap:anywhere;touch-action:manipulation}
+      ${inline}{min-height:${32 + growth * 2}px;padding:${4 + growth / 4}px ${11 + growth / 2}px;border-radius:${17 + growth}px}
+      ${popup}{min-height:${38 + growth * 2}px;padding:${6 + growth / 4}px ${13 + growth / 2}px;border-radius:${20 + growth}px}
+      ${inline.split(",").map(selector => `${selector} ha-icon`).join(",")},${popup.split(",").map(selector => `${selector} ha-icon`).join(",")}{--mdc-icon-size:${Math.max(18, size + 2)}px;flex-shrink:0}
+      ha-card .chip-category-items,ha-card .chip-category-flow,ha-card .dialog-chip-grid,ha-card .todo-chip-category-items,ha-card .todo-chip-category-expanded>div,ha-card .todo-chip-flow,ha-card .todo-chip-dialog-grid,ha-card .normal-chips>div,ha-card .dish-chips>div,ha-card .quick-chips>div,ha-card .quick-chips-panel>div,ha-card .todo-chips>div{gap:${gap}px}
+      ha-card .chip-category-header strong,ha-card .chip-category-selector strong,ha-card .todo-chip-category-head strong,ha-card .todo-chip-category-selector strong{font-size:${size}px;line-height:1.35}
+      ha-card button.chip-category-header,ha-card button.chip-category-selector,ha-card button.todo-chip-category-head,ha-card button.todo-chip-category-selector{min-height:${40 + growth * 2}px}`;
+  }
+
+  _styles() { return `.mode-button.scanner.active{color:var(--text-primary-color,#fff)!important;background:var(--success-color,#43a047)!important;border-color:var(--success-color,#43a047)!important}
+
 
     .dismissible-message{display:flex;align-items:center;gap:8px}.dismissible-message>.message-copy{flex:1;min-width:0;overflow-wrap:anywhere}.dismissible-message>.message-dismiss{display:grid;place-items:center;flex:0 0 34px;width:34px;height:34px;min-height:34px;margin-left:auto;padding:0;border:0;border-radius:50%;color:inherit;background:transparent;cursor:pointer}.message-dismiss:hover,.message-dismiss:focus-visible{background:color-mix(in srgb,currentColor 13%,transparent)}.message-dismiss ha-icon{--mdc-icon-size:20px}.inventory-action-status.inventory-undo-only{padding:0;border:0;background:transparent}.category-combo>.selection-trigger,.label-search>.selection-trigger{position:absolute!important;z-index:4;right:4px;top:50%;display:grid;place-items:center;width:34px!important;height:34px!important;min-width:34px!important;min-height:34px!important;padding:0!important;transform:translateY(-50%);border:0!important;border-radius:50%;color:var(--primary-color);background:transparent;cursor:pointer}.picker-with-popup .picker-list-trigger{right:44px!important}.picker-with-popup input{padding-right:86px!important}.selection-trigger:hover,.selection-trigger:focus-visible{background:color-mix(in srgb,var(--primary-color) 14%,transparent)}.selection-trigger ha-icon{--mdc-icon-size:20px}.selection-backdrop{z-index:1400}.selection-dialog{width:min(680px,100%)}.selection-dialog .dialog-header h3{margin:0}.selection-dialog>input{width:100%;margin-top:14px}.selection-options{display:flex;flex-wrap:wrap;align-content:flex-start;gap:9px;max-height:48vh;overflow:auto;margin-top:16px;padding:2px;overscroll-behavior:contain}.selection-options>.selection-chip{display:flex;align-items:center;gap:7px;max-width:100%;min-height:42px;padding:7px 12px;border:1px solid color-mix(in srgb,var(--selection-color,var(--primary-color)) 60%,var(--divider-color));border-radius:22px;color:var(--primary-text-color);background:color-mix(in srgb,var(--selection-color,var(--primary-color)) 16%,var(--card-background-color));text-align:left;cursor:pointer}.selection-chip>ha-icon{flex:0 0 auto;--mdc-icon-size:20px}.selection-chip>ha-icon:first-child{padding:3px;box-sizing:content-box;border-radius:50%;color:var(--selection-text,var(--primary-text-color));background:var(--selection-color,var(--primary-color))}.selection-chip>span{display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere;min-width:0}.selection-chip small{color:var(--secondary-text-color)}.selection-options>.selection-chip.selected{border-width:2px;padding:6px 11px;background:color-mix(in srgb,var(--selection-color,var(--primary-color)) 28%,var(--card-background-color))}.selection-options>.selection-chip:hover,.selection-options>.selection-chip:focus-visible{outline:2px solid var(--primary-color);outline-offset:1px}.selection-chip .selection-check{color:var(--primary-text-color)}
     .edit-shortcuts{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 14px}.edit-shortcuts>.icon-button{display:grid;place-items:center;flex:0 0 40px;width:40px;height:40px;padding:0;border:1px solid var(--divider-color);border-radius:9px;color:var(--primary-color);background:var(--secondary-background-color)}.edit-shortcuts>.icon-button:hover,.edit-shortcuts>.icon-button:focus-visible{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--secondary-background-color))}
     .item-dialog-tools{display:flex;align-items:center;gap:2px;flex:0 0 auto}.item-action-tools{position:relative}.item-action-menu{position:absolute;right:0;top:calc(100% + 5px);z-index:25;min-width:min(300px,calc(100vw - 64px));max-width:calc(100vw - 64px);padding:5px;border:1px solid var(--divider-color);border-radius:9px;background:var(--card-background-color);box-shadow:0 8px 24px rgba(0,0,0,.35)}.item-action-menu button{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:9px 11px;border:0;border-radius:5px;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.item-action-menu button:hover,.item-action-menu button:focus-visible{background:var(--secondary-background-color)}.item-action-menu button:disabled{opacity:.5;cursor:default}.item-action-menu small{display:block;padding:0 11px 8px;color:var(--secondary-text-color);font-size:12px;line-height:1.4}.item-action-dialog{width:min(480px,100%)}.item-action-dialog .dialog-header>h3{margin:0}.item-action-dialog>p{line-height:1.5;overflow-wrap:anywhere}
 
     .scan-session-status{display:flex;align-items:center;gap:8px;margin:12px 0 5px;color:var(--primary-color);font-size:14px}.scan-session-status ha-icon{flex:0 0 auto;--mdc-icon-size:20px}.scan-session-actions{margin:10px 0 14px}.pending-scan-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px}.scan-discard-button{display:flex;align-items:center;justify-content:center;gap:5px;padding:8px 10px;border:1px solid var(--error-color);border-radius:8px;color:var(--error-color);background:transparent;cursor:pointer}.scan-discard-button ha-icon{--mdc-icon-size:19px}@media(max-width:520px){.scan-discard-button span{display:none}.scan-session-actions{flex-wrap:wrap}.scan-session-actions button{flex:1 1 auto}}
-    *{box-sizing:border-box}[hidden]{display:none!important}:host{display:block;container-type:inline-size}:host([data-expanded-view]){position:fixed!important;top:var(--expanded-top,56px)!important;right:var(--expanded-right,0)!important;bottom:var(--expanded-bottom,0)!important;left:var(--expanded-left,0)!important;z-index:9998;min-width:0!important;max-width:none!important;padding:16px;overflow:hidden;background:var(--primary-background-color,#111)}:host([data-expanded-view]) ha-card{height:100%;min-height:0!important;overflow:auto;box-shadow:0 16px 48px rgba(0,0,0,.45)}ha-card{position:relative;overflow:visible;padding:12px 14px 18px;color:var(--primary-text-color)}button,input,select{font:inherit}button:disabled{opacity:.42;cursor:not-allowed}.inventory-header{display:flex;align-items:center;gap:8px;height:50px;min-height:50px;margin:0 0 8px}.inventory-title{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;column-gap:8px;flex:1;min-width:0}.inventory-title-icon{display:grid;place-items:center;width:35px;height:35px;padding:5px;border-radius:50%;color:var(--primary-color)}.inventory-title-icon ha-icon{--mdc-icon-size:25px}.inventory-expand-toggle{border:0;background:transparent;cursor:pointer}.inventory-static-icon{pointer-events:none}.inventory-expand-toggle:hover,.inventory-expand-toggle:focus-visible{outline:0;background:color-mix(in srgb,var(--primary-text-color) 12%,transparent)}.inventory-title-copy{display:grid;grid-template-rows:auto auto;row-gap:1px;min-width:0;width:100%;padding:0;border:0;color:var(--primary-text-color);background:transparent;text-align:left}.inventory-title-copy[data-toggle-list],.inventory-title-copy[data-toggle-expanded-view]{cursor:pointer}.inventory-title-copy[data-toggle-list]:hover,.inventory-title-copy[data-toggle-expanded-view]:hover{background:color-mix(in srgb,var(--primary-text-color) 5%,transparent)}.inventory-title h2{min-width:0;overflow:hidden;margin:0;font-size:24px;font-weight:400;text-overflow:ellipsis;white-space:nowrap}.inventory-title-copy>span{min-width:0;overflow:hidden;color:var(--secondary-text-color);font-size:13px;text-overflow:ellipsis;white-space:nowrap}.list-collapsed{height:76px;padding:12px 14px}.list-collapsed .inventory-header{margin:0}.inventory-header-actions{display:flex;flex:0 0 auto;flex-wrap:wrap;justify-content:flex-end;gap:6px}.inventory-mode-toggle,.inventory-header-action{display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 11px;border:1px solid var(--divider-color);border-radius:19px;color:var(--primary-color);background:transparent;cursor:pointer}.inventory-mode-toggle ha-icon,.inventory-header-action ha-icon{--mdc-icon-size:19px}.inventory-mode-toggle span,.inventory-header-action span{font-size:13px}.view-panel{border:0!important;background:var(--ha-card-background,var(--card-background-color))!important;box-shadow:none!important}.mode-panel{padding:10px 12px;border-left:4px solid var(--active-mode-color);border-radius:8px;background:var(--secondary-background-color)}.modes{display:flex;flex-wrap:wrap;gap:7px}.mode-button,.tool-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 12px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--card-background-color);cursor:pointer}.mode-button.active{color:#fff;border-color:var(--mode-color);background:var(--mode-color)}.tool-button.active{color:var(--primary-color);border-color:var(--primary-color)}.pending-scans-button{color:var(--warning-color,#f0a000);border-color:var(--warning-color,#f0a000)}.mode-panel p{margin:10px 0 0;color:var(--secondary-text-color);font-size:14px}.inventory-action-status{display:flex;align-items:center;gap:7px;margin:8px 0 14px;padding:8px 10px;border-left:3px solid var(--active-mode-color);border-radius:5px;background:color-mix(in srgb,var(--active-mode-color) 10%,transparent);font-size:13px}.inventory-action-status ha-icon{--mdc-icon-size:19px;color:var(--active-mode-color)}.input-row{display:flex;align-items:stretch;gap:8px;margin:8px 0 14px}.input-row>.quantity{flex:0 0 92px}.input-row input{width:100%;height:44px;padding:0 11px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--secondary-background-color)}.product-input{position:relative;flex:1 1 160px;min-width:0}.product-input>input{padding-right:42px}.clear-input{position:absolute;z-index:3;right:5px;top:5px;display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:50%;color:var(--secondary-text-color);background:transparent;cursor:pointer}.clear-input:hover{color:var(--primary-text-color);background:color-mix(in srgb,var(--primary-text-color) 10%,transparent)}.clear-input ha-icon{--mdc-icon-size:20px}.suggestions{position:absolute;z-index:8;top:calc(100% + 4px);left:0;right:0;max-height:310px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35)}.suggestions button{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:9px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.suggestions button:hover{background:var(--secondary-background-color)}.suggestions img,.suggestion-placeholder{display:grid;place-items:center;width:38px;height:38px;border-radius:5px;object-fit:contain;background:var(--secondary-background-color)}.suggestions button>span:last-child{display:flex;min-width:0;flex-direction:column;align-items:flex-start;gap:3px}.suggestions small{color:var(--secondary-text-color)}.suggestion-source{display:flex;align-items:center;gap:4px}.suggestion-source ha-icon{--mdc-icon-size:14px}.action-button{flex:0 0 auto;padding:0 18px;border:0;border-radius:8px;color:#fff;background:var(--active-mode-color);cursor:pointer}.scan-button{flex:0 0 42px}.scan-button,.icon-button{display:grid;place-items:center;width:42px;height:42px;padding:0;border:0;border-radius:50%;color:var(--primary-text-color);background:transparent;cursor:pointer}.scan-button:hover,.icon-button:hover{background:var(--secondary-background-color)}h2{margin:4px 0 14px;font-size:27px;font-weight:400}.toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start;margin:7px 0 10px;padding:6px;border-radius:8px;background:var(--secondary-background-color)}.tools{display:flex;flex-wrap:wrap;gap:6px}.filter{display:flex;align-items:center;gap:6px;min-height:38px;padding:0 10px;border:1px solid var(--divider-color);border-radius:9px;color:var(--secondary-text-color);background:var(--card-background-color)}.toolbar .tool-button{min-height:38px;padding:0 10px;border-radius:9px;color:var(--secondary-text-color);background:var(--card-background-color)}.toolbar .tool-button:not(:disabled):hover,.toolbar .tool-button:not(:disabled):focus-visible,.filter:focus-within{color:var(--primary-color);border-color:var(--primary-color);outline:0;background:color-mix(in srgb,var(--primary-color) 10%,var(--card-background-color))}.toolbar .tool-button ha-icon,.filter ha-icon{--mdc-icon-size:19px}.filter select{border:0;color:var(--primary-text-color);background:transparent}.text-button{padding:0 13px}.toolbar-filters{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:7px}.category-filter,.label-filter{position:relative}.category-menu,.label-menu{position:absolute;z-index:20;right:0;top:calc(100% + 6px);width:min(350px,calc(100vw - 36px));max-height:420px;overflow:auto;padding:10px;border:1px solid var(--divider-color);border-radius:9px;background:var(--card-background-color);box-shadow:0 9px 28px rgba(0,0,0,.4)}.category-menu-actions{display:flex;gap:7px;padding-bottom:8px;border-bottom:1px solid var(--divider-color)}.category-menu-actions button{padding:6px 10px;border:1px solid var(--divider-color);border-radius:6px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.category-choice-list{padding:5px 0}.category-choice{display:grid!important;grid-template-columns:auto 24px 1fr;align-items:center;gap:8px;margin:0!important;padding:7px 4px;color:var(--primary-text-color)!important;cursor:pointer}.category-choice input{width:18px;height:18px}.category-choice ha-icon{--mdc-icon-size:20px}.label-filter-choice ha-icon{color:var(--label-color,var(--primary-color))}.category-group-choice{padding-top:10px;border-top:1px solid var(--divider-color)}.category{margin-top:9px}.category-header{display:flex;align-items:center;gap:8px;width:100%;min-height:37px;padding:5px 12px;border:0;border-radius:5px;color:var(--category-text-color,#fff);background:var(--category-color,var(--primary-color));text-align:left;cursor:pointer}.category-header strong{font-size:var(--ha-list-manager-category-font-size)}.category-header>ha-icon{--mdc-icon-size:var(--ha-list-manager-category-icon-size)}.category-header span{margin-left:2px;font-size:var(--ha-list-manager-category-secondary-font-size)}.category-header span b{color:var(--category-warning-color,#ffe082)}.category-chevron{margin-left:auto}.entry{display:grid;align-items:center;padding:0 8px 0 4px;border-left:4px solid transparent}.category-header+.entry,.entry+.entry{padding-top:var(--ha-list-manager-item-divider-after-spacing)}.entry:not(:last-child){padding-bottom:var(--ha-list-manager-item-divider-before-spacing)}.item-dividers .entry{position:relative}.item-dividers .entry:not(:last-child){padding-bottom:calc(var(--ha-list-manager-item-divider-before-spacing) + 1px)}.item-dividers .entry:not(:last-child)::after{content:"";position:absolute;z-index:1;left:8px;right:8px;bottom:0;height:1px;background:var(--divider-color);pointer-events:none}.entry.with-image{grid-template-columns:46px 56px minmax(0,1fr) auto}.entry.without-image{grid-template-columns:46px minmax(0,1fr) auto}.entry.stock-low{border-left-color:var(--warning-color,#f0a000)}.entry.stock-empty{border-left-color:var(--error-color)}.entry.stock-empty .entry-title{color:var(--error-color)}.entry.is-hidden{opacity:.58}.product-image{display:grid;place-items:center;align-self:center;position:relative;width:48px;height:48px;margin-right:4px;padding:0;overflow:hidden;border:0;border-radius:6px;background:var(--secondary-background-color);cursor:pointer}.product-image img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}.product-image-placeholder{color:var(--disabled-text-color,var(--secondary-text-color))}.entry-main{display:flex;flex-direction:column;align-items:flex-start;align-self:center;gap:4px;min-width:0;padding:0 8px;border:0;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.entry-title{font-size:var(--ha-list-manager-item-font-size);line-height:1}.entry-title ha-icon{--mdc-icon-size:18px;color:var(--secondary-text-color)}.entry-details{color:var(--secondary-text-color);font-size:var(--ha-list-manager-secondary-font-size);line-height:1}.stock-actions{display:flex;align-items:center;justify-content:flex-end;gap:2px;min-width:92px}.controls-stock{min-width:36px;text-align:center;font-size:var(--ha-list-manager-item-font-size)}.labels{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}.label-chip{display:inline-flex;align-items:center;gap:3px;padding:2px 6px;line-height:1;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 55%,var(--divider-color));border-radius:14px;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 20%,transparent);font-size:var(--ha-list-manager-tertiary-font-size)}.inventory-action-status [data-undo-booking]{white-space:nowrap;flex-shrink:0}.label-chip ha-icon{--mdc-icon-size:13px;color:var(--label-color,var(--primary-color))}.error{display:flex;align-items:center;gap:8px;margin:8px 0;padding:10px 12px;border-left:4px solid var(--error-color);background:color-mix(in srgb,var(--error-color) 10%,transparent)}.empty{min-height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--secondary-text-color)}.backdrop{position:fixed;z-index:1000;inset:0;display:grid;place-items:center;padding:18px;background:rgba(0,0,0,.58);overscroll-behavior:contain;touch-action:none}.dialog{position:relative;width:min(680px,100%);max-height:calc(100vh - 36px);overflow:auto;padding:22px;border-radius:12px;background:var(--card-background-color);box-shadow:0 12px 40px rgba(0,0,0,.4);overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y}.dialog-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.dialog-heading{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}.unsaved-indicator{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:14px;color:var(--warning-color,#f0a000);background:color-mix(in srgb,var(--warning-color,#f0a000) 14%,transparent);font-size:12px;font-weight:500}.unsaved-indicator ha-icon{--mdc-icon-size:17px}.dialog h3{margin:0;font-size:23px}.dialog-product{display:block;margin:10px 0;font-size:18px}.dialog label,.dialog-field{display:flex;flex-direction:column;gap:6px;margin-top:13px;color:var(--secondary-text-color)}.dialog input,.dialog select{min-height:45px;padding:9px 11px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--secondary-background-color)}.dialog ha-combo-box{display:block;width:100%}.field-help{margin:7px 0;color:var(--secondary-text-color);font-size:13px}.field-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.dialog-actions button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:42px;padding:0 16px;border:1px solid var(--divider-color);border-radius:21px;color:var(--primary-text-color);background:var(--card-background-color);cursor:pointer}.dialog-status{display:flex;align-items:center;gap:7px;margin:3px 0 0;color:var(--primary-color);font-size:14px}.dialog-status ha-icon{--mdc-icon-size:19px}.dialog-status.success{color:var(--success-color,#2e7d32)}.item-action-result{margin:10px 0}.dialog-status.warning{color:var(--warning-color,#f0a000)}.dialog-status.error{color:var(--error-color,#db4437)}.pending-scan-list{display:grid;gap:7px;margin-top:14px}.pending-scan-row{display:grid;grid-template-columns:32px minmax(0,1fr) 28px;align-items:center;gap:8px;width:100%;padding:11px;border:1px solid var(--divider-color);border-radius:8px;color:var(--primary-text-color);background:var(--secondary-background-color);text-align:left;cursor:pointer}.pending-scan-row span{display:flex;flex-direction:column;gap:3px}.pending-scan-row small{color:var(--secondary-text-color)}.dialog-actions{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:9px;margin-top:22px}.dialog-actions .primary{color:#fff;border-color:var(--primary-color);background:var(--primary-color)}.dialog-actions .danger{color:var(--error-color);border-color:var(--error-color)}.label-selector{display:grid;gap:8px;margin-top:14px;padding:0;border:0;color:var(--secondary-text-color)}.selected-labels{display:flex;flex-wrap:wrap;gap:7px}.selected-label{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:3px 8px;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 58%,var(--divider-color));border-radius:18px;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 24%,var(--card-background-color));cursor:pointer}.selected-label ha-icon{--mdc-icon-size:18px;color:var(--label-color,var(--primary-color))}.selected-label .remove-label{--mdc-icon-size:17px;color:var(--secondary-text-color)}.label-combo{position:relative}.label-search{display:grid;grid-template-columns:26px 1fr;align-items:center;min-height:45px;padding:0 10px;border:1px solid var(--divider-color);border-radius:7px;background:var(--secondary-background-color)}.label-search ha-icon{--mdc-icon-size:21px}.label-search input{min-height:42px!important;padding:0!important;border:0!important;outline:0;background:transparent!important}.label-picker-options{position:absolute;z-index:18;top:calc(100% + 4px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35)}.label-picker-options button{display:grid;grid-template-columns:32px 1fr;align-items:center;gap:8px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.label-picker-options button>span:last-child{display:flex;min-width:0;flex-direction:column;gap:2px}.label-picker-options button small{display:block;color:var(--secondary-text-color)}.label-picker-options button:hover{background:var(--secondary-background-color)}.label-option-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;color:var(--label-color,var(--primary-color));background:color-mix(in srgb,var(--label-color,var(--primary-color)) 20%,transparent)}.label-option-icon ha-icon{--mdc-icon-size:19px}.label-empty{margin:0;padding:13px;color:var(--secondary-text-color)}.image-dialog{width:min(900px,100%)}.image-dialog>img{display:block;max-width:100%;max-height:calc(100vh - 130px);margin:14px auto 0;object-fit:contain}
+    *{box-sizing:border-box}[hidden]{display:none!important}:host{display:block;container-type:inline-size}:host([data-expanded-view]){position:fixed!important;top:var(--expanded-top,56px)!important;right:var(--expanded-right,0)!important;bottom:var(--expanded-bottom,0)!important;left:var(--expanded-left,0)!important;z-index:9998;min-width:0!important;max-width:none!important;padding:16px;overflow:hidden;background:var(--primary-background-color,#111)}:host([data-expanded-view]) ha-card{height:100%;min-height:0!important;overflow:auto;box-shadow:0 16px 48px rgba(0,0,0,.45)}ha-card{position:relative;overflow:visible;padding:12px 14px 18px;color:var(--primary-text-color)}button,input,select{font:inherit}button:disabled{opacity:.42;cursor:not-allowed}.inventory-header{display:flex;align-items:center;gap:8px;height:50px;min-height:50px;margin:0 0 8px}.inventory-title{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;column-gap:8px;flex:1;min-width:0}.inventory-title-icon{display:grid;place-items:center;width:35px;height:35px;padding:5px;border-radius:50%;color:var(--primary-color)}.inventory-title-icon ha-icon{--mdc-icon-size:25px}.inventory-expand-toggle{border:0;background:transparent;cursor:pointer}.inventory-static-icon{pointer-events:none}.inventory-expand-toggle:hover,.inventory-expand-toggle:focus-visible{outline:0;background:color-mix(in srgb,var(--primary-text-color) 12%,transparent)}.inventory-title-copy{display:grid;grid-template-rows:auto auto;row-gap:1px;min-width:0;width:100%;padding:0;border:0;color:var(--primary-text-color);background:transparent;text-align:left}.inventory-title-copy[data-toggle-list],.inventory-title-copy[data-toggle-expanded-view]{cursor:pointer}.inventory-title-copy[data-toggle-list]:hover,.inventory-title-copy[data-toggle-expanded-view]:hover{background:color-mix(in srgb,var(--primary-text-color) 5%,transparent)}.inventory-title h2{min-width:0;overflow:hidden;margin:0;font-size:24px;font-weight:400;text-overflow:ellipsis;white-space:nowrap}.inventory-title-copy>span{min-width:0;overflow:hidden;color:var(--secondary-text-color);font-size:13px;text-overflow:ellipsis;white-space:nowrap}.list-collapsed{height:76px;padding:12px 14px}.list-collapsed .inventory-header{margin:0}.inventory-header-actions{display:flex;flex:0 0 auto;flex-wrap:wrap;justify-content:flex-end;gap:6px}.inventory-mode-toggle,.inventory-header-action{display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 11px;border:1px solid var(--divider-color);border-radius:19px;color:var(--primary-color);background:transparent;cursor:pointer}.inventory-mode-toggle ha-icon,.inventory-header-action ha-icon{--mdc-icon-size:19px}.inventory-mode-toggle span,.inventory-header-action span{font-size:13px}.view-panel{border:0!important;background:var(--ha-card-background,var(--card-background-color))!important;box-shadow:none!important}.mode-panel{padding:10px 12px;border-left:4px solid var(--active-mode-color);border-radius:8px;background:var(--secondary-background-color)}.modes{display:flex;flex-wrap:wrap;gap:7px}.mode-button,.tool-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 12px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--card-background-color);cursor:pointer}.mode-button.active{color:#fff;border-color:var(--mode-color);background:var(--mode-color)}.tool-button.active{color:var(--primary-color);border-color:var(--primary-color)}.pending-scans-button{color:var(--warning-color,#f0a000);border-color:var(--warning-color,#f0a000)}.mode-panel p{margin:10px 0 0;color:var(--secondary-text-color);font-size:14px}.inventory-action-status{display:flex;align-items:center;gap:7px;margin:8px 0 14px;padding:8px 10px;border-left:3px solid var(--active-mode-color);border-radius:5px;background:color-mix(in srgb,var(--active-mode-color) 10%,transparent);font-size:13px}.inventory-action-status ha-icon{--mdc-icon-size:19px;color:var(--active-mode-color)}.input-row{display:flex;align-items:stretch;gap:8px;margin:8px 0 14px}.input-row>.quantity{flex:0 0 92px}.input-row input{width:100%;height:44px;padding:0 11px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--secondary-background-color)}.product-input{position:relative;flex:1 1 160px;min-width:0}.product-input>input{padding-right:42px}.clear-input{position:absolute;z-index:3;right:5px;top:5px;display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:50%;color:var(--secondary-text-color);background:transparent;cursor:pointer}.clear-input:hover{color:var(--primary-text-color);background:color-mix(in srgb,var(--primary-text-color) 10%,transparent)}.clear-input ha-icon{--mdc-icon-size:20px}.suggestions{position:absolute;z-index:8;top:calc(100% + 4px);left:0;right:0;max-height:310px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35)}.suggestions button{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:9px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.suggestions button:hover{background:var(--secondary-background-color)}.suggestions img,.suggestion-placeholder{display:grid;place-items:center;width:38px;height:38px;border-radius:5px;object-fit:contain;background:var(--secondary-background-color)}.suggestions button>span:last-child{display:flex;min-width:0;flex-direction:column;align-items:flex-start;gap:3px}.suggestions small{color:var(--secondary-text-color)}.suggestion-source{display:flex;align-items:center;gap:4px}.suggestion-source ha-icon{--mdc-icon-size:14px}.action-button{flex:0 0 auto;padding:0 18px;border:0;border-radius:8px;color:#fff;background:var(--active-mode-color);cursor:pointer}.icon-button{display:grid;place-items:center;width:42px;height:42px;padding:0;border:0;border-radius:50%;color:var(--primary-text-color);background:transparent;cursor:pointer}.icon-button:hover{background:var(--secondary-background-color)}h2{margin:4px 0 14px;font-size:27px;font-weight:400}.toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start;margin:7px 0 10px;padding:6px;border-radius:8px;background:var(--secondary-background-color)}.tools{display:flex;flex-wrap:wrap;gap:6px}.filter{display:flex;align-items:center;gap:6px;min-height:38px;padding:0 10px;border:1px solid var(--divider-color);border-radius:9px;color:var(--secondary-text-color);background:var(--card-background-color)}.toolbar .tool-button{min-height:38px;padding:0 10px;border-radius:9px;color:var(--secondary-text-color);background:var(--card-background-color)}.toolbar .tool-button:not(:disabled):hover,.toolbar .tool-button:not(:disabled):focus-visible,.filter:focus-within{color:var(--primary-color);border-color:var(--primary-color);outline:0;background:color-mix(in srgb,var(--primary-color) 10%,var(--card-background-color))}.toolbar .tool-button ha-icon,.filter ha-icon{--mdc-icon-size:19px}.filter select{border:0;color:var(--primary-text-color);background:transparent}.text-button{padding:0 13px}.toolbar-filters{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:7px}.category-filter,.label-filter{position:relative}.category-menu,.label-menu{position:absolute;z-index:20;right:0;top:calc(100% + 6px);width:min(350px,calc(100vw - 36px));max-height:420px;overflow:auto;padding:10px;border:1px solid var(--divider-color);border-radius:9px;background:var(--card-background-color);box-shadow:0 9px 28px rgba(0,0,0,.4)}.category-menu-actions{display:flex;gap:7px;padding-bottom:8px;border-bottom:1px solid var(--divider-color)}.category-menu-actions button{padding:6px 10px;border:1px solid var(--divider-color);border-radius:6px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.category-choice-list{padding:5px 0}.category-choice{display:grid!important;grid-template-columns:auto 24px 1fr;align-items:center;gap:8px;margin:0!important;padding:7px 4px;color:var(--primary-text-color)!important;cursor:pointer}.category-choice input{width:18px;height:18px}.category-choice ha-icon{--mdc-icon-size:20px}.label-filter-choice ha-icon{color:var(--label-color,var(--primary-color))}.category-group-choice{padding-top:10px;border-top:1px solid var(--divider-color)}.category{margin-top:9px}.category-header{display:flex;align-items:center;gap:8px;width:100%;min-height:37px;padding:5px 12px;border:0;border-radius:5px;color:var(--category-text-color,#fff);background:var(--category-color,var(--primary-color));text-align:left;cursor:pointer}.category-header strong{font-size:var(--ha-list-manager-category-font-size)}.category-header>ha-icon{--mdc-icon-size:var(--ha-list-manager-category-icon-size)}.category-header span{margin-left:2px;font-size:var(--ha-list-manager-category-secondary-font-size)}.category-header span b{color:var(--category-warning-color,#ffe082)}.category-chevron{margin-left:auto}.entry{display:grid;align-items:center;padding:0 8px 0 4px;border-left:4px solid transparent}.category-header+.entry,.entry+.entry{padding-top:var(--ha-list-manager-item-divider-after-spacing)}.entry:not(:last-child){padding-bottom:var(--ha-list-manager-item-divider-before-spacing)}.item-dividers .entry{position:relative}.item-dividers .entry:not(:last-child){padding-bottom:calc(var(--ha-list-manager-item-divider-before-spacing) + 1px)}.item-dividers .entry:not(:last-child)::after{content:"";position:absolute;z-index:1;left:8px;right:8px;bottom:0;height:1px;background:var(--divider-color);pointer-events:none}.entry.with-image{grid-template-columns:46px 56px minmax(0,1fr) auto}.entry.without-image{grid-template-columns:46px minmax(0,1fr) auto}.entry.stock-low{border-left-color:var(--warning-color,#f0a000)}.entry.stock-empty{border-left-color:var(--error-color)}.entry.stock-empty .entry-title{color:var(--error-color)}.entry.is-hidden{opacity:.58}.product-image{display:grid;place-items:center;align-self:center;position:relative;width:48px;height:48px;margin-right:4px;padding:0;overflow:hidden;border:0;border-radius:6px;background:var(--secondary-background-color);cursor:pointer}.product-image img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}.product-image-placeholder{color:var(--disabled-text-color,var(--secondary-text-color))}.entry-main{display:flex;flex-direction:column;align-items:flex-start;align-self:center;gap:4px;min-width:0;padding:0 8px;border:0;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.entry-title{font-size:var(--ha-list-manager-item-font-size);line-height:1}.entry-title ha-icon{--mdc-icon-size:18px;color:var(--secondary-text-color)}.entry-details{color:var(--secondary-text-color);font-size:var(--ha-list-manager-secondary-font-size);line-height:1}.stock-actions{display:flex;align-items:center;justify-content:flex-end;gap:2px;min-width:92px}.controls-stock{min-width:36px;text-align:center;font-size:var(--ha-list-manager-item-font-size)}.labels{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}.label-chip{display:inline-flex;align-items:center;gap:3px;padding:2px 6px;line-height:1;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 55%,var(--divider-color));border-radius:14px;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 20%,transparent);font-size:var(--ha-list-manager-tertiary-font-size)}.inventory-action-status [data-undo-booking]{white-space:nowrap;flex-shrink:0}.label-chip ha-icon{--mdc-icon-size:13px;color:var(--label-color,var(--primary-color))}.error{display:flex;align-items:center;gap:8px;margin:8px 0;padding:10px 12px;border-left:4px solid var(--error-color);background:color-mix(in srgb,var(--error-color) 10%,transparent)}.empty{min-height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--secondary-text-color)}.backdrop{position:fixed;z-index:1000;inset:0;display:grid;place-items:center;padding:18px;background:rgba(0,0,0,.58);overscroll-behavior:contain;touch-action:none}.dialog{position:relative;width:min(680px,100%);max-height:calc(100vh - 36px);overflow:auto;padding:22px;border-radius:12px;background:var(--card-background-color);box-shadow:0 12px 40px rgba(0,0,0,.4);overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y}.dialog-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.dialog-heading{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}.unsaved-indicator{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:14px;color:var(--warning-color,#f0a000);background:color-mix(in srgb,var(--warning-color,#f0a000) 14%,transparent);font-size:12px;font-weight:500}.unsaved-indicator ha-icon{--mdc-icon-size:17px}.dialog h3{margin:0;font-size:23px}.dialog-product{display:block;margin:10px 0;font-size:18px}.dialog label,.dialog-field{display:flex;flex-direction:column;gap:6px;margin-top:13px;color:var(--secondary-text-color)}.dialog input,.dialog select{min-height:45px;padding:9px 11px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--secondary-background-color)}.dialog ha-combo-box{display:block;width:100%}.field-help{margin:7px 0;color:var(--secondary-text-color);font-size:13px}.field-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.dialog-actions button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:42px;padding:0 16px;border:1px solid var(--divider-color);border-radius:21px;color:var(--primary-text-color);background:var(--card-background-color);cursor:pointer}.dialog-status{display:flex;align-items:center;gap:7px;margin:3px 0 0;color:var(--primary-color);font-size:14px}.dialog-status ha-icon{--mdc-icon-size:19px}.dialog-status.success{color:var(--success-color,#2e7d32)}.item-action-result{margin:10px 0}.dialog-status.warning{color:var(--warning-color,#f0a000)}.dialog-status.error{color:var(--error-color,#db4437)}.pending-scan-list{display:grid;gap:7px;margin-top:14px}.pending-scan-row{display:grid;grid-template-columns:32px minmax(0,1fr) 28px;align-items:center;gap:8px;width:100%;padding:11px;border:1px solid var(--divider-color);border-radius:8px;color:var(--primary-text-color);background:var(--secondary-background-color);text-align:left;cursor:pointer}.pending-scan-row span{display:flex;flex-direction:column;gap:3px}.pending-scan-row small{color:var(--secondary-text-color)}.dialog-actions{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:9px;margin-top:22px}.dialog-actions .primary{color:#fff;border-color:var(--primary-color);background:var(--primary-color)}.dialog-actions .danger{color:var(--error-color);border-color:var(--error-color)}.label-selector{display:grid;gap:8px;margin-top:14px;padding:0;border:0;color:var(--secondary-text-color)}.selected-labels{display:flex;flex-wrap:wrap;gap:7px}.selected-label{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:3px 8px;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 58%,var(--divider-color));border-radius:18px;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 24%,var(--card-background-color));cursor:pointer}.selected-label ha-icon{--mdc-icon-size:18px;color:var(--label-color,var(--primary-color))}.selected-label .remove-label{--mdc-icon-size:17px;color:var(--secondary-text-color)}.label-combo{position:relative}.label-search{display:grid;grid-template-columns:26px 1fr;align-items:center;min-height:45px;padding:0 10px;border:1px solid var(--divider-color);border-radius:7px;background:var(--secondary-background-color)}.label-search ha-icon{--mdc-icon-size:21px}.label-search input{min-height:42px!important;padding:0!important;border:0!important;outline:0;background:transparent!important}.label-picker-options{position:absolute;z-index:18;top:calc(100% + 4px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35)}.label-picker-options button{display:grid;grid-template-columns:32px 1fr;align-items:center;gap:8px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.label-picker-options button>span:last-child{display:flex;min-width:0;flex-direction:column;gap:2px}.label-picker-options button small{display:block;color:var(--secondary-text-color)}.label-picker-options button:hover{background:var(--secondary-background-color)}.label-option-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;color:var(--label-color,var(--primary-color));background:color-mix(in srgb,var(--label-color,var(--primary-color)) 20%,transparent)}.label-option-icon ha-icon{--mdc-icon-size:19px}.label-empty{margin:0;padding:13px;color:var(--secondary-text-color)}.image-dialog{width:min(900px,100%)}.image-dialog>img{display:block;max-width:100%;max-height:calc(100vh - 130px);margin:14px auto 0;object-fit:contain}
     .picker-trigger-host{position:relative}.picker-trigger-host input{padding-right:44px!important}.picker-list-trigger{position:absolute!important;z-index:4;right:5px;top:50%;display:grid!important;place-items:center;width:34px!important;height:34px!important;min-width:34px!important;min-height:34px!important;padding:0!important;transform:translateY(-50%);border:0!important;border-radius:50%!important;color:var(--primary-color)!important;background:transparent!important;cursor:pointer}.picker-list-trigger:hover,.picker-list-trigger:focus-visible,.picker-list-trigger.active{outline:0;background:color-mix(in srgb,var(--primary-color) 16%,transparent)!important}.picker-list-trigger ha-icon{--mdc-icon-size:21px}.picker-current{box-shadow:inset 3px 0 0 var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))!important}.category-combo{position:relative}.category-combo>input{width:100%}.category-picker-options{position:absolute;z-index:15;top:calc(100% + 4px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35)}.category-picker-options button{display:grid;grid-template-columns:28px 1fr;align-items:center;gap:8px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.category-picker-options button:hover{background:var(--secondary-background-color)}.category-picker-options span{display:flex;flex-direction:column}.category-picker-options small{color:var(--secondary-text-color)}.category-picker-options .picker-empty{padding:12px}.category-picker-options .category-option-icon{display:grid;place-items:center;width:27px;height:27px;border-radius:50%;color:var(--category-color,var(--primary-color));background:color-mix(in srgb,var(--category-color,var(--primary-color)) 20%,transparent)}.category-picker-options .category-option-icon ha-icon{--mdc-icon-size:19px}.group-selection-bar{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin:-4px 0 12px;padding:9px 12px;border-left:4px solid var(--primary-color);border-radius:7px;background:var(--secondary-background-color)}.group-selection-bar span{margin-right:auto}.group-select{display:grid;place-items:center;width:42px;height:42px;padding:0;border:0;color:var(--secondary-text-color);background:transparent;cursor:pointer}.group-select.selected{color:var(--primary-color)}.group-visibility-spacer,.group-icon{display:grid;place-items:center;width:42px}.group-icon{color:var(--primary-color)}.inventory-group{border-left-color:var(--primary-color)}.group-members{margin-top:16px;padding:10px;border:1px solid var(--divider-color);border-radius:8px}.group-members legend{padding:0 6px}.group-member-choice{display:grid!important;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;margin:0!important;padding:8px;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color)!important}.group-member-choice small{color:var(--secondary-text-color)}.group-member-open{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;padding:5px;border:0;border-radius:6px;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.group-member-open:hover{background:var(--secondary-background-color)}.group-member-stock{display:flex;flex-direction:row!important}.group-dialog{width:min(760px,100%)}.add-members-button,.entry-group-actions button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:0 11px;border:1px solid var(--divider-color);border-radius:18px;color:var(--primary-text-color);background:var(--card-background-color);cursor:pointer}.add-members-button{margin-top:10px}.entry-group-section{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;padding:9px 11px;border:1px solid var(--divider-color);border-radius:9px}.entry-group-summary{display:flex;flex-direction:column;gap:3px;min-width:0}.entry-group-summary>span,.entry-group-summary>small{color:var(--secondary-text-color);font-size:13px}.entry-group-summary>strong{display:flex;align-items:center;gap:6px}.entry-group-summary>strong ha-icon{--mdc-icon-size:19px;color:var(--primary-color)}.entry-group-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}.entry-group-actions .danger{color:var(--error-color);border-color:var(--error-color)}.nested-backdrop{z-index:1100}.confirmation-backdrop{z-index:1200}.picker-dialog{width:min(620px,100%)}.group-move-warning{display:flex;flex-wrap:wrap;align-items:flex-start;gap:9px;margin-top:12px;padding:10px 12px;border-left:4px solid var(--warning-color,#f0a000);border-radius:6px;color:var(--primary-text-color);background:color-mix(in srgb,var(--warning-color,#f0a000) 14%,var(--card-background-color));font-size:13px;line-height:1.45}.group-move-warning ha-icon{flex:0 0 auto;color:var(--warning-color,#f0a000)}.group-move-warning>span{flex:1;min-width:0}.show-grouped-toggle{display:flex!important;flex:0 0 100%;flex-direction:row!important;align-items:center;gap:8px!important;margin:4px 0 0 33px!important;color:var(--primary-text-color)!important}.show-grouped-toggle input{width:18px;height:18px;min-height:0!important;padding:0!important}.picker-search{display:grid;grid-template-columns:28px minmax(0,1fr);align-items:center;margin-top:12px;padding:0 10px;border:1px solid var(--divider-color);border-radius:8px;background:var(--secondary-background-color)}.picker-search input{width:100%;border:0!important;outline:0;background:transparent!important}.picker-list{max-height:min(48vh,430px);margin-top:10px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;overscroll-behavior:contain}.picker-choice{display:grid!important;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:10px;margin:0!important;padding:10px 12px;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color)!important}.picker-choice.belongs-to-group{background:color-mix(in srgb,var(--warning-color,#f0a000) 7%,transparent)}.picker-choice>span,.group-picker-choice>span{display:flex;flex-direction:column;gap:3px}.picker-choice small,.group-picker-choice small{color:var(--secondary-text-color)}.picker-choice .move-note{display:flex;align-items:center;gap:4px;color:var(--warning-color,#f0a000)}.picker-choice .move-note ha-icon{--mdc-icon-size:16px}.picker-limit{margin:0;padding:9px 12px;color:var(--secondary-text-color);background:var(--secondary-background-color);font-size:12px}.group-picker-choice{display:grid;grid-template-columns:28px minmax(0,1fr) 28px;align-items:center;gap:9px;width:100%;padding:11px 12px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.group-picker-choice:hover{background:var(--secondary-background-color)}.picker-empty{margin:0;padding:18px;color:var(--secondary-text-color)}.confirmation-dialog{width:min(460px,100%);text-align:center}.confirmation-dialog>p{margin-top:10px;color:var(--secondary-text-color);line-height:1.5}.confirmation-dialog .dialog-actions{justify-content:center}.confirmation-icon{display:grid;place-items:center;width:54px;height:54px;margin:0 auto 12px;border-radius:50%}.confirmation-icon ha-icon{--mdc-icon-size:31px}.confirmation-icon.danger{color:var(--error-color);background:color-mix(in srgb,var(--error-color) 14%,transparent)}.confirmation-icon.warning{color:var(--warning-color);background:color-mix(in srgb,var(--warning-color) 14%,transparent)}.dialog-actions .danger.filled{color:#fff;border-color:var(--error-color);background:var(--error-color)}
     .control-codes-dialog{width:min(720px,100%)}.control-codes-dialog .dialog-header{align-items:flex-start}.control-codes-dialog .dialog-header>div{flex:1;min-width:0}.control-codes-dialog .dialog-header h3{margin:0}.control-code-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:16px}.control-code{display:flex;align-items:center;gap:12px;min-width:0;padding:12px;border:1px solid var(--divider-color);border-radius:10px;background:var(--secondary-background-color)}.control-code-qr{display:grid;place-items:center;flex:0 0 160px;width:160px;height:160px;padding:2px;color:#111;background:#fff}.control-code-qr img,.control-code-qr canvas{display:block;width:156px!important;height:156px!important}.control-code>div:last-child{display:flex;min-width:0;flex-direction:column;gap:6px}.control-code strong{display:flex;align-items:center;gap:6px}.control-code strong ha-icon{--mdc-icon-size:20px}.control-code code{font-size:11px;overflow-wrap:anywhere}.control-code-fallback{padding:10px;font-size:11px;overflow-wrap:anywhere}
-    .inventory-card-layout{display:block}.inventory-list-column{min-width:0}.view-panel.chips-position-auto .inventory-card-layout,.chips-position-right .inventory-card-layout,:host([data-expanded-view]) .chips-position-auto .inventory-card-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,300px);align-items:start;gap:16px}.quick-chips-panel{min-width:0;margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color)}.view-panel.chips-position-auto .quick-chips-panel,.chips-position-right .quick-chips-panel,:host([data-expanded-view]) .chips-position-auto .quick-chips-panel{margin:0;padding:0 0 0 16px;border-top:0;border-left:1px solid var(--divider-color)}.quick-chips-panel h3{display:flex;align-items:center;gap:6px;margin:0 0 8px;color:var(--secondary-text-color);font-size:13px;font-weight:500}.quick-chips-panel h3 span,.quick-chips-panel h3 .chip-category-toggle-all{display:grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border:0;border-radius:11px;color:inherit;background:var(--secondary-background-color);font-size:12px}.quick-chips-panel h3 .chip-category-toggle-all:hover,.quick-chips-panel h3 .chip-category-toggle-all:focus-visible{color:var(--primary-color);outline:1px solid var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--secondary-background-color))}.chip-list,.chip-category-items,.dialog-chip-grid{display:flex;flex-wrap:wrap;gap:7px}.quick-chip{min-height:32px;padding:4px 11px;border:1px solid var(--divider-color);border-radius:17px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.quick-chip.colored{border-color:color-mix(in srgb,var(--chip-border-color,var(--chip-color)) 70%,var(--divider-color));background:color-mix(in srgb,var(--chip-color) 20%,var(--card-background-color))}.quick-chip:hover{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))}.quick-chip.colored:hover{border-color:var(--chip-border-color,var(--chip-color));background:color-mix(in srgb,var(--chip-color) 30%,var(--card-background-color))}.chips-toggle{display:flex;align-items:center;gap:4px;margin-top:9px;padding:3px 9px;border:0;color:var(--primary-color);background:transparent;cursor:pointer}.chips-toggle ha-icon{--mdc-icon-size:18px}.chips-empty{color:var(--secondary-text-color);font-size:13px}.chip-popup-trigger{position:absolute;z-index:3;right:5px;top:5px;display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:50%;color:var(--primary-color);background:transparent;cursor:pointer}.clear-input.with-chip-trigger{right:39px}.product-input>input.has-chip-trigger{padding-right:78px}.chip-category-groups,.quick-chips-panel>.chip-category-groups{display:grid;gap:7px;width:100%}.chip-category-group,.chip-category-expanded{min-width:0;overflow:hidden;border:1px solid var(--divider-color);border-radius:9px}.quick-chips-panel .chip-category-header,.chip-category-header{display:grid;grid-template-columns:24px minmax(0,1fr) auto 22px;align-items:center;gap:7px;width:100%;min-height:40px;padding:6px 8px;border:0;border-radius:0;color:var(--primary-text-color);background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 15%,var(--card-background-color));text-align:left;cursor:pointer}.quick-chips-panel .chip-category-header:hover,.chip-category-header:hover{border:0;background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 23%,var(--card-background-color))}.chip-category-header>ha-icon:first-child{--mdc-icon-size:20px;color:var(--category-chip-color,var(--primary-color))}.chip-category-header strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.chip-category-header>span{display:grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border-radius:11px;color:var(--secondary-text-color);background:color-mix(in srgb,var(--primary-text-color) 8%,transparent);font-size:12px}.chip-category-chevron{--mdc-icon-size:19px;color:var(--secondary-text-color)}.chip-category-items{display:flex;flex-wrap:wrap;gap:7px;padding:8px;border-top:1px solid var(--divider-color);background:color-mix(in srgb,var(--secondary-background-color) 40%,transparent)}.chip-category-expanded .chip-category-items{border-top:0}.chip-category-flow{display:flex;flex-wrap:wrap;gap:7px;width:100%}.chip-category-flow>.chip-category-expanded{flex:0 0 100%;width:100%}.quick-chips-panel .chip-category-selector,.chip-category-selector{display:grid;grid-template-columns:22px minmax(0,auto) auto 19px;align-items:center;gap:6px;max-width:100%;min-height:40px;padding:6px 9px;border:1px solid color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 52%,var(--divider-color));border-radius:9px;color:var(--primary-text-color);background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 15%,var(--card-background-color));text-align:left}.quick-chips-panel .chip-category-selector:hover,.chip-category-selector:hover,.quick-chips-panel .chip-category-selector.active,.chip-category-selector.active{border-color:var(--category-chip-color,var(--primary-color));background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 27%,var(--card-background-color))}.chip-category-selector>ha-icon:first-child{--mdc-icon-size:19px;color:var(--category-chip-color,var(--primary-color))}.chip-category-selector strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.chip-category-selector>span{display:grid;place-items:center;min-width:21px;height:21px;padding:0 6px;border-radius:11px;color:var(--secondary-text-color);background:color-mix(in srgb,var(--primary-text-color) 8%,transparent);font-size:12px}.layout-compact .chip-category-selector{grid-template-columns:20px minmax(0,auto);min-height:34px;padding:4px 9px;border-radius:18px}.dialog-chip-categories{display:grid;gap:9px;margin-top:18px}.dialog-chip-categories .chip-category-header{min-height:46px;padding:7px 11px}.dialog-chip-categories .chip-category-items{padding:10px}.chip-dialog{width:min(760px,100%)}.chip-dialog-backdrop{z-index:1250}.dialog-chip-grid{margin-top:14px}.browser-chip-menu{width:min(520px,100%)}.browser-chip-backdrop{z-index:1300}.browser-chip-actions{display:grid;gap:9px;margin-top:16px}.browser-chip-actions>button{display:grid;grid-template-columns:30px minmax(0,1fr);align-items:center;gap:10px;width:100%;padding:11px 13px;border:1px solid var(--divider-color);border-radius:10px;color:var(--primary-text-color);background:var(--secondary-background-color);text-align:left;cursor:pointer}.browser-chip-actions span{display:flex;flex-direction:column;gap:2px}.browser-chip-actions small{color:var(--secondary-text-color)}
+    .inventory-card-layout{display:block}.inventory-list-column{min-width:0}.view-panel.chips-position-auto .inventory-card-layout,.chips-position-right .inventory-card-layout,:host([data-expanded-view]) .chips-position-auto .inventory-card-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,300px);align-items:start;gap:16px}.quick-chips-panel{min-width:0;margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color)}.view-panel.chips-position-auto .quick-chips-panel,.chips-position-right .quick-chips-panel,:host([data-expanded-view]) .chips-position-auto .quick-chips-panel{margin:0;padding:0 0 0 16px;border-top:0;border-left:1px solid var(--divider-color)}.quick-chips-panel h3{display:flex;align-items:center;gap:6px;margin:0 0 8px;color:var(--secondary-text-color);font-size:13px;font-weight:500}.quick-chips-panel h3 span,.quick-chips-panel h3 .chip-category-toggle-all{display:grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border:0;border-radius:11px;color:inherit;background:var(--secondary-background-color);font-size:12px}.quick-chips-panel h3 .chip-category-toggle-all:hover,.quick-chips-panel h3 .chip-category-toggle-all:focus-visible{color:var(--primary-color);outline:1px solid var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--secondary-background-color))}.chip-list,.chip-category-items,.dialog-chip-grid{display:flex;flex-wrap:wrap;gap:7px}.quick-chip{min-height:32px;padding:4px 11px;border:1px solid var(--divider-color);border-radius:17px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.quick-chip.colored{border-color:color-mix(in srgb,var(--chip-border-color,var(--chip-color)) 70%,var(--divider-color));background:color-mix(in srgb,var(--chip-color) 20%,var(--card-background-color))}.quick-chip:hover{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))}.quick-chip.colored:hover{border-color:var(--chip-border-color,var(--chip-color));background:color-mix(in srgb,var(--chip-color) 30%,var(--card-background-color))}.chips-toggle{display:flex;align-items:center;gap:4px;margin-top:9px;padding:3px 9px;border:0;color:var(--primary-color);background:transparent;cursor:pointer}.chips-toggle ha-icon{--mdc-icon-size:18px}.chips-empty{color:var(--secondary-text-color);font-size:13px}.chip-popup-trigger{position:absolute;z-index:3;right:5px;top:5px;display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:50%;color:var(--primary-color);background:transparent;cursor:pointer}.clear-input.with-chip-trigger{right:39px}.product-input>input.has-chip-trigger{padding-right:78px}.product-input.with-camera>input{padding-right:78px}.product-input.with-camera>input.has-chip-trigger{padding-right:114px}.camera-scan-trigger{position:absolute;z-index:3;top:5px;right:5px;display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:50%;color:var(--primary-color);background:transparent;cursor:pointer}.camera-scan-trigger ha-icon{--mdc-icon-size:21px}.product-input.with-camera .chip-popup-trigger{right:39px}.product-input.with-camera .clear-input{right:39px}.product-input.with-camera .clear-input.with-chip-trigger{right:73px}.chip-category-groups,.quick-chips-panel>.chip-category-groups{display:grid;gap:7px;width:100%}.chip-category-group,.chip-category-expanded{min-width:0;overflow:hidden;border:1px solid var(--divider-color);border-radius:9px}.quick-chips-panel .chip-category-header,.chip-category-header{display:grid;grid-template-columns:24px minmax(0,1fr) auto 22px;align-items:center;gap:7px;width:100%;min-height:40px;padding:6px 8px;border:0;border-radius:0;color:var(--primary-text-color);background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 15%,var(--card-background-color));text-align:left;cursor:pointer}.quick-chips-panel .chip-category-header:hover,.chip-category-header:hover{border:0;background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 23%,var(--card-background-color))}.chip-category-header>ha-icon:first-child{--mdc-icon-size:20px;color:var(--category-chip-color,var(--primary-color))}.chip-category-header strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.chip-category-header>span{display:grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border-radius:11px;color:var(--secondary-text-color);background:color-mix(in srgb,var(--primary-text-color) 8%,transparent);font-size:12px}.chip-category-chevron{--mdc-icon-size:19px;color:var(--secondary-text-color)}.chip-category-items{display:flex;flex-wrap:wrap;gap:7px;padding:8px;border-top:1px solid var(--divider-color);background:color-mix(in srgb,var(--secondary-background-color) 40%,transparent)}.chip-category-expanded .chip-category-items{border-top:0}.chip-category-flow{display:flex;flex-wrap:wrap;gap:7px;width:100%}.chip-category-flow>.chip-category-expanded{flex:0 0 100%;width:100%}.quick-chips-panel .chip-category-selector,.chip-category-selector{display:grid;grid-template-columns:22px minmax(0,auto) auto 19px;align-items:center;gap:6px;max-width:100%;min-height:40px;padding:6px 9px;border:1px solid color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 52%,var(--divider-color));border-radius:9px;color:var(--primary-text-color);background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 15%,var(--card-background-color));text-align:left}.quick-chips-panel .chip-category-selector:hover,.chip-category-selector:hover,.quick-chips-panel .chip-category-selector.active,.chip-category-selector.active{border-color:var(--category-chip-color,var(--primary-color));background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 27%,var(--card-background-color))}.chip-category-selector>ha-icon:first-child{--mdc-icon-size:19px;color:var(--category-chip-color,var(--primary-color))}.chip-category-selector strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.chip-category-selector>span{display:grid;place-items:center;min-width:21px;height:21px;padding:0 6px;border-radius:11px;color:var(--secondary-text-color);background:color-mix(in srgb,var(--primary-text-color) 8%,transparent);font-size:12px}.layout-compact .chip-category-selector{grid-template-columns:20px minmax(0,auto);min-height:34px;padding:4px 9px;border-radius:18px}.dialog-chip-categories{display:grid;gap:9px;margin-top:18px}.dialog-chip-categories .chip-category-header{min-height:46px;padding:7px 11px}.dialog-chip-categories .chip-category-items{padding:10px}.chip-dialog{width:min(760px,100%)}.chip-dialog-backdrop{z-index:1250}.dialog-chip-grid{margin-top:14px}.browser-chip-menu{width:min(520px,100%)}.browser-chip-backdrop{z-index:1300}.browser-chip-actions{display:grid;gap:9px;margin-top:16px}.browser-chip-actions>button{display:grid;grid-template-columns:30px minmax(0,1fr);align-items:center;gap:10px;width:100%;padding:11px 13px;border:1px solid var(--divider-color);border-radius:10px;color:var(--primary-text-color);background:var(--secondary-background-color);text-align:left;cursor:pointer}.browser-chip-actions span{display:flex;flex-direction:column;gap:2px}.browser-chip-actions small{color:var(--secondary-text-color)}
     .restock-dialog{width:min(720px,100%)}.restock-row-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px}.restock-row-heading>strong:last-child{font-size:13px}.restock-amount{color:var(--primary-color)}.restock-details summary,.restock-explanation summary{cursor:pointer;color:var(--primary-color);padding:7px 0;min-height:32px}.restock-details[open]{display:grid;gap:5px}.restock-details small{display:block;margin:4px 0}.restock-target{margin:0 0 6px}.restock-explanation{font-size:13px}.switch-field{display:flex!important;flex-direction:row!important;align-items:center;justify-content:space-between;gap:16px;padding:10px 0}.switch-field>span{display:flex;flex-direction:column;gap:3px}.switch-field small{color:var(--secondary-text-color)}.switch-field input{width:22px;height:22px;min-height:0}.restock-preview-list{display:grid;gap:8px;margin-top:14px}.restock-preview-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid var(--divider-color);border-radius:8px}.restock-preview-row>span{display:flex;flex:1 1 260px;min-width:0;flex-direction:column;gap:4px}.restock-preview-row small{color:var(--secondary-text-color)}.restock-preview-row .restock-locked{display:flex;align-items:center;gap:5px;color:var(--warning-color,#f0a000)}.restock-locked ha-icon{flex-shrink:0;--mdc-icon-size:18px}.restock-preview-row button{display:inline-flex;align-items:center;gap:5px;min-height:34px;padding:0 10px;border:1px solid var(--warning-color,#f0a000);border-radius:18px;color:var(--warning-color,#f0a000);background:transparent}.restock-flag{display:grid;place-items:center;width:30px;height:30px;padding:0;border:0;color:var(--warning-color,#f0a000);background:transparent;cursor:pointer}.restock-flag ha-icon{--mdc-icon-size:18px}
     .inventory-header-actions-wide{display:flex;gap:6px}.inventory-header-action.active{color:var(--primary-color);border-color:var(--primary-color)}.compact-header-actions{display:none;position:relative}.compact-actions-menu{position:absolute;z-index:30;top:calc(100% + 6px);right:0;display:grid;width:max-content;min-width:210px;overflow:hidden;border:1px solid var(--divider-color);border-radius:10px;background:var(--card-background-color);box-shadow:0 8px 26px rgba(0,0,0,.38)}.compact-actions-menu button{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 14px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.compact-actions-menu button:last-child{border-bottom:0}.compact-actions-menu button:hover,.compact-actions-menu button.active{background:var(--secondary-background-color)}.compact-actions-menu button.active{color:var(--primary-color)}.compact-actions-menu ha-icon{--mdc-icon-size:20px;color:var(--primary-color)}.compact-actions-menu .compact-menu-chevron{margin-left:auto;color:var(--secondary-text-color)}
     @container(max-width:580px){.control-code-grid{grid-template-columns:1fr}.control-code{justify-content:flex-start}.control-code-qr{flex-basis:144px;width:144px;height:144px}.control-code-qr img,.control-code-qr canvas{width:140px!important;height:140px!important}}
@@ -4177,16 +4260,16 @@ class HaListManagerInventoryCard extends HTMLElement {
     @container(max-width:700px){.toolbar-filter-button{display:grid;place-items:center;width:38px;height:38px;min-width:38px;min-height:38px;padding:0;border-radius:9px}.toolbar-filter-button>span,.toolbar-filter-button>.filter-menu-chevron{display:none}}
     @media(max-width:700px){.toolbar-filter-button{display:grid;place-items:center;width:38px;height:38px;min-width:38px;min-height:38px;padding:0;border-radius:9px}.toolbar-filter-button>span,.toolbar-filter-button>.filter-menu-chevron{display:none}}
     .view-mobile .toolbar-filter-button{display:grid;place-items:center;width:38px;height:38px;min-width:38px;min-height:38px;padding:0;border-radius:9px}.view-mobile .toolbar-filter-button>span,.view-mobile .toolbar-filter-button>.filter-menu-chevron{display:none}
-    @container(max-width:700px){ha-card,.list-collapsed{padding:10px}.inventory-header{height:54px;min-height:54px;margin:0 0 4px}.list-collapsed .inventory-header{margin:0}.inventory-header-actions-wide{display:none}.compact-header-actions{display:block}.compact-actions-toggle{width:38px;padding:0}.inventory-title h2{font-size:21px}.mode-panel{padding:8px}.mode-button{padding:0 8px;font-size:13px}.input-row{flex-wrap:wrap}.input-row>.quantity{flex-basis:76px}.action-button{order:2;flex:1 0 100%;height:42px;min-height:42px}.scan-button{flex:0 0 42px}.toolbar{grid-template-columns:minmax(0,1fr);grid-auto-flow:row}.tools,.toolbar-filters{width:100%;justify-content:flex-start}.category-filter,.label-filter{position:static;justify-self:start}.category-menu,.label-menu{left:6px;right:6px;top:calc(100% + 6px);width:auto;max-width:none}.entry.with-image{grid-template-columns:40px 46px minmax(0,1fr) auto}.entry.without-image{grid-template-columns:40px minmax(0,1fr) auto}.product-image{width:40px;height:40px}.stock-actions{grid-column:auto;justify-content:flex-end;margin-left:0}.entry-title{font-size:var(--ha-list-manager-item-font-size)}.entry-details{font-size:var(--ha-list-manager-secondary-font-size)}.field-grid{grid-template-columns:1fr}.entry-group-section{align-items:flex-start;flex-direction:column}.entry-group-actions{justify-content:flex-start}.view-panel.chips-position-auto .inventory-card-layout,.chips-position-right .inventory-card-layout,:host([data-expanded-view]) .chips-position-auto .inventory-card-layout{display:block}.view-panel.chips-position-auto .quick-chips-panel,.chips-position-right .quick-chips-panel,:host([data-expanded-view]) .chips-position-auto .quick-chips-panel{margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color);border-left:0}}
-    @media(max-width:700px){ha-card{padding:10px}.inventory-header{height:54px;min-height:54px;margin:0 0 4px}.list-collapsed .inventory-header{margin:0}.inventory-title h2{font-size:21px}.mode-panel{padding:8px}.mode-button{padding:0 8px;font-size:13px}.input-row{flex-wrap:wrap}.input-row>.quantity{flex-basis:76px}.action-button{order:2;flex:1 0 100%;height:42px;min-height:42px}.scan-button{flex:0 0 42px}.toolbar{grid-template-columns:minmax(0,1fr);grid-auto-flow:row}.tools,.toolbar-filters{width:100%;justify-content:flex-start}.category-filter,.label-filter{position:static;justify-self:start}.category-menu,.label-menu{left:6px;right:6px;top:calc(100% + 6px);width:auto;max-width:none}.entry.with-image{grid-template-columns:40px 46px minmax(0,1fr) auto}.entry.without-image{grid-template-columns:40px minmax(0,1fr) auto}.product-image{width:40px;height:40px}.stock-actions{grid-column:auto;justify-content:flex-end;margin-left:0}.entry-title{font-size:var(--ha-list-manager-item-font-size)}.entry-details{font-size:var(--ha-list-manager-secondary-font-size)}.field-grid{grid-template-columns:1fr}.entry-group-section{align-items:flex-start;flex-direction:column}.entry-group-actions{justify-content:flex-start}}
-    .view-mobile .toolbar{grid-template-columns:minmax(0,1fr);grid-auto-flow:row}.view-mobile .tools,.view-mobile .toolbar-filters{width:100%;justify-content:flex-start}.view-mobile .category-filter,.view-mobile .label-filter{position:static;justify-self:start}.view-mobile .category-menu,.view-mobile .label-menu{left:6px;right:6px;top:calc(100% + 6px);width:auto;max-width:none}.view-mobile .entry.with-image{grid-template-columns:40px 46px minmax(0,1fr) auto}.view-mobile .entry.without-image{grid-template-columns:40px minmax(0,1fr) auto}.view-mobile .stock-actions{grid-column:auto;justify-content:flex-end;margin-left:0}.view-mobile .input-row{flex-wrap:wrap}.view-mobile .input-row>.quantity{flex-basis:76px}.view-mobile .action-button{order:2;flex:1 0 100%;height:42px;min-height:42px}.view-mobile .scan-button{flex:0 0 42px}.view-mobile .inventory-card-layout{display:block!important}.view-mobile .quick-chips-panel{margin:14px 0 0!important;padding:12px 0 0!important;border-top:1px solid var(--divider-color)!important;border-left:0!important}
+    @container(max-width:700px){ha-card,.list-collapsed{padding:10px}.inventory-header{height:54px;min-height:54px;margin:0 0 4px}.list-collapsed .inventory-header{margin:0}.inventory-header-actions-wide{display:none}.compact-header-actions{display:block}.compact-actions-toggle{width:38px;padding:0}.inventory-title h2{font-size:21px}.mode-panel{padding:8px}.mode-button{padding:0 8px;font-size:13px}.input-row{flex-wrap:wrap}.input-row>.quantity{flex-basis:76px}.action-button{order:2;flex:1 0 100%;height:42px;min-height:42px}.toolbar{grid-template-columns:minmax(0,1fr);grid-auto-flow:row}.tools,.toolbar-filters{width:100%;justify-content:flex-start}.category-filter,.label-filter{position:static;justify-self:start}.category-menu,.label-menu{left:6px;right:6px;top:calc(100% + 6px);width:auto;max-width:none}.entry.with-image{grid-template-columns:40px 46px minmax(0,1fr) auto}.entry.without-image{grid-template-columns:40px minmax(0,1fr) auto}.product-image{width:40px;height:40px}.stock-actions{grid-column:auto;justify-content:flex-end;margin-left:0}.entry-title{font-size:var(--ha-list-manager-item-font-size)}.entry-details{font-size:var(--ha-list-manager-secondary-font-size)}.field-grid{grid-template-columns:1fr}.entry-group-section{align-items:flex-start;flex-direction:column}.entry-group-actions{justify-content:flex-start}.view-panel.chips-position-auto .inventory-card-layout,.chips-position-right .inventory-card-layout,:host([data-expanded-view]) .chips-position-auto .inventory-card-layout{display:block}.view-panel.chips-position-auto .quick-chips-panel,.chips-position-right .quick-chips-panel,:host([data-expanded-view]) .chips-position-auto .quick-chips-panel{margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color);border-left:0}}
+    @media(max-width:700px){ha-card{padding:10px}.inventory-header{height:54px;min-height:54px;margin:0 0 4px}.list-collapsed .inventory-header{margin:0}.inventory-title h2{font-size:21px}.mode-panel{padding:8px}.mode-button{padding:0 8px;font-size:13px}.input-row{flex-wrap:wrap}.input-row>.quantity{flex-basis:76px}.action-button{order:2;flex:1 0 100%;height:42px;min-height:42px}.toolbar{grid-template-columns:minmax(0,1fr);grid-auto-flow:row}.tools,.toolbar-filters{width:100%;justify-content:flex-start}.category-filter,.label-filter{position:static;justify-self:start}.category-menu,.label-menu{left:6px;right:6px;top:calc(100% + 6px);width:auto;max-width:none}.entry.with-image{grid-template-columns:40px 46px minmax(0,1fr) auto}.entry.without-image{grid-template-columns:40px minmax(0,1fr) auto}.product-image{width:40px;height:40px}.stock-actions{grid-column:auto;justify-content:flex-end;margin-left:0}.entry-title{font-size:var(--ha-list-manager-item-font-size)}.entry-details{font-size:var(--ha-list-manager-secondary-font-size)}.field-grid{grid-template-columns:1fr}.entry-group-section{align-items:flex-start;flex-direction:column}.entry-group-actions{justify-content:flex-start}}
+    .view-mobile .toolbar{grid-template-columns:minmax(0,1fr);grid-auto-flow:row}.view-mobile .tools,.view-mobile .toolbar-filters{width:100%;justify-content:flex-start}.view-mobile .category-filter,.view-mobile .label-filter{position:static;justify-self:start}.view-mobile .category-menu,.view-mobile .label-menu{left:6px;right:6px;top:calc(100% + 6px);width:auto;max-width:none}.view-mobile .entry.with-image{grid-template-columns:40px 46px minmax(0,1fr) auto}.view-mobile .entry.without-image{grid-template-columns:40px minmax(0,1fr) auto}.view-mobile .stock-actions{grid-column:auto;justify-content:flex-end;margin-left:0}.view-mobile .input-row{flex-wrap:wrap}.view-mobile .input-row>.quantity{flex-basis:76px}.view-mobile .action-button{order:2;flex:1 0 100%;height:42px;min-height:42px}.view-mobile .inventory-card-layout{display:block!important}.view-mobile .quick-chips-panel{margin:14px 0 0!important;padding:12px 0 0!important;border-top:1px solid var(--divider-color)!important;border-left:0!important}
     .filter.active,.toolbar .tool-button.active{color:var(--primary-color);border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,var(--card-background-color))}
     @container(max-width:700px){.toolbar{position:relative;display:flex;flex-wrap:wrap;gap:7px}.toolbar .tools,.toolbar .toolbar-filters{width:auto}.filter{position:relative;display:grid;place-items:center;width:38px;height:38px;min-width:38px;min-height:38px;padding:0;border-radius:9px}.filter select{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}}
     @media(max-width:700px){.toolbar{position:relative;display:flex;flex-wrap:wrap;gap:7px}.toolbar .tools,.toolbar .toolbar-filters{width:auto}.filter{position:relative;display:grid;place-items:center;width:38px;height:38px;min-width:38px;min-height:38px;padding:0;border-radius:9px}.filter select{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}}
     .view-mobile .toolbar{position:relative;display:flex;flex-wrap:wrap;gap:7px}.view-mobile .toolbar .tools,.view-mobile .toolbar .toolbar-filters{width:auto}.view-mobile .filter{position:relative;display:grid;place-items:center;width:38px;height:38px;min-width:38px;min-height:38px;padding:0;border-radius:9px}.view-mobile .filter select{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
     ${globalThis.HaListManagerProductEditor.styles()}
     ${globalThis.HaListManagerDialogSections.styles()}
-  `; }
+  ${this._chipStyles()}${this._labelFilterStyles()}${this._filterPopupHostStyles()}`; }
 }
 
 class HaListManagerInventoryCardEditor extends HTMLElement {
@@ -4234,6 +4317,8 @@ class HaListManagerInventoryCardEditor extends HTMLElement {
 }
 
 if (!customElements.get("ha-list-manager-inventory-card-editor")) customElements.define("ha-list-manager-inventory-card-editor", HaListManagerInventoryCardEditor);
+globalThis.HaListManagerFilters.install(HaListManagerInventoryCard.prototype);
+
 if (!customElements.get("ha-list-manager-inventory-card")) customElements.define("ha-list-manager-inventory-card", HaListManagerInventoryCard);
 window.customCards = window.customCards || [];
 if (!window.customCards.some((card) => card.type === "ha-list-manager-inventory-card")) window.customCards.push({ type: "ha-list-manager-inventory-card", name: "HA List Manager · Inventory", preview: false, documentationURL: "https://github.com/Nisbo/ha-list-manager/wiki" });

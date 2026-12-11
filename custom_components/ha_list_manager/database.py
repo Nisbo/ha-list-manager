@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -18,8 +18,9 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeVar
 import unicodedata
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from . import watchlist
 from .localization import async_use_language, text as localized_text
 from .const import (
     DATABASE_SCHEMA_VERSION,
@@ -29,6 +30,8 @@ from .const import (
     SCANNER_ACTIONS,
     SCANNER_ROUTING,
 )
+from .entity_scanner import validate_config as validate_entity_config
+from .mqtt_scanner import validate_config, validate_shared_topic
 from .script_events import SCRIPT_OPERATION, SCRIPT_CHAIN, event_options, item_script_action
 from .models import (
     CategoryRecord,
@@ -75,6 +78,14 @@ def _product_text(value: str | None) -> str:
 
 class HaListManagerDatabaseError(Exception):
     """Base class for database errors."""
+
+
+class ProductChipRenameRequired(HaListManagerDatabaseError):
+    """A product rename needs an explicit decision about matching chip names."""
+
+    def __init__(self, old_name: str, new_name: str, count: int):
+        self.confirmation = {"old_name": old_name, "new_name": new_name, "count": count}
+        super().__init__("Product chip rename confirmation required")
 
 
 class DuplicateListNameError(HaListManagerDatabaseError):
@@ -213,6 +224,18 @@ class HaListManagerDatabase:
     async def async_overview_statistics(self) -> dict[str, int]:
         """Return aggregate values used by the administration overview."""
         return await self._async_run(self._overview_statistics)
+
+    async def async_list_label_filters(self, user_id, list_id):
+        """Return only the current user's saved filters for this list."""
+        return await self._async_run(self._list_label_filters, user_id, list_id)
+
+    async def async_save_label_filter(self, user_id, list_id, filter_id, name,
+                                     label_ids, include_unlabeled, revision=None):
+        return await self._async_run(self._save_label_filter, user_id, list_id,
+                                    filter_id, name, label_ids, include_unlabeled, revision)
+
+    async def async_delete_label_filter(self, user_id, list_id, filter_id, revision):
+        await self._async_run(self._delete_label_filter, user_id, list_id, filter_id, revision)
 
     async def async_list_user_favorites(self, user_id: str) -> list[dict[str, Any]]:
         """Return navigation favorites belonging to one Home Assistant user."""
@@ -401,6 +424,9 @@ class HaListManagerDatabase:
         tandoor_excluded_units: str = "",
         tandoor_result_limit: int = 100,
         capitalize_first_letter: bool = False,
+        auto_delete_completed: bool = False,
+        auto_delete_delay_minutes: int = 0,
+        auto_delete_confirm: bool = False,
     ) -> ListRecord:
         """Create and return a list."""
         return await self._async_run(
@@ -413,6 +439,7 @@ class HaListManagerDatabase:
             tandoor_include_ingredients, tandoor_excluded_units,
             tandoor_result_limit,
             capitalize_first_letter,
+            auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm,
         )
 
     async def async_get_list(self, list_id: str) -> ListRecord:
@@ -443,6 +470,9 @@ class HaListManagerDatabase:
         tandoor_result_limit: int | None = None,
         confirm_scope_changes: bool = False,
         capitalize_first_letter: bool | None = None,
+        auto_delete_completed: bool | None = None,
+        auto_delete_delay_minutes: int | None = None,
+        auto_delete_confirm: bool | None = None,
     ) -> ListRecord:
         """Update and return a list."""
         return await self._async_run(
@@ -468,6 +498,7 @@ class HaListManagerDatabase:
             tandoor_excluded_units,
             tandoor_result_limit,
             capitalize_first_letter,
+            auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm,
         )
 
     async def async_preview_list_scope_changes(
@@ -645,6 +676,7 @@ class HaListManagerDatabase:
         offer_only: bool | object = False,
         remember_product_category: bool = False,
         remember_product_labels: bool = False,
+        monitoring_paused: bool = False,
     ) -> ListItemRecord:
         """Create and return a list item."""
         record = await self._async_run(
@@ -664,9 +696,91 @@ class HaListManagerDatabase:
             offer_only,
             remember_product_category,
             remember_product_labels,
+            monitoring_paused,
         )
         self._fire_item_mutated(None, record)
         return record
+
+    async def async_save_shopping_item_with_extras(
+        self, list_id: str, values: dict, *, create_product: bool,
+        create_list_chip: bool = False, item_id: str | None = None,
+        request_id: str | None = None, product_details: dict | None = None,
+    ) -> ListItemRecord:
+        """Save a shopping entry and its optional product and chip together."""
+        record, before, changed = await self._async_run(
+            self._save_shopping_item_with_extras, list_id, values,
+            create_product, create_list_chip, item_id, request_id, product_details,
+        )
+        if changed:
+            self._fire_item_mutated(before, record)
+        return record
+
+    def _save_shopping_item_with_extras(
+        self, list_id, values, create_product, create_list_chip, item_id, request_id, product_details,
+    ):
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            target = connection.execute("SELECT list_type, provider FROM lists WHERE id = ?", (list_id,)).fetchone()
+            if target is None:
+                raise ListNotFoundError(list_id)
+            if target["list_type"] != "shopping" or target["provider"] != "local":
+                raise ValueError(localized_text("backend.local_shopping_target_required"))
+            previous = None
+            if item_id:
+                previous = connection.execute("SELECT * FROM list_items WHERE id = ? AND list_id = ?", (item_id, list_id)).fetchone()
+                if previous is None:
+                    raise ListItemNotFoundError(item_id)
+                if create_product and previous["product_id"]:
+                    raise ValueError(localized_text("backend.shopping_product_already_linked"))
+            new_id = str(uuid5(NAMESPACE_URL, f"ha-list-manager:shopping-add:{list_id}:{request_id}")) if request_id else None
+            if new_id:
+                saved = connection.execute("SELECT * FROM list_items WHERE id = ? AND list_id = ?", (new_id, list_id)).fetchone()
+                if saved:
+                    labels = self._labels_for(connection, "list_item_labels", "item_id", new_id, list_id)
+                    return self._item_record_from_row(saved, labels), None, False
+
+            values = dict(values)
+            if create_product:
+                if values.get("product_id"):
+                    raise ValueError(localized_text("backend.shopping_product_already_linked"))
+                details = product_details or {}
+                name = details.get("name", values["name"])
+                matching_name = self._normalize_priority_name(name)
+                if not details.get("allow_duplicate_name") and any(
+                    self._normalize_priority_name(row["name"]) == matching_name
+                    for row in connection.execute("SELECT name FROM products")
+                ):
+                    raise ValueError(localized_text("backend.shopping_product_name_exists"))
+                product = self._create_product(
+                    ean=details.get("ean"), name=name, original_name=details.get("original_name"),
+                    brand=details.get("brand"), package_quantity=details.get("package_quantity"),
+                    category=None, image_url=details.get("image_url"),
+                    source="open_food_facts" if details.get("original_name") else "manual",
+                    label_ids=[], connection=connection,
+                )
+                values["product_id"] = product.id
+                if product_details is None:
+                    values.update(remember_product_labels=True,
+                                  remember_product_category=values["category_id"] is not None)
+                else:
+                    self._remember_item_product_labels(connection, list_id, product.id, details["label_ids"], item_id)
+                    if details.get("category_id"):
+                        self._remember_item_product_category(connection, list_id, product.id, details["category_id"])
+            if item_id:
+                before = self._item_record_from_row(
+                    previous, self._labels_for(connection, "list_item_labels", "item_id", item_id, list_id),
+                )
+                record = self._update_item(item_id, external_uid=_UNSET, connection=connection, **values)
+            else:
+                before = None
+                record = self._create_item(list_id, external_uid=None, connection=connection, item_id=new_id, **values)
+            if create_list_chip:
+                chip, _created = self._create_item_action_chip(
+                    list_id, record.name, record.product_id, connection=connection,
+                )
+                if chip.product_id != record.product_id:
+                    raise ValueError(localized_text("backend.shopping_list_chip_name_exists"))
+        return record, before, True
 
     async def async_create_item_action_chip(
         self, list_id: str, name: str, product_id: str | None = None,
@@ -703,13 +817,16 @@ class HaListManagerDatabase:
 
     def _create_item_action_chip(
         self, list_id: str, name: str, product_id: str | None,
+        *, connection: sqlite3.Connection | None = None,
     ) -> tuple[ChipRecord, bool]:
         name = " ".join(name.strip().split())
         if not name or len(name) > 100:
             raise ValueError(localized_text("actions.chip_name_length"))
         key = self._normalize_priority_name(name)
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        owns_connection = connection is None
+        with (self._connect() if owns_connection else nullcontext(connection)) as connection:
+            if owns_connection:
+                connection.execute("BEGIN IMMEDIATE")
             self._item_action_list(connection, list_id)
             if product_id is not None:
                 self._require_product(connection, product_id)
@@ -883,6 +1000,8 @@ class HaListManagerDatabase:
         offer_only: bool | object = _UNSET,
         remember_product_category: bool = False,
         remember_product_labels: bool = False,
+        monitoring_paused: bool | object = _UNSET,
+        mark_checked: bool = False,
     ) -> ListItemRecord:
         """Update and return a list item."""
         before = await self._async_run(self._get_item, item_id)
@@ -904,6 +1023,8 @@ class HaListManagerDatabase:
             offer_only,
             remember_product_category,
             remember_product_labels,
+            monitoring_paused,
+            mark_checked,
         )
         self._fire_item_mutated(before, record)
         return record
@@ -914,6 +1035,65 @@ class HaListManagerDatabase:
         """Set the completed state of a list item."""
         before = await self._async_run(self._get_item, item_id)
         record = await self._async_run(self._set_item_completed, item_id, completed)
+        self._fire_item_mutated(before, record)
+        return record
+
+    async def async_apply_todo_qr(self, code, request_id, timezone, scanner_id=None, source="todo_camera"):
+        return await self._async_run(self._apply_todo_qr, code, request_id, timezone, scanner_id, source)
+
+    def _apply_todo_qr(self, code, request_id, timezone, scanner_id=None, source="todo_camera"):
+        from uuid import UUID, uuid5, NAMESPACE_URL
+        from .todo_qr import parse_code, validate_task, next_due
+        item_id, action = parse_code(code)
+        try:
+            request_id = str(UUID(request_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError(localized_text("todoqr.invalid")) from error
+        code = code.strip()
+        history_id = str(uuid5(NAMESPACE_URL, "ha-lm:todo-qr:" + request_id))
+        with self._connect() as connection:
+            # Receipt and mutation commit together, including concurrent devices
+            # and retries after a disconnected response or HA restart.
+            connection.execute("BEGIN IMMEDIATE")
+            prior = connection.execute("SELECT * FROM scan_history WHERE id=?", (history_id,)).fetchone()
+            if prior:
+                if prior["ean"] != code:
+                    raise ValueError(localized_text("todoqr.invalid"))
+                return {"history": self._scan_history_from_row(prior).as_dict(), "duplicate": True}
+            row = connection.execute("SELECT * FROM list_items WHERE id=?", (item_id,)).fetchone()
+            if row is None:
+                raise ValueError(localized_text("todoqr.unavailable"))
+            labels = self._labels_for(connection, "list_item_labels", "item_id", item_id, row["list_id"])
+            before = self._item_record_from_row(row, labels)
+            target = self._get_list(row["list_id"])
+            validate_task(before, target, action)
+            scanner = None
+            if scanner_id:
+                scanner = connection.execute("SELECT * FROM scanners WHERE id=? AND enabled=1", (scanner_id,)).fetchone()
+                if scanner is None:
+                    raise ValueError(localized_text("backend.scanner_unavailable"))
+            now = self._now()
+            recent = connection.execute("SELECT * FROM scan_history WHERE ean=? AND action=? AND status='success' ORDER BY scanned_at DESC LIMIT 1", (code, "todo_" + action)).fetchone()
+            if recent and (datetime.fromisoformat(now) - datetime.fromisoformat(recent["scanned_at"])).total_seconds() < 3:
+                receipt = self._add_scan_history(scanner_id, scanner["name"] if scanner else None,
+                    scanner["address"] if scanner else None, source, code, "todo_" + action,
+                    before.list_id, None, before.name, None, 1, None, None, "ignored",
+                    localized_text("todoqr.duplicate"), history_id=history_id, connection=connection)
+                return {"history": receipt.as_dict(), "duplicate": True}
+            due = next_due(before, action, now, timezone) if action in {"now", "next"} else before.due_at
+            completed = True if action == "done" else False if action in {"now", "next"} else before.completed
+            connection.execute("UPDATE list_items SET due_at=?, completed=?, last_checked_at=?, updated_at=? WHERE id=?", (due, int(completed), now, now, item_id))
+            after = self._item_record_from_row(connection.execute("SELECT * FROM list_items WHERE id=?", (item_id,)).fetchone(), labels)
+            history = self._add_scan_history(scanner_id, scanner["name"] if scanner else None,
+                scanner["address"] if scanner else None, source, code, "todo_" + action,
+                before.list_id, None, before.name, None, 1, None, None, "success",
+                localized_text("todoqr.applied"), history_id=history_id, connection=connection)
+        return {"item": after.as_dict(), "history": history.as_dict(), "duplicate": False, "_before": before, "_after": after}
+
+    async def async_check_item(self, item_id: str) -> ListItemRecord:
+        """Record an explicit check without changing any task fields."""
+        before = await self._async_run(self._get_item, item_id)
+        record = await self._async_run(self._check_item, item_id)
         self._fire_item_mutated(before, record)
         return record
 
@@ -1132,6 +1312,8 @@ class HaListManagerDatabase:
         label_ids: list[str],
         category_ids: list[str] | None = None,
         list_id: str | None = None,
+        rename_matching_chips: bool | None = False,
+        chip_rename_from: str | None = None,
     ) -> ProductRecord:
         """Update a product, retaining labels hidden in an optional list context."""
         return await self._async_run(
@@ -1147,6 +1329,8 @@ class HaListManagerDatabase:
             label_ids,
             category_ids,
             list_id,
+            rename_matching_chips,
+            chip_rename_from,
         )
 
     async def async_delete_product(self, product_id: str) -> None:
@@ -1223,10 +1407,14 @@ class HaListManagerDatabase:
         icon: str | None,
         color: str | None,
         position: int | None = None,
+        source_category: str | None = None,
+        source_list_id: str | None = None,
+        rules: list[str] | None = None,
     ) -> CategoryRecord:
         """Create and return a permanent category."""
         return await self._async_run(
-            self._create_category, name, scope, list_type, list_id, icon, color, position
+            self._create_category, name, scope, list_type, list_id, icon, color, position,
+            source_category, source_list_id, rules
         )
 
     async def async_update_category(
@@ -1302,21 +1490,21 @@ class HaListManagerDatabase:
     async def async_create_label(
         self, *, name: str, icon: str | None, color: str | None,
         scope: str = "global", list_type: str | None = None,
-        list_id: str | None = None,
+        list_id: str | None = None, hide_in_items: bool = False,
     ) -> LabelRecord:
         """Create and return a reusable label."""
         return await self._async_run(
-            self._create_label, name, icon, color, scope, list_type, list_id
+            self._create_label, name, icon, color, scope, list_type, list_id, hide_in_items
         )
 
     async def async_update_label(
         self, label_id: str, *, name: str, icon: str | None, color: str | None,
         scope: str = "global", list_type: str | None = None,
-        list_id: str | None = None,
+        list_id: str | None = None, hide_in_items: bool = False,
     ) -> LabelRecord:
         """Update and return a reusable label."""
         return await self._async_run(
-            self._update_label, label_id, name, icon, color, scope, list_type, list_id
+            self._update_label, label_id, name, icon, color, scope, list_type, list_id, hide_in_items
         )
 
     async def async_delete_label(self, label_id: str) -> None:
@@ -1603,21 +1791,23 @@ class HaListManagerDatabase:
 
     async def async_create_scanner(
         self, *, name: str, address: str, enabled: bool, routing: str,
-        list_id: str | None, action: str | None,
+        list_id: str | None, action: str | None, source_type: str = "eyoyo",
+        mqtt: dict | None = None, entity: dict | None = None,
     ) -> ScannerRecord:
         """Create and return a scanner configuration."""
         return await self._async_run(
-            self._create_scanner, name, address, enabled, routing, list_id, action
+            self._create_scanner, name, address, enabled, routing, list_id, action, source_type, mqtt, entity
         )
 
     async def async_update_scanner(
         self, scanner_id: str, *, name: str, address: str, enabled: bool,
-        routing: str, list_id: str | None, action: str | None,
+        routing: str, list_id: str | None, action: str | None, source_type: str = "eyoyo",
+        mqtt: dict | None = None, entity: dict | None = None,
     ) -> ScannerRecord:
         """Update and return a scanner configuration."""
         return await self._async_run(
             self._update_scanner, scanner_id, name, address, enabled, routing,
-            list_id, action,
+            list_id, action, source_type, mqtt, entity,
         )
 
     async def async_delete_scanner(self, scanner_id: str) -> None:
@@ -1634,9 +1824,110 @@ class HaListManagerDatabase:
         """Persist the single active scanner target."""
         return await self._async_run(self._set_scanner_target, list_id, action)
 
+    async def async_set_product_scanner_target(self) -> ScannerTargetRecord:
+        return await self._async_run(self._set_product_scanner_target)
+
+    async def async_resolve_product_scan(self, scan_id, product_id, details):
+        return await self._async_run(self._resolve_product_scan, scan_id, product_id, details)
+
     async def async_clear_scanner_target(self) -> None:
         """Clear the active scanner target."""
         await self._async_run(self._clear_scanner_target)
+
+    async def async_preview_shopping_scan(self, list_id, ean):
+        return await self._async_run(self._preview_shopping_scan, list_id, ean)
+
+    def _preview_shopping_scan(self, list_id, ean):
+        with self._connect() as connection:
+            target = self._require_scanner_list(connection, list_id, "add")
+            if target["list_type"] != "shopping":
+                raise ValueError(localized_text("scan.shopping_required"))
+            row = connection.execute("SELECT * FROM products WHERE ean=?", (ean,)).fetchone()
+            if row is None:
+                return {"product": None, "existing": False}
+            product = self._product_record_from_row(row,
+                self._labels_for(connection,"product_labels","product_id",row["id"],list_id),
+                self._product_category_assignments(connection,row["id"]))
+            existing = connection.execute("SELECT 1 FROM list_items WHERE list_id=? AND product_id=?",(list_id,row["id"])).fetchone()
+            return {"product": product.as_dict(), "existing": existing is not None}
+
+    async def async_add_shopping_scan(self, scan_id, list_id, product_id, quantity,
+                                     scanner_id, scanner_name, address, source,
+                                     category_id=None, category=None, item_data=None, product_data=None):
+        return await self._async_run(self._add_shopping_scan, scan_id, list_id,
+            product_id, quantity, scanner_id, scanner_name, address, source, category_id, category, item_data, product_data)
+
+    def _add_shopping_scan(self, scan_id, list_id, product_id, quantity,
+                           scanner_id, scanner_name, address, source, category_id, category, item_data=None, product_data=None):
+        now = self._now()
+        before = None
+        product_created = False
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            target = self._require_scanner_list(connection, list_id, "add")
+            if target["list_type"] != "shopping":
+                raise ValueError(localized_text("scan.shopping_required"))
+            previous = connection.execute("SELECT * FROM scan_history WHERE id=?", (scan_id,)).fetchone()
+            if previous:
+                return {"history": self._scan_history_from_row(previous).as_dict(), "duplicate": True}
+            if product_id is None and product_data:
+                row = connection.execute("SELECT id FROM products WHERE ean=?", (product_data["ean"],)).fetchone()
+                if row:
+                    product_id = row["id"]
+                else:
+                    created = self._create_product(product_data["ean"], product_data["name"],
+                        product_data.get("original_name") or product_data["name"], product_data.get("brand"),
+                        product_data.get("package_quantity"), None, product_data.get("image_url"),
+                        product_data.get("source", "manual"), item_data["label_ids"], [], connection=connection)
+                    product_id = created.id
+                    product_created = True
+            product = connection.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+            if product is None:
+                raise ProductNotFoundError(product_id)
+            if type(quantity) is not int or not 1 <= quantity <= 1000000:
+                raise ValueError(localized_text("backend.quantity_range"))
+            existing = connection.execute(
+                "SELECT * FROM list_items WHERE list_id=? AND product_id=? "
+                "ORDER BY completed,position,id LIMIT 1", (list_id, product_id)
+            ).fetchone()
+            if existing:
+                before = self._item_record_from_row(existing, self._labels_for(
+                    connection, "list_item_labels", "item_id", existing["id"], list_id))
+                item_id = existing["id"]
+                if existing["quantity"] + quantity > 1000000:
+                    raise ValueError(localized_text("backend.quantity_range"))
+                connection.execute("UPDATE list_items SET quantity=quantity+?,completed=0,updated_at=? WHERE id=?",
+                                   (quantity, now, item_id))
+            else:
+                if item_data is None and category_id is None and category is None:
+                    category_id, category = self._resolve_product_category_for_list(connection, product_id, list_id)
+                if item_data is None and category_id is None and category is None:
+                    category_id, category = self._resolve_category_rule_for_list(connection, list_id, product["name"])
+                category_id, category = self._resolve_item_category(connection, list_id, category_id, category)
+                item_id = str(uuid4())
+                position = connection.execute("SELECT COALESCE(MAX(position),-1)+1 FROM list_items WHERE list_id=?", (list_id,)).fetchone()[0]
+                name = self._format_list_item_name(connection, list_id, (item_data or {}).get("name") or product["name"], product_id)
+                connection.execute(
+                    "INSERT INTO list_items(id,list_id,product_id,name,quantity,category_id,category,completed,position,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,0,?,?,?)", (item_id,list_id,product_id,name,quantity,category_id,category,position,now,now))
+                if item_data:
+                    connection.execute("UPDATE list_items SET offer_only=?,description=? WHERE id=?",
+                        (int(bool(item_data.get("offer_only"))), item_data.get("description"), item_id))
+                    if item_data.get("remember_product_category"):
+                        category_id, category = self._remember_item_product_category(connection, list_id, product_id, category_id)
+                        connection.execute("UPDATE list_items SET category_id=?,category=? WHERE id=?", (category_id,category,item_id))
+                    if item_data.get("remember_product_labels"):
+                        self._remember_item_product_labels(connection,list_id,product_id,item_data["label_ids"])
+                labels = self._labels_for(connection, "product_labels", "product_id", product_id, list_id)
+                self._replace_labels(connection, "list_item_labels", "item_id", item_id, item_data["label_ids"] if item_data is not None else [label.id for label in labels])
+            row = connection.execute("SELECT * FROM list_items WHERE id=?", (item_id,)).fetchone()
+            item = self._item_record_from_row(row, self._labels_for(connection, "list_item_labels", "item_id", item_id, list_id))
+            history = self._add_scan_history(scanner_id, scanner_name, address, source,
+                product["ean"], "add", list_id, product_id, product["name"], None, quantity,
+                None, None, "success", localized_text("scan.added", quantity=quantity, name=item.name),
+                history_id=scan_id, connection=connection)
+        return {"history": history.as_dict(), "item": item.as_dict(),
+                "_before": before, "_after": item, "duplicate": False, "product_created": product_created}
 
     async def async_add_scan_history(
         self, *, scanner_id: str | None, scanner_name: str | None,
@@ -1644,14 +1935,14 @@ class HaListManagerDatabase:
         action: str | None, list_id: str | None, product_id: str | None,
         product_name: str | None, inventory_entry_id: str | None,
         quantity: int, stock_before: int | None, stock_after: int | None,
-        status: str, message: str | None,
+        status: str, message: str | None, history_id: str | None = None,
     ) -> ScanHistoryRecord:
         """Append one scan result to the audit log."""
         return await self._async_run(
             self._add_scan_history, scanner_id, scanner_name, scanner_address,
             source, ean, action, list_id, product_id, product_name,
             inventory_entry_id, quantity, stock_before, stock_after, status,
-            message,
+            message, history_id,
         )
 
     async def async_list_scan_history(
@@ -1697,7 +1988,9 @@ class HaListManagerDatabase:
         cancelled = None
         async with async_use_language(self._hass), self._lock:
             self._check_available()
-            if target.__name__ == "_add_dish_to_list":
+            if target.__name__ == "_add_shopping_scan":
+                worker, worker_args = self._scripted_shopping_scan, (target, args)
+            elif target.__name__ == "_add_dish_to_list":
                 worker, worker_args = self._scripted_dish_write, (target, args)
             elif target.__name__ in mutations:
                 worker, worker_args = self._scripted_inventory_write, (target, args)
@@ -1729,14 +2022,28 @@ class HaListManagerDatabase:
                 })
             except Exception:
                 logging.getLogger(__name__).exception("Unable to publish a committed script action")
+        if target.__name__ in {"_add_shopping_scan", "_apply_todo_qr"} and not result.get("duplicate"):
+            self._fire_item_mutated(result.pop("_before"), result.pop("_after"))
         if ((target.__name__ == "_accept_alexa_item" and result.get("accepted"))
                 or (target.__name__ == "_apply_alexa_sync_local" and result.get("applied"))):
             # A cancellation cannot undo the SQLite commit. Publish its one
             # mutation before propagating cancellation, just like bookings.
             self._fire_item_mutated(result.pop("_before"), result.pop("_after"))
+        if target.__name__ == "_delete_due_completed_items":
+            for before in result["items"]:
+                self._fire_item_mutated(before, None)
         if cancelled is not None:
             raise cancelled
         return result
+
+    def _scripted_shopping_scan(self, target, args):
+        result = target(*args)
+        events = []
+        if not result.get("duplicate"):
+            before = result["_before"]
+            events.append(item_script_action(before.as_dict() if before else None,
+                                            result["_after"].as_dict(), "scanner"))
+        return result, events
 
     def _scripted_dish_write(self, target, args):
         before = {record.id: record.as_dict() for record in self._list_items(args[1])}
@@ -1927,7 +2234,7 @@ class HaListManagerDatabase:
                         "The existing database has no supported schema metadata"
                     )
                 version = self._read_schema_version(connection)
-                if version not in (1, 2, 3, DATABASE_SCHEMA_VERSION):
+                if version not in range(1, DATABASE_SCHEMA_VERSION + 1):
                     raise UnsupportedSchemaVersionError(
                         f"Database schema {version} is not supported; "
                         f"expected {DATABASE_SCHEMA_VERSION}"
@@ -1960,12 +2267,132 @@ class HaListManagerDatabase:
                     self._create_alexa_history_schema(connection)
                     self._create_alexa_tombstone_schema(connection)
                     self._seed_alexa_history(connection)
-                self._create_alexa_outbox_schema(connection)
+                if version < 4:
+                    self._create_alexa_outbox_schema(connection)
+                if version < 5:
+                    self._create_label_filters_schema(connection)
+                if version < 6:
+                    self._create_completed_cleanup_schema(connection)
+                if version < 7:
+                    self._create_mqtt_scanner_schema(connection)
+                if version < 8:
+                    connection.execute("ALTER TABLE labels ADD COLUMN hide_in_items "
+                                       "INTEGER NOT NULL DEFAULT 0 CHECK(hide_in_items IN (0,1))")
+                if version < 9:
+                    connection.execute("ALTER TABLE list_items ADD COLUMN last_checked_at TEXT")
+                    connection.execute("ALTER TABLE list_items ADD COLUMN monitoring_paused "
+                                       "INTEGER NOT NULL DEFAULT 0 CHECK(monitoring_paused IN (0,1))")
+                if version < 10:
+                    self._create_entity_scanner_schema(connection)
+                if version < 11:
+                    watchlist.create_schema(connection)
+                if version < 12:
+                    watchlist.create_label_schema(connection)
+                if version == 12:
+                    connection.execute("DROP TABLE watchlist_shared_labels")
+                    watchlist.create_global_label_setting(connection)
+                if version < 14:
+                    watchlist.create_favorites_schema(connection)
+                if version < 15:
+                    watchlist.create_preferences_schema(connection)
+                if version < 16:
+                    watchlist.add_watch_timestamps(connection)
+                if version < 17:
+                    watchlist.create_continue_schema(connection)
                 connection.execute(
                     "UPDATE schema_metadata SET value = ? WHERE key = 'schema_version'",
                     (str(DATABASE_SCHEMA_VERSION),),
                 )
             self._prune_alexa_tombstones_in(connection, self._now())
+
+    @staticmethod
+    def _create_entity_scanner_schema(connection):
+        connection.execute("ALTER TABLE scanners ADD COLUMN entity_json TEXT")
+
+    @staticmethod
+    def _create_mqtt_scanner_schema(connection):
+        connection.execute("ALTER TABLE scanners ADD COLUMN source_type TEXT NOT NULL DEFAULT 'eyoyo'")
+        connection.execute("ALTER TABLE scanners ADD COLUMN mqtt_json TEXT")
+        connection.execute("""CREATE TABLE mqtt_scan_receipts (
+            scanner_id TEXT NOT NULL REFERENCES scanners(id) ON DELETE CASCADE,
+            message_id TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            ean TEXT NOT NULL,
+            finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0, 1)),
+            PRIMARY KEY(scanner_id, message_id)
+        )""")
+
+    async def async_claim_mqtt_scan(self, scanner_id, message_id, ean, *, finished=False):
+        return await self._async_run(self._claim_mqtt_scan, scanner_id, message_id, ean, finished)
+
+    async def async_finish_mqtt_scan(self, scanner_id, message_id):
+        await self._async_run(self._finish_mqtt_scan, scanner_id, message_id)
+
+    def _finish_mqtt_scan(self, scanner_id, message_id):
+        with self._connect() as connection:
+            connection.execute("UPDATE mqtt_scan_receipts SET finished=1 WHERE scanner_id=? AND message_id=?", (scanner_id, message_id))
+
+    async def async_interrupted_mqtt_scans(self):
+        return await self._async_run(self._interrupted_mqtt_scans)
+
+    def _interrupted_mqtt_scans(self):
+        with self._connect() as connection:
+            return [dict(row) for row in connection.execute("SELECT * FROM mqtt_scan_receipts WHERE finished=0")]
+
+    def _claim_mqtt_scan(self, scanner_id, message_id, ean, finished=False):
+        # Reserve before any inventory side effect. Replays remain suppressed
+        # across reconnects/restarts, including interrupted deliveries.
+        with self._connect() as connection:
+            return connection.execute(
+                "INSERT OR IGNORE INTO mqtt_scan_receipts(scanner_id, message_id, received_at, ean, finished) "
+                "SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM scanners WHERE id=?)",
+                (scanner_id, message_id, self._now(), ean, int(finished), scanner_id),
+            ).rowcount == 1
+
+    @staticmethod
+    def _create_completed_cleanup_schema(connection):
+        connection.execute("ALTER TABLE lists ADD COLUMN auto_delete_completed INTEGER NOT NULL DEFAULT 0 CHECK(auto_delete_completed IN (0,1))")
+        connection.execute("ALTER TABLE lists ADD COLUMN auto_delete_delay_minutes INTEGER NOT NULL DEFAULT 0 CHECK(auto_delete_delay_minutes BETWEEN 0 AND 525600)")
+        connection.execute("ALTER TABLE lists ADD COLUMN auto_delete_confirm INTEGER NOT NULL DEFAULT 0 CHECK(auto_delete_confirm IN (0,1))")
+        connection.execute("ALTER TABLE list_items ADD COLUMN completed_delete_at TEXT")
+        connection.execute("CREATE INDEX list_items_cleanup_due ON list_items(completed_delete_at) WHERE completed_delete_at IS NOT NULL")
+        # Every producer (cards, Alexa, automation) uses the same atomic transition.
+        # Inserts and repeated completed=1 writes intentionally do not schedule old imports.
+        connection.execute("""CREATE TRIGGER completed_cleanup_changed AFTER UPDATE OF completed ON list_items
+          WHEN NEW.completed != OLD.completed BEGIN
+          UPDATE list_items SET completed_delete_at = CASE WHEN NEW.completed=1 AND EXISTS(
+            SELECT 1 FROM lists WHERE id=NEW.list_id AND list_type='shopping' AND provider='local'
+            AND enabled=1 AND auto_delete_completed=1)
+            THEN strftime('%Y-%m-%dT%H:%M:%fZ','now',printf('+%d minutes',
+              (SELECT auto_delete_delay_minutes FROM lists WHERE id=NEW.list_id))) ELSE NULL END
+          WHERE id=NEW.id; END""")
+        connection.execute("""CREATE TRIGGER completed_cleanup_disabled AFTER UPDATE OF auto_delete_completed,enabled ON lists
+          WHEN NEW.auto_delete_completed=0 OR NEW.enabled=0 BEGIN
+          UPDATE list_items SET completed_delete_at=NULL WHERE list_id=NEW.id AND completed_delete_at IS NOT NULL; END""")
+
+    @staticmethod
+    def _validate_completed_cleanup(list_type, provider, enabled, minutes, confirm):
+        if (type(minutes) is not int or not 0 <= minutes <= 525600 or
+                (list_type != "shopping" or provider != "local") and (enabled or confirm or minutes)):
+            raise ValueError(localized_text("cleanup.invalid"))
+
+    async def async_delete_due_completed_items(self):
+        """Commit due deletions and publish mutations before releasing cancellation."""
+        return await self._async_run(self._delete_due_completed_items)
+
+    def _delete_due_completed_items(self):
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute("""SELECT i.* FROM list_items i JOIN lists l ON l.id=i.list_id
+              WHERE i.completed=1 AND i.completed_delete_at IS NOT NULL AND julianday(i.completed_delete_at)<=julianday(?)
+              AND l.list_type='shopping' AND l.provider='local' AND l.enabled=1 AND l.auto_delete_completed=1
+              ORDER BY i.completed_delete_at LIMIT 100""",(self._now(),)).fetchall()
+            records = [self._item_record_from_row(row,self._labels_for(connection,"list_item_labels","item_id",row["id"],row["list_id"])) for row in rows]
+            connection.executemany("DELETE FROM list_items WHERE id=?",[(row["id"],) for row in rows])
+            deadline = connection.execute("""SELECT MIN(i.completed_delete_at) FROM list_items i JOIN lists l ON l.id=i.list_id
+              WHERE i.completed=1 AND julianday(i.completed_delete_at) IS NOT NULL AND l.auto_delete_completed=1
+              AND l.enabled=1 AND l.provider='local' AND l.list_type='shopping'""").fetchone()[0]
+        return {"items": records, "next_deadline": deadline}
 
     def _create_schema(self, connection: sqlite3.Connection) -> None:
         """Create the complete current schema for a first installation."""
@@ -2025,6 +2452,8 @@ CREATE TABLE list_items (
                 category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
                 category TEXT,
                 due_at TEXT,
+                last_checked_at TEXT,
+                monitoring_paused INTEGER NOT NULL DEFAULT 0 CHECK(monitoring_paused IN (0,1)),
                 recurrence_interval INTEGER CHECK (
                     recurrence_interval IS NULL OR recurrence_interval >= 1
                 ),
@@ -2103,6 +2532,7 @@ CREATE TABLE labels (
                 name TEXT NOT NULL COLLATE NOCASE,
                 icon TEXT,
                 color TEXT,
+                hide_in_items INTEGER NOT NULL DEFAULT 0 CHECK(hide_in_items IN (0,1)),
                 scope TEXT NOT NULL DEFAULT 'global'
                     CHECK (scope IN ('global', 'list_type', 'list')),
                 list_type TEXT CHECK (
@@ -2485,6 +2915,29 @@ CREATE UNIQUE INDEX chips_list_name_unique ON chips(list_id, priority_name) WHER
         self._create_list_scripts_schema(connection)
         self._create_alexa_schema(connection)
         self._create_alexa_outbox_schema(connection)
+        self._create_label_filters_schema(connection)
+        self._create_completed_cleanup_schema(connection)
+        self._create_mqtt_scanner_schema(connection)
+        self._create_entity_scanner_schema(connection)
+        watchlist.create_schema(connection)
+        watchlist.create_label_schema(connection)
+        watchlist.create_favorites_schema(connection)
+        watchlist.create_preferences_schema(connection)
+        watchlist.add_watch_timestamps(connection)
+        watchlist.create_continue_schema(connection)
+
+    @staticmethod
+    def _create_label_filters_schema(connection: sqlite3.Connection) -> None:
+        connection.execute("""CREATE TABLE IF NOT EXISTS user_label_filters (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+            name TEXT NOT NULL COLLATE NOCASE,
+            label_ids_json TEXT NOT NULL,
+            include_unlabeled INTEGER NOT NULL CHECK(include_unlabeled IN (0,1)),
+            revision INTEGER NOT NULL DEFAULT 1,
+            UNIQUE(user_id, list_id, name)
+        )""")
 
     @staticmethod
     def _create_alexa_schema(connection: sqlite3.Connection) -> None:
@@ -3338,6 +3791,73 @@ WHERE registry_entry_id IS NOT NULL;
         with self._connect() as connection:
             return self._read_schema_version(connection)
 
+    @staticmethod
+    def _label_filter_record(row):
+        return {"id": row["id"], "name": row["name"],
+                "label_ids": json.loads(row["label_ids_json"]),
+                "include_unlabeled": bool(row["include_unlabeled"]),
+                "revision": row["revision"]}
+
+    def _list_label_filters(self, user_id, list_id):
+        self._get_list(list_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM user_label_filters WHERE user_id=? AND list_id=? "
+                "ORDER BY name COLLATE NOCASE, id", (user_id, list_id)).fetchall()
+        return [self._label_filter_record(row) for row in rows]
+
+    def _save_label_filter(self, user_id, list_id, filter_id, name,
+                           label_ids, include_unlabeled, revision=None):
+        # Keep ownership in every SQL predicate, including requests from admins.
+        if not user_id or self._get_list(list_id).list_type not in ("shopping", "bring", "inventory", "todo"):
+            raise ValueError(localized_text("filters.supported_lists"))
+        name = str(name).strip()
+        if not name or len(name) > 80:
+            raise ValueError(localized_text("filters.name_required"))
+        if not isinstance(label_ids, list) or len(label_ids) > 100 or any(not isinstance(x, str) for x in label_ids):
+            raise ValueError(localized_text("filters.invalid_labels"))
+        label_ids = list(dict.fromkeys(label_ids))
+        available = {label.id for label in self._list_labels(list_id)}
+        if not set(label_ids) <= available:
+            raise ValueError(localized_text("filters.invalid_labels"))
+        if not label_ids and not include_unlabeled:
+            raise ValueError(localized_text("filters.choose_labels"))
+        updating = bool(filter_id)
+        with self._connect() as connection:
+            if updating:
+                row = connection.execute(
+                    "SELECT * FROM user_label_filters WHERE id=? AND user_id=? AND list_id=?",
+                    (filter_id, user_id, list_id)).fetchone()
+                if row is None or row["revision"] != revision:
+                    raise ValueError(localized_text("filters.changed_elsewhere"))
+            else:
+                if connection.execute("SELECT COUNT(*) FROM user_label_filters WHERE user_id=? AND list_id=?",
+                                      (user_id, list_id)).fetchone()[0] >= 50:
+                    raise ValueError(localized_text("filters.limit"))
+                filter_id = str(uuid4())
+            try:
+                if updating:
+                    result = connection.execute("UPDATE user_label_filters SET name=?, label_ids_json=?, "
+                                       "include_unlabeled=?, revision=revision+1 WHERE id=? AND user_id=? AND list_id=? AND revision=?",
+                                       (name, json.dumps(label_ids), int(include_unlabeled), filter_id, user_id, list_id, revision))
+                    if not result.rowcount:
+                        raise ValueError(localized_text("filters.changed_elsewhere"))
+                else:
+                    connection.execute("INSERT INTO user_label_filters "
+                                       "(id,user_id,list_id,name,label_ids_json,include_unlabeled) VALUES(?,?,?,?,?,?)",
+                                       (filter_id, user_id, list_id, name, json.dumps(label_ids), int(include_unlabeled)))
+            except sqlite3.IntegrityError as error:
+                raise ValueError(localized_text("filters.duplicate_name")) from error
+            row = connection.execute("SELECT * FROM user_label_filters WHERE id=?", (filter_id,)).fetchone()
+        return self._label_filter_record(row)
+
+    def _delete_label_filter(self, user_id, list_id, filter_id, revision):
+        with self._connect() as connection:
+            result = connection.execute("DELETE FROM user_label_filters WHERE id=? AND user_id=? "
+                                        "AND list_id=? AND revision=?", (filter_id, user_id, list_id, revision))
+            if not result.rowcount:
+                raise ValueError(localized_text("filters.changed_elsewhere"))
+
     def _list_user_favorites(self, user_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -3534,6 +4054,7 @@ WHERE registry_entry_id IS NOT NULL;
                        use_tandoor, tandoor_skip_small_units,
                        tandoor_include_ingredients, tandoor_excluded_units,
                        tandoor_result_limit, capitalize_first_letter,
+                       auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm,
                        enabled, created_at, updated_at
                 FROM lists
                 ORDER BY name COLLATE NOCASE
@@ -3778,12 +4299,16 @@ WHERE registry_entry_id IS NOT NULL;
         tandoor_excluded_units: str = "",
         tandoor_result_limit: int = 100,
         capitalize_first_letter: bool = False,
+        auto_delete_completed: bool = False,
+        auto_delete_delay_minutes: int = 0,
+        auto_delete_confirm: bool = False,
     ) -> ListRecord:
         self._validate_list_type(list_type)
         self._validate_list_provider(list_type, provider, external_entity_id)
         self._validate_label_conflict_policy(label_conflict_policy)
         if tandoor_result_limit not in {10, 25, 50, 100}:
             raise ValueError(localized_text("backend.tandoor_limit_invalid"))
+        self._validate_completed_cleanup(list_type, provider, auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm)
         now = self._now()
         record = ListRecord(
             id=str(uuid4()),
@@ -3810,6 +4335,9 @@ WHERE registry_entry_id IS NOT NULL;
             created_at=now,
             updated_at=now,
             capitalize_first_letter=capitalize_first_letter,
+            auto_delete_completed=auto_delete_completed,
+            auto_delete_delay_minutes=auto_delete_delay_minutes,
+            auto_delete_confirm=auto_delete_confirm,
         )
         try:
             with self._connect() as connection:
@@ -3854,6 +4382,8 @@ WHERE registry_entry_id IS NOT NULL;
                         record.updated_at,
                     ),
                 )
+                connection.execute("UPDATE lists SET auto_delete_completed=?,auto_delete_delay_minutes=?,auto_delete_confirm=? WHERE id=?",
+                                   (int(auto_delete_completed),auto_delete_delay_minutes,int(auto_delete_confirm),record.id))
         except sqlite3.IntegrityError as error:
             if "lists.name" in str(error) or "lists_name_unique" in str(error):
                 raise DuplicateListNameError(name) from error
@@ -3885,6 +4415,9 @@ WHERE registry_entry_id IS NOT NULL;
         tandoor_excluded_units: str | None = None,
         tandoor_result_limit: int | None = None,
         capitalize_first_letter: bool | None = None,
+        auto_delete_completed: bool | None = None,
+        auto_delete_delay_minutes: int | None = None,
+        auto_delete_confirm: bool | None = None,
     ) -> ListRecord:
         with self._connect() as connection:
             existing = connection.execute(
@@ -3893,6 +4426,10 @@ WHERE registry_entry_id IS NOT NULL;
             if existing is None:
                 raise ListNotFoundError(list_id)
 
+            cleanup = (existing["auto_delete_completed"] if auto_delete_completed is None else int(auto_delete_completed),
+                       existing["auto_delete_delay_minutes"] if auto_delete_delay_minutes is None else auto_delete_delay_minutes,
+                       existing["auto_delete_confirm"] if auto_delete_confirm is None else int(auto_delete_confirm))
+            self._validate_completed_cleanup(existing["list_type"], existing["provider"], *cleanup)
             next_name = name if name is not None else existing["name"]
             next_capitalize = (int(capitalize_first_letter) if capitalize_first_letter is not None
                                else existing["capitalize_first_letter"])
@@ -4053,6 +4590,7 @@ WHERE registry_entry_id IS NOT NULL;
                     raise ValueError(localized_text("backend.bring_already_linked")) from error
                 raise
 
+            connection.execute("UPDATE lists SET auto_delete_completed=?,auto_delete_delay_minutes=?,auto_delete_confirm=? WHERE id=?", (*cleanup,list_id))
             row = connection.execute(
                 "SELECT * FROM lists WHERE id = ?", (list_id,)
             ).fetchone()
@@ -4083,7 +4621,8 @@ WHERE registry_entry_id IS NOT NULL;
                 """
                 SELECT id, list_id, product_id, external_uid, name, description, quantity, category_id, category,
                        due_at, recurrence_interval, recurrence_unit, completed, position,
-                       inventory_source_type, inventory_source_id, created_at, updated_at, offer_only
+                       inventory_source_type, inventory_source_id, created_at, updated_at, offer_only, completed_delete_at,
+                       last_checked_at, monitoring_paused
                 FROM list_items
                 WHERE list_id = ?
                 ORDER BY completed, position, created_at
@@ -4655,17 +5194,24 @@ WHERE registry_entry_id IS NOT NULL;
         offer_only: bool | object = False,
         remember_product_category: bool = False,
         remember_product_labels: bool = False,
+        monitoring_paused: bool = False,
+        *,
+        connection: sqlite3.Connection | None = None,
+        item_id: str | None = None,
     ) -> ListItemRecord:
         now = self._now()
         recurrence_interval, recurrence_unit = self._validate_recurrence(
             recurrence_interval, recurrence_unit
         )
-        with self._connect() as connection:
-            if remember_product_category or remember_product_labels:
+        owns_connection = connection is None
+        with (self._connect() if owns_connection else nullcontext(connection)) as connection:
+            if owns_connection and (remember_product_category or remember_product_labels):
                 connection.execute("BEGIN IMMEDIATE")
             self._require_list(connection, list_id)
             name = self._format_list_item_name(connection, list_id, name, product_id, external_uid)
             kind = connection.execute("SELECT list_type FROM lists WHERE id = ?", (list_id,)).fetchone()[0]
+            if monitoring_paused and kind != "todo":
+                raise ValueError(localized_text("backend.todo_monitoring_only"))
             if offer_only and kind != "shopping":
                 raise ValueError(localized_text("backend.offers_shopping_only"))
             if remember_product_category:
@@ -4695,7 +5241,7 @@ WHERE registry_entry_id IS NOT NULL;
                 (list_id,),
             ).fetchone()
             record = ListItemRecord(
-                id=str(uuid4()),
+                id=item_id or str(uuid4()),
                 list_id=list_id,
                 product_id=product_id,
                 external_uid=external_uid,
@@ -4708,6 +5254,7 @@ WHERE registry_entry_id IS NOT NULL;
                 recurrence_interval=recurrence_interval,
                 recurrence_unit=recurrence_unit,
                 completed=False,
+                monitoring_paused=monitoring_paused,
                 position=int(row["next_position"]),
                 created_at=now,
                 updated_at=now,
@@ -4739,7 +5286,7 @@ WHERE registry_entry_id IS NOT NULL;
                     record.updated_at,
                 ),
             )
-            connection.execute("UPDATE list_items SET offer_only = ? WHERE id = ?", (int(bool(offer_only)), record.id))
+            connection.execute("UPDATE list_items SET offer_only = ?, monitoring_paused = ? WHERE id = ?", (int(bool(offer_only)), int(monitoring_paused), record.id))
             self._replace_labels(
                 connection, "list_item_labels", "item_id", record.id, label_ids
             )
@@ -4749,6 +5296,7 @@ WHERE registry_entry_id IS NOT NULL;
         return self._item_record_from_row(
             {
                 "offer_only": bool(offer_only),
+                "monitoring_paused": monitoring_paused,
                 "id": record.id,
                 "list_id": record.list_id,
                 "product_id": record.product_id,
@@ -4789,20 +5337,29 @@ WHERE registry_entry_id IS NOT NULL;
         offer_only: bool | object = _UNSET,
         remember_product_category: bool = False,
         remember_product_labels: bool = False,
+        monitoring_paused: bool | object = _UNSET,
+        mark_checked: bool = False,
+        *,
+        connection: sqlite3.Connection | None = None,
     ) -> ListItemRecord:
         recurrence_interval, recurrence_unit = self._validate_recurrence(
             recurrence_interval, recurrence_unit
         )
-        with self._connect() as connection:
-            if remember_product_category or remember_product_labels:
+        owns_connection = connection is None
+        with (self._connect() if owns_connection else nullcontext(connection)) as connection:
+            if owns_connection and (remember_product_category or remember_product_labels):
                 connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
-                "SELECT list_id, product_id, external_uid FROM list_items WHERE id = ?", (item_id,)
+                "SELECT * FROM list_items WHERE id = ?", (item_id,)
             ).fetchone()
             if existing is None:
                 raise ListItemNotFoundError(item_id)
+            kind = connection.execute("SELECT list_type FROM lists WHERE id = ?", (existing["list_id"],)).fetchone()[0]
+            if (monitoring_paused is not _UNSET or mark_checked) and kind != "todo":
+                raise ValueError(localized_text("backend.todo_monitoring_only"))
+            paused = bool(existing["monitoring_paused"]) if monitoring_paused is _UNSET else monitoring_paused
+            checked_at = self._now() if kind == "todo" and (mark_checked or completed and not existing["completed"]) else existing["last_checked_at"]
             if offer_only is not _UNSET:
-                kind = connection.execute("SELECT list_type FROM lists WHERE id = ?", (existing["list_id"],)).fetchone()[0]
                 if offer_only and kind != "shopping":
                     raise ValueError(localized_text("backend.offers_shopping_only"))
                 connection.execute("UPDATE list_items SET offer_only = ? WHERE id = ?", (int(bool(offer_only)), item_id))
@@ -4827,7 +5384,7 @@ WHERE registry_entry_id IS NOT NULL;
                 """
                 UPDATE list_items
                 SET product_id = ?, external_uid = ?, name = ?, description = ?, quantity = ?, category_id = ?, category = ?,
-                    due_at = ?, recurrence_interval = ?, recurrence_unit = ?, completed = ?, updated_at = ?
+                    due_at = ?, recurrence_interval = ?, recurrence_unit = ?, completed = ?, updated_at = ?, last_checked_at = ?, monitoring_paused = ?
                 WHERE id = ?
                 """,
                 (
@@ -4843,6 +5400,8 @@ WHERE registry_entry_id IS NOT NULL;
                     recurrence_unit,
                     int(completed),
                     self._now(),
+                    checked_at,
+                    int(paused),
                     item_id,
                 ),
             )
@@ -4864,14 +5423,30 @@ WHERE registry_entry_id IS NOT NULL;
     ) -> ListItemRecord:
         with self._connect() as connection:
             cursor = connection.execute(
-                "UPDATE list_items SET completed = ?, updated_at = ? WHERE id = ?",
-                (int(completed), self._now(), item_id),
+                """UPDATE list_items SET
+                last_checked_at = CASE WHEN ? = 1 AND completed = 0 AND
+                    list_id IN (SELECT id FROM lists WHERE list_type = 'todo') THEN ? ELSE last_checked_at END,
+                completed = ?, updated_at = ? WHERE id = ?""",
+                (int(completed), self._now(), int(completed), self._now(), item_id),
             )
             if cursor.rowcount != 1:
                 raise ListItemNotFoundError(item_id)
             row = connection.execute(
                 "SELECT * FROM list_items WHERE id = ?", (item_id,)
             ).fetchone()
+            labels = self._labels_for(connection, "list_item_labels", "item_id", item_id, row["list_id"])
+        return self._item_record_from_row(row, labels)
+
+    def _check_item(self, item_id: str) -> ListItemRecord:
+        with self._connect() as connection:
+            item = connection.execute("SELECT list_id FROM list_items WHERE id = ?", (item_id,)).fetchone()
+            if item is None:
+                raise ListItemNotFoundError(item_id)
+            if connection.execute("SELECT list_type FROM lists WHERE id = ?", (item["list_id"],)).fetchone()[0] != "todo":
+                raise ValueError(localized_text("backend.todo_monitoring_only"))
+            now = self._now()
+            connection.execute("UPDATE list_items SET last_checked_at = ?, updated_at = ? WHERE id = ?", (now, now, item_id))
+            row = connection.execute("SELECT * FROM list_items WHERE id = ?", (item_id,)).fetchone()
             labels = self._labels_for(connection, "list_item_labels", "item_id", item_id, row["list_id"])
         return self._item_record_from_row(row, labels)
 
@@ -5620,6 +6195,7 @@ WHERE registry_entry_id IS NOT NULL;
         source: str,
         label_ids: list[str],
         category_ids: list[str] | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> ProductRecord:
         now = self._now()
         record = ProductRecord(
@@ -5637,7 +6213,7 @@ WHERE registry_entry_id IS NOT NULL;
             labels=(),
         )
         try:
-            with self._connect() as connection:
+            with (self._connect() if connection is None else nullcontext(connection)) as connection:
                 connection.execute(
                     """
                     INSERT INTO products(
@@ -5693,9 +6269,33 @@ WHERE registry_entry_id IS NOT NULL;
         label_ids: list[str],
         category_ids: list[str] | None,
         list_id: str | None = None,
+        rename_matching_chips: bool | None = False,
+        chip_rename_from: str | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> ProductRecord:
+        owns_connection = connection is None
         try:
-            with self._connect() as connection:
+            with (self._connect() if owns_connection else nullcontext(connection)) as connection:
+                # Hold the write transaction across the comparison and both updates.
+                if owns_connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                previous = connection.execute("SELECT name FROM products WHERE id=?", (product_id,)).fetchone()
+                if previous is None:
+                    raise ProductNotFoundError(product_id)
+                old_name = previous["name"]
+                matching = connection.execute(
+                    "SELECT COUNT(*) FROM chips WHERE product_id=? AND name=? COLLATE BINARY",
+                    (product_id, old_name),
+                ).fetchone()[0] if old_name != name else 0
+                if matching and (rename_matching_chips is None or
+                                 chip_rename_from is not None and chip_rename_from != old_name):
+                    raise ProductChipRenameRequired(old_name, name, matching)
+                if matching and rename_matching_chips:
+                    connection.execute(
+                        "UPDATE chips SET name=?,priority_name=?,updated_at=? "
+                        "WHERE product_id=? AND name=? COLLATE BINARY",
+                        (name, self._normalize_priority_name(name), self._now(), product_id, old_name),
+                    )
                 cursor = connection.execute(
                     """
                     UPDATE products
@@ -5742,6 +6342,8 @@ WHERE registry_entry_id IS NOT NULL;
         except sqlite3.IntegrityError as error:
             if "products.ean" in str(error) or "products_ean_unique" in str(error):
                 raise DuplicateEANError(ean) from error
+            if "chips" in str(error):
+                raise ValueError(localized_text("products.chip_rename_conflict")) from error
             raise
         return self._product_record_from_row(row, labels, category_assignments)
 
@@ -5977,52 +6579,58 @@ WHERE registry_entry_id IS NOT NULL;
     def _replace_category_rules(
         self, category_id: str, patterns: list[str]
     ) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            return self._replace_category_rules_in_connection(connection, category_id, patterns)
+
+    def _replace_category_rules_in_connection(
+        self, connection: sqlite3.Connection, category_id: str, patterns: list[str]
+    ) -> list[dict[str, Any]]:
+        # Category creation and dynamic adoption must roll back with invalid rules.
         normalized = self._normalize_category_rules(patterns)
         now = self._now()
-        with self._connect() as connection:
-            category = connection.execute(
-                "SELECT * FROM categories WHERE id = ?", (category_id,)
-            ).fetchone()
-            if category is None:
-                raise CategoryNotFoundError(category_id)
-            self._ensure_category_rules_unique_in_scope(
-                connection,
-                category_id,
-                normalized,
-                category["scope"],
-                category["list_type"],
-                category["list_id"],
-            )
-            existing = {
-                row["pattern"].casefold(): row
-                for row in connection.execute(
-                    "SELECT * FROM category_rules WHERE category_id = ?",
-                    (category_id,),
-                ).fetchall()
-            }
-            connection.execute(
-                "DELETE FROM category_rules WHERE category_id = ?", (category_id,)
-            )
-            for position, pattern in enumerate(normalized):
-                previous = existing.get(pattern.casefold())
-                connection.execute(
-                    """INSERT INTO category_rules(
-                        id, category_id, pattern, position, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)""",
-                    (
-                        previous["id"] if previous else str(uuid4()),
-                        category_id,
-                        pattern,
-                        position,
-                        previous["created_at"] if previous else now,
-                        now,
-                    ),
-                )
-            rows = connection.execute(
-                "SELECT id, category_id, pattern, position, created_at, updated_at "
-                "FROM category_rules WHERE category_id = ? ORDER BY position",
+        category = connection.execute(
+            "SELECT * FROM categories WHERE id = ?", (category_id,)
+        ).fetchone()
+        if category is None:
+            raise CategoryNotFoundError(category_id)
+        self._ensure_category_rules_unique_in_scope(
+            connection,
+            category_id,
+            normalized,
+            category["scope"],
+            category["list_type"],
+            category["list_id"],
+        )
+        existing = {
+            row["pattern"].casefold(): row
+            for row in connection.execute(
+                "SELECT * FROM category_rules WHERE category_id = ?",
                 (category_id,),
             ).fetchall()
+        }
+        connection.execute(
+            "DELETE FROM category_rules WHERE category_id = ?", (category_id,)
+        )
+        for position, pattern in enumerate(normalized):
+            previous = existing.get(pattern.casefold())
+            connection.execute(
+                """INSERT INTO category_rules(
+                    id, category_id, pattern, position, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    previous["id"] if previous else str(uuid4()),
+                    category_id,
+                    pattern,
+                    position,
+                    previous["created_at"] if previous else now,
+                    now,
+                ),
+            )
+        rows = connection.execute(
+            "SELECT id, category_id, pattern, position, created_at, updated_at "
+            "FROM category_rules WHERE category_id = ? ORDER BY position",
+            (category_id,),
+        ).fetchall()
         return [dict(row) for row in rows]
 
     def _create_category(
@@ -6034,10 +6642,15 @@ WHERE registry_entry_id IS NOT NULL;
         icon: str | None,
         color: str | None,
         position: int | None,
+        source_category: str | None = None,
+        source_list_id: str | None = None,
+        rules: list[str] | None = None,
     ) -> CategoryRecord:
         scope, list_type, list_id = self._validate_category_scope(
             scope, list_type, list_id
         )
+        if (source_category is None) != (source_list_id is None):
+            raise ValueError("invalid_dynamic_category_source")
         now = self._now()
         with self._connect() as connection:
             if list_id is not None:
@@ -6095,6 +6708,20 @@ WHERE registry_entry_id IS NOT NULL;
                     list_id,
                     resolved_position,
                 )
+                if rules is not None:
+                    self._replace_category_rules_in_connection(connection, record.id, rules)
+                if source_category is not None:
+                    self._require_list(connection, source_list_id)
+                    self._resolve_item_category(connection, source_list_id, record.id, None)
+                    # Only explicit dynamic assignments in the originating list
+                    # are adopted. Product defaults and other lists stay intact.
+                    for table in ("list_items", "inventory_entries", "inventory_groups", "external_item_metadata"):
+                        connection.execute(
+                            f"UPDATE {table} SET category_id = ?, category = ?, updated_at = ? "
+                            "WHERE list_id = ? AND category_id IS NULL "
+                            "AND lower(trim(category)) = lower(?)",
+                            (record.id, record.name, now, source_list_id, source_category.strip()),
+                        )
             except sqlite3.IntegrityError as error:
                 if "categories" in str(error):
                     raise DuplicateCategoryError(name) from error
@@ -6835,7 +7462,7 @@ WHERE registry_entry_id IS NOT NULL;
 
     def _create_label(
         self, name: str, icon: str | None, color: str | None,
-        scope: str, list_type: str | None, list_id: str | None,
+        scope: str, list_type: str | None, list_id: str | None, hide_in_items: bool = False,
     ) -> LabelRecord:
         scope, list_type, list_id = self._validate_label_scope(
             scope, list_type, list_id
@@ -6846,6 +7473,7 @@ WHERE registry_entry_id IS NOT NULL;
             name=name,
             icon=icon,
             color=color,
+            hide_in_items=hide_in_items,
             scope=scope,
             list_type=list_type,
             list_id=list_id,
@@ -6860,8 +7488,8 @@ WHERE registry_entry_id IS NOT NULL;
                     """
                     INSERT INTO labels(
                         id, name, icon, color, scope, list_type, list_id,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        created_at, updated_at, hide_in_items
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.id,
@@ -6873,6 +7501,7 @@ WHERE registry_entry_id IS NOT NULL;
                         record.list_id,
                         record.created_at,
                         record.updated_at,
+                        int(record.hide_in_items),
                     ),
                 )
         except sqlite3.IntegrityError as error:
@@ -6883,7 +7512,7 @@ WHERE registry_entry_id IS NOT NULL;
 
     def _update_label(
         self, label_id: str, name: str, icon: str | None, color: str | None,
-        scope: str, list_type: str | None, list_id: str | None,
+        scope: str, list_type: str | None, list_id: str | None, hide_in_items: bool = False,
     ) -> LabelRecord:
         scope, list_type, list_id = self._validate_label_scope(
             scope, list_type, list_id
@@ -6896,10 +7525,10 @@ WHERE registry_entry_id IS NOT NULL;
                     """
                     UPDATE labels
                     SET name = ?, icon = ?, color = ?, scope = ?, list_type = ?,
-                        list_id = ?, updated_at = ?
+                        list_id = ?, updated_at = ?, hide_in_items = ?
                     WHERE id = ?
                     """,
-                    (name, icon, color, scope, list_type, list_id, self._now(), label_id),
+                    (name, icon, color, scope, list_type, list_id, self._now(), int(hide_in_items), label_id),
                 )
                 if cursor.rowcount != 1:
                     raise LabelNotFoundError(label_id)
@@ -7460,6 +8089,7 @@ WHERE registry_entry_id IS NOT NULL;
                        use_tandoor, tandoor_skip_small_units,
                        tandoor_include_ingredients, tandoor_excluded_units,
                        tandoor_result_limit, capitalize_first_letter,
+                       auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm,
                        enabled,
                        created_at, updated_at
                 FROM lists
@@ -8419,24 +9049,44 @@ WHERE registry_entry_id IS NOT NULL;
             return
         if list_id is None or action not in SCANNER_ACTIONS:
             raise ValueError(localized_text("backend.fixed_scanner_route_required"))
-        self._require_inventory_list(connection, list_id)
+        self._require_scanner_list(connection, list_id, action)
+
+    @staticmethod
+    def _require_scanner_list(connection, list_id, action):
+        row = connection.execute("SELECT * FROM lists WHERE id=?", (list_id,)).fetchone()
+        if row is None:
+            raise ListNotFoundError(list_id)
+        if not row["enabled"] or row["provider"] != "local" or row["list_type"] not in {"inventory", "shopping"}:
+            raise ValueError(localized_text("scan.target_required"))
+        if row["list_type"] == "shopping" and action != "add":
+            raise ValueError(localized_text("scan.shopping_add_only"))
+        return row
 
     def _create_scanner(
         self, name: str, address: str, enabled: bool, routing: str,
-        list_id: str | None, action: str | None,
+        list_id: str | None, action: str | None, source_type: str = "eyoyo",
+        mqtt: dict | None = None, entity: dict | None = None,
     ) -> ScannerRecord:
         now = self._now()
         try:
             with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
                 self._validate_scanner_route(connection, routing, list_id, action)
                 scanner_id = str(uuid4())
+                mqtt = self._validate_scanner_source(connection, scanner_id, source_type, mqtt)
+                entity = validate_entity_config(entity, source_type) if source_type in {"entity", "usb_mqtt"} else None
+                if entity:
+                    address = "entity:" + (entity.get("registry_entry_id") or entity["entity_id"])
+                elif source_type == "mqtt":
+                    address = "mqtt:" + scanner_id
                 connection.execute(
                     """INSERT INTO scanners(
                         id, name, address, enabled, routing, list_id, action,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        created_at, updated_at, source_type, mqtt_json, entity_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (scanner_id, name, address, int(enabled), routing, list_id,
-                     action, now, now),
+                     action, now, now, source_type, json.dumps(mqtt) if mqtt else None,
+                     json.dumps(entity) if entity else None),
                 )
                 row = connection.execute(
                     "SELECT * FROM scanners WHERE id = ?", (scanner_id,)
@@ -8449,17 +9099,26 @@ WHERE registry_entry_id IS NOT NULL;
 
     def _update_scanner(
         self, scanner_id: str, name: str, address: str, enabled: bool,
-        routing: str, list_id: str | None, action: str | None,
+        routing: str, list_id: str | None, action: str | None, source_type: str = "eyoyo",
+        mqtt: dict | None = None, entity: dict | None = None,
     ) -> ScannerRecord:
         try:
             with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
                 self._validate_scanner_route(connection, routing, list_id, action)
+                mqtt = self._validate_scanner_source(connection, scanner_id, source_type, mqtt)
+                entity = validate_entity_config(entity, source_type) if source_type in {"entity", "usb_mqtt"} else None
+                if entity:
+                    address = "entity:" + (entity.get("registry_entry_id") or entity["entity_id"])
+                elif source_type == "mqtt":
+                    address = "mqtt:" + scanner_id
                 cursor = connection.execute(
                     """UPDATE scanners
                     SET name = ?, address = ?, enabled = ?, routing = ?,
-                        list_id = ?, action = ?, updated_at = ? WHERE id = ?""",
+                        list_id = ?, action = ?, updated_at = ?, source_type = ?, mqtt_json = ?, entity_json = ? WHERE id = ?""",
                     (name, address, int(enabled), routing, list_id, action,
-                     self._now(), scanner_id),
+                     self._now(), source_type, json.dumps(mqtt) if mqtt else None,
+                     json.dumps(entity) if entity else None, scanner_id),
                 )
                 if cursor.rowcount != 1:
                     raise ScannerNotFoundError(scanner_id)
@@ -8472,6 +9131,19 @@ WHERE registry_entry_id IS NOT NULL;
             raise
         return self._scanner_record_from_row(row)
 
+    @staticmethod
+    def _validate_scanner_source(connection, scanner_id, source_type, config):
+        if source_type not in {"eyoyo", "mqtt", "entity", "usb_mqtt"}:
+            raise ValueError(localized_text("mqtt.source_invalid"))
+        if source_type != "mqtt":
+            return None
+        config = validate_config(config)
+        peers = [json.loads(row[0]) for row in connection.execute(
+            "SELECT mqtt_json FROM scanners WHERE source_type='mqtt' AND id != ?", (scanner_id,)
+        )]
+        validate_shared_topic(config, peers)
+        return config
+
     def _delete_scanner(self, scanner_id: str) -> None:
         with self._connect() as connection:
             cursor = connection.execute("DELETE FROM scanners WHERE id = ?", (scanner_id,))
@@ -8480,6 +9152,11 @@ WHERE registry_entry_id IS NOT NULL;
 
     def _get_scanner_target(self) -> ScannerTargetRecord | None:
         with self._connect() as connection:
+            product_target = connection.execute(
+                "SELECT value FROM schema_metadata WHERE key='scanner_product_target'"
+            ).fetchone()
+            if product_target:
+                return ScannerTargetRecord(None, "product", product_target["value"])
             row = connection.execute(
                 "SELECT list_id, action, updated_at FROM scanner_target WHERE singleton = 1"
             ).fetchone()
@@ -8490,7 +9167,8 @@ WHERE registry_entry_id IS NOT NULL;
             raise ValueError(localized_text("backend.scanner_action_unsupported", action=action))
         now = self._now()
         with self._connect() as connection:
-            self._require_inventory_list(connection, list_id)
+            self._require_scanner_list(connection, list_id, action)
+            connection.execute("DELETE FROM schema_metadata WHERE key='scanner_product_target'")
             connection.execute(
                 """INSERT INTO scanner_target(singleton, list_id, action, updated_at)
                 VALUES (1, ?, ?, ?)
@@ -8504,9 +9182,38 @@ WHERE registry_entry_id IS NOT NULL;
             ).fetchone()
         return self._scanner_target_from_row(row)
 
+    def _set_product_scanner_target(self) -> ScannerTargetRecord:
+        now = self._now()
+        with self._connect() as connection:
+            connection.execute("DELETE FROM scanner_target WHERE singleton = 1")
+            # The active backend destination has no list FK. Keep its marker in
+            # the existing metadata store rather than inventing a hidden list.
+            connection.execute(
+                "INSERT INTO schema_metadata(key,value) VALUES('scanner_product_target',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now,)
+            )
+        return ScannerTargetRecord(None, "product", now)
+
     def _clear_scanner_target(self) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM scanner_target WHERE singleton = 1")
+            connection.execute("DELETE FROM schema_metadata WHERE key='scanner_product_target'")
+
+    def _resolve_product_scan(self, scan_id, product_id, details):
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            scan = connection.execute("SELECT * FROM scan_history WHERE id=?", (scan_id,)).fetchone()
+            if scan is None or scan["action"] != "product" or scan["status"] not in {"queued", "offered", "needs_input"}:
+                raise ValueError(localized_text("backend.scan_already_handled"))
+            if product_id:
+                product = self._update_product(product_id, **details, connection=connection)
+            else:
+                product = self._create_product(**details, connection=connection)
+            connection.execute(
+                "UPDATE scan_history SET product_id=?,product_name=?,status='resolved',message=NULL WHERE id=?",
+                (product.id, product.name, scan_id),
+            )
+        return product
 
     def _add_scan_history(
         self, scanner_id: str | None, scanner_name: str | None,
@@ -8514,10 +9221,11 @@ WHERE registry_entry_id IS NOT NULL;
         action: str | None, list_id: str | None, product_id: str | None,
         product_name: str | None, inventory_entry_id: str | None,
         quantity: int, stock_before: int | None, stock_after: int | None,
-        status: str, message: str | None,
+        status: str, message: str | None, history_id: str | None = None,
+        connection=None,
     ) -> ScanHistoryRecord:
         record = ScanHistoryRecord(
-            id=str(uuid4()), scanned_at=self._now(), scanner_id=scanner_id,
+            id=history_id or str(uuid4()), scanned_at=self._now(), scanner_id=scanner_id,
             scanner_name=scanner_name, scanner_address=scanner_address,
             source=source, ean=ean, action=action, list_id=list_id,
             product_id=product_id, product_name=product_name,
@@ -8525,7 +9233,7 @@ WHERE registry_entry_id IS NOT NULL;
             stock_before=stock_before, stock_after=stock_after,
             status=status, message=message,
         )
-        with self._connect() as connection:
+        with (self._connect() if connection is None else nullcontext(connection)) as connection:
             connection.execute(
                 """INSERT INTO scan_history(
                     id, scanned_at, scanner_id, scanner_name, scanner_address,
@@ -9406,6 +10114,9 @@ WHERE registry_entry_id IS NOT NULL;
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             capitalize_first_letter=bool(row["capitalize_first_letter"]),
+            auto_delete_completed=bool(row["auto_delete_completed"]),
+            auto_delete_delay_minutes=int(row["auto_delete_delay_minutes"]),
+            auto_delete_confirm=bool(row["auto_delete_confirm"]),
         )
 
     @staticmethod
@@ -9415,6 +10126,9 @@ WHERE registry_entry_id IS NOT NULL;
             enabled=bool(row["enabled"]), routing=row["routing"],
             list_id=row["list_id"], action=row["action"],
             created_at=row["created_at"], updated_at=row["updated_at"],
+            source_type=row["source_type"],
+            mqtt=json.loads(row["mqtt_json"]) if row["mqtt_json"] else None,
+            entity=json.loads(row["entity_json"]) if row["entity_json"] else None,
         )
 
     @staticmethod
@@ -9559,6 +10273,9 @@ WHERE registry_entry_id IS NOT NULL;
                 row["inventory_source_id"] if "inventory_source_id" in keys else None
             ),
             offer_only=bool(row["offer_only"]) if "offer_only" in keys else False,
+            completed_delete_at=row["completed_delete_at"] if "completed_delete_at" in keys else None,
+            last_checked_at=row["last_checked_at"] if "last_checked_at" in keys else None,
+            monitoring_paused=bool(row["monitoring_paused"]) if "monitoring_paused" in keys else False,
             labels=labels,
         )
 
@@ -9591,6 +10308,7 @@ WHERE registry_entry_id IS NOT NULL;
             name=row["name"],
             icon=row["icon"],
             color=row["color"],
+            hide_in_items=bool(row["hide_in_items"]),
             scope=row["scope"],
             list_type=row["list_type"],
             list_id=row["list_id"],

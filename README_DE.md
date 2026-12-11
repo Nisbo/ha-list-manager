@@ -20,6 +20,21 @@ vollständige Wiki gibt es auf Deutsch und Englisch.
 
 ![Kompakte Dashboard-Karten für Inventar, Einkaufsliste und Aufgaben](docs/images/de/overview-desktop.jpg)
 
+## Unterstützte Scanner
+
+Unter **HA List Manager → Scanner** stehen Eyoyo, ein konfigurierbares MQTT-Topic,
+eine **Home-Assistant-Entität** und **USB 2 MQTT Scanner** zur Wahl. Entitätsscanner
+lesen den Barcode aus dem Zustand oder einem benannten Attribut, optional mit
+einem Scan-ID-Attribut. Eine neue ID erlaubt den erneuten Scan desselben Barcodes;
+wiederholte IDs werden auch nach einem HA-Neustart ignoriert. Vorhandene Werte
+beim Aktivieren oder Starten fügen keine Artikel hinzu.
+
+[USB 2 MQTT Scanner](https://github.com/Nisbo/usb-scanner-mqtt) verbindet USB-
+Tastaturscanner mit MQTT und Home Assistant Discovery. Wähle dessen automatisch
+erkannte **Last-scan**-Entität; Topic und JSON-Zuordnung sind nicht nötig. Richte
+einen physischen Scanner nur über eine Quelle ein. Die Verarbeitung läuft zentral
+ohne geöffnete Karte; die vorhandenen Listen- und Aktionszuordnungen gelten weiter.
+
 ## Drei Listenarten
 
 ### Einkaufslisten
@@ -50,6 +65,34 @@ vollständige Wiki gibt es auf Deutsch und Englisch.
 **Mobile Kartenansichten im Dashboard**
 
 ![Inventar und Einkaufsliste in der mobilen Kartenansicht](docs/images/de/overview-tablet.jpg)
+
+
+### QR-Aktionen für vorhandene Aufgaben
+
+Öffne in einer bestehenden To-do-Aufgabe **Aktion wählen → QR-Code erstellen …**.
+Wähle „Neue Fälligkeit ab jetzt“, „Neue Fälligkeit ab bisherigem Termin“,
+„Als erledigt markieren“ oder „Nur Zuletzt geprüft auf jetzt setzen“.
+Der Code lässt sich als Bild kopieren, als PNG herunterladen oder mit Aufgabenname
+und Aktion drucken. Er bleibt nach einer Umbenennung gültig.
+
+**Aufgaben-QR scannen** in der Buttonleiste öffnet die Kamera. Vor der Ausführung
+erscheint eine Bestätigung; der Karteneditor bietet optional einen Direktmodus.
+Registrierte Scanner führen die Aktion zentral und unabhängig vom Scannerziel aus.
+Pausierte Überwachung bleibt pausiert. Doppellesungen werden drei Sekunden lang
+geräteübergreifend unterdrückt; wiederholte Anfragen bleiben auch nach einem
+HA-Neustart ohne weitere Wirkung. Ein späterer neuer Scan ist wieder möglich.
+
+### Eigene Produktdatenquelle
+
+Unter **Backend → Einstellungen → Produktdatenquelle** stehen Open Food Facts
+(Standard) und ein eigener **mit Open Food Facts v3 kompatibler** Server zur Auswahl, zum Beispiel
+[OFF Proxy Server](https://github.com/Nisbo/off-proxy-server). Trage die
+Basisadresse und optional einen API-Schlüssel ein. Ein leerer Schlüssel sendet
+keinen Anmeldungsheader. Lokale Produkte werden zuerst geprüft; Karten und
+Scanner nutzen dieselbe Quelle. Die beiden optionalen Rückfälle auf Open Food Facts bei
+fehlenden Produkten und Serverfehlern sind standardmäßig ausgeschaltet. Der
+Verbindungstest verwendet nur die ausgewählte Quelle und speichert keine
+Produkte. Ursprüngliche Bildadressen bleiben erhalten.
 
 ## Einkaufen mit Alexa
 
@@ -82,6 +125,64 @@ aktivieren. Die Zutaten werden der Einkaufsliste hinzugefügt; es wird dabei
 kein Inventarbestand gebucht.
 
 [Anleitung zu Gerichten und Rezepten](https://github.com/Nisbo/ha-list-manager/wiki/Chips-Dishes-and-Recipes-DE)
+
+## Dein Tandoor-Kochbuch als Dashboard-Karte
+
+![Tandoor-Übersicht mit Kochbüchern und Rezepten](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tandoor-overview.png)
+
+Wähle **Tandoor** in der Kartenauswahl des Dashboards.
+Durchstöbere Kochbücher, suche Rezepte, passe Portionen an und lies Zutaten und
+Zubereitung auf großen Bildschirmen nebeneinander. Koch-Häkchen bleiben lokal
+in deinem Browser. Wähle eine Einkaufsliste mit aktiviertem Tandoor, um vor der
+Übernahme die vorhandene Zutaten-, Mengen- und Kategorieauswahl zu öffnen.
+
+Für eine einzelne, seitenfüllende Karte eignet sich eine HA-Ansicht vom Typ
+**Panel**; die Karte passt sich automatisch an. Zusätzlich gibt es einen
+Vollbild-Button. **Lesestand in diesem Browser merken** erhält Kochbuch, Suche,
+Seite, geöffnetes Rezept, Portionen und Häkchen beim Neuladen. Die Karte stellt
+auch die Scrollposition in der Übersicht und im geöffneten Rezept wieder her.
+Mehrere Karten auf derselben Seite können mit unterschiedlichen **Karten-IDs**
+ihren eigenen Lesestand behalten. Ein Klick auf die Kochmütze vergrößert die Karte im Dashboard, ein Klick auf
+den Titel klappt sie ein. Beides ist standardmäßig aktiviert und separat
+abschaltbar. Der Klappzustand bleibt unabhängig vom optionalen Lesestand erhalten.
+Unter der Suchmaske lassen sich Zutaten und Rezepttexte zusätzlich zu den
+Rezeptnamen durchsuchen. Diese Auswahl wird zusammen mit der Suche gemerkt.
+
+Die Karte nutzt die vorhandene Tandoor-
+Verbindung und erlaubt das Stöbern auch ohne Einkaufsliste. Private API-Zugangsdaten
+bleiben im Backend.
+
+[Anleitung zur Tandoor-Kochbuchkarte](https://github.com/Nisbo/ha-list-manager/wiki/Chips-Dishes-and-Recipes-DE#tandoor-kochbuchkarte)
+
+## Watchlist
+
+![Watchlist mit Weiterschauen, neuen Folgen und Serienübersicht](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/watchlist-dashboard.png)
+
+Füge **HA List Manager · Watchlist** über die Kartenauswahl im Dashboard hinzu. Hinterlege unter **HA List Manager → Watchlist → Einstellungen** deinen [TMDB-Zugriffstoken mit Leserechten](https://www.themoviedb.org/settings/api), um die Online-Suche freizuschalten.
+
+Füge Filme, Filmreihen und Serien direkt in der Karte hinzu. Markiere Filme, Staffeln oder einzelne Folgen als gesehen und filtere nach Genres oder Labels. Unter **Labels → Watchlist** legst du eigene Labels an oder schaltest die globalen Labels gemeinsam ein. Den Gesehen-Status kannst du gemeinsam oder einzeln führen. **Weiterschauen** öffnet die Episodenliste bei der nächsten Folge anhand deiner Gesehen-Markierungen. **Neue Folgen** zeigt anstehende Folgen mit den Sendeterminen aus TMDB. Favoriten gehören zu deinem Home-Assistant-Konto. Mit **Alle anzeigen** siehst du die Favoriten aller Nutzer, jeden Titel einmal. Jeder Browser merkt sich die zuletzt geöffnete Ansicht.
+
+[Watchlist-Anleitung mit Screenshots und TV-Demo-Skript](https://github.com/Nisbo/ha-list-manager/wiki/Watchlist-DE)
+
+## TV-Programm
+
+![TV-Programm mit laufenden Sendungen und markierten Favoriten](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tv-guide-overview.png)
+
+Füge unter **HA List Manager → TV-Programm** Quellen von Open-EPG oder eigene XMLTV-Quellen hinzu und wähle deine Sender. Mit **Sender erkennen** findest du passende Einträge, während du am Media Player umschaltest. Stelle die tägliche Aktualisierungszeit in der Zeitzone deiner Home-Assistant-Installation ein. TV-Programm und TV-Fernbedienung verwenden dieselbe Senderreihenfolge.
+
+Springe zu **Jetzt** oder **Heute Abend** und markiere deine Primetime. Durchsuche Sendungstitel und Beschreibungen, hebe persönliche Favoriten hervor oder suche einen Titel bei TMDB und füge ihn zur Watchlist hinzu. **Live öffnen** kann einen Senderbefehl an den Media Player senden oder ein Skript ausführen. Bei einem festen TV-Ziel kann die Karte den zuletzt für dieses Ziel angeforderten Sender markieren.
+
+[TV-Programm, TV-Ziele, Senderzuordnungen und Demo-Skript](https://github.com/Nisbo/ha-list-manager/wiki/TV-Guide-DE)
+
+## TV-Fernbedienung
+
+![TV-Fernbedienung mit Senderlogos, Ein-Taste und Zusatztasten](https://raw.githubusercontent.com/wiki/Nisbo/ha-list-manager/images/en/tv-remote-overview.png)
+
+Mit der Karte **TV-Fernbedienung** schaltest du direkt im Dashboard um. Wähle im Karteneditor ein festes oder vorausgewähltes Ziel und zeige Senderlogos, Namen oder beides an. Media Player und Skripte können dieselben Senderzuordnungen verwenden. Jede Zuordnung lässt sich in der Verwaltung einzeln testen.
+
+Richte Ein/Aus-Tasten und Zusatztasten ein, etwa für Licht oder Skripte. Die Karte kann den letzten Senderbefehl markieren und das Wiedergabebild des Media Players als Hintergrund anzeigen.
+
+[TV-Fernbedienung und Ein/Aus-Optionen](https://github.com/Nisbo/ha-list-manager/wiki/TV-Remote-DE)
 
 ## Kategorien und Labels in allen drei Listenarten
 
