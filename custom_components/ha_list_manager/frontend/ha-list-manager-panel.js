@@ -86,7 +86,7 @@ function haListManagerPanelTextRequest(hass, message) {
   return hass.callWS(message.type?.startsWith("ha_list_manager/") ? { ...message, language: haListManagerPanelTextLanguage(hass) } : message);
 }
 
-const PANEL_VERSION = "1.1.0b11";
+const PANEL_VERSION = "1.2.0b1";
 const GROUP_PICKER_RESULT_LIMIT = 100;
 const API = "ha_list_manager";
 const ITEMS_EVENT = "ha_list_manager_items_changed";
@@ -199,6 +199,7 @@ class HaListManagerPanel extends HTMLElement {
     this._labelTab = "global";
     this._labelSpecificListId = "";
     this._chips = [];
+    this._hiddenChips = [];
     this._chipsLoaded = false;
     this._chipsLoading = false;
     this._chipSearch = "";
@@ -295,6 +296,8 @@ class HaListManagerPanel extends HTMLElement {
       this._stopTvProgrammeUpdate();
       this._scriptQr = {codes: [], loading: false};
       this._productSourceRequest = null;
+      this._chipsRequest = null;
+      this._chipsLoading = false;
       this._productKeyVisible = false;
       delete this._settings.product_api_key;
     }
@@ -330,6 +333,11 @@ class HaListManagerPanel extends HTMLElement {
   set panel(value) { this._panel = value; }
 
   connectedCallback() {
+    if (this._inlineChipEditor) {
+      this._render();
+      this.shadowRoot.querySelector("[data-chip-name]")?.focus({ preventScroll: true });
+      return;
+    }
     globalThis.HaListManagerFrontendRefresh.attach(this);
     this._applyRouteSection();
     this._render();
@@ -354,6 +362,11 @@ class HaListManagerPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    if (this._inlineChipEditor) {
+      clearTimeout(this._dialog?.product_search_timer);
+      this._dialog = null;
+      return;
+    }
     this._closeTvDetection(false);
     this._stopTvProgrammeUpdate();
     globalThis.HaListManagerItemSort?.cancel(this);
@@ -361,6 +374,8 @@ class HaListManagerPanel extends HTMLElement {
     this._watchlistStatusTimer = null;
     this._watchlistStatusRequest = null;
     this._productSourceRequest = null;
+    this._chipsRequest = null;
+    this._chipsLoading = false;
     this._productKeyVisible = false;
     globalThis.HaListManagerFrontendRefresh.detach(this);
     globalThis.HaListManagerScannerUi.cancel(this);
@@ -427,7 +442,10 @@ class HaListManagerPanel extends HTMLElement {
     const token = this._itemsSubscriptionToken = {};
     try {
       const unsubscribe = await this._hass.connection.subscribeEvents((event) => {
-        if (this.isConnected && this._itemsSubscriptionToken === token && event.data?.list_id === this._selectedListId) this._loadItems(true);
+        if (!this.isConnected || this._itemsSubscriptionToken !== token) return;
+        if (event.data?.chip_visibility) {
+          if (this._loaded && this._activeSection === "chips" && this._chipTab === "specific") this._loadChips(true);
+        } else if (event.data?.list_id === this._selectedListId) this._loadItems(true);
       }, ITEMS_EVENT);
       if (this.isConnected && this._itemsSubscriptionToken === token) this._unsubscribeItems = unsubscribe;
       else unsubscribe();
@@ -783,6 +801,7 @@ class HaListManagerPanel extends HTMLElement {
       this._labels = labelRecords.labels || [];
       this._labelsLoaded = true;
       this._chips = chipRecords.chips || [];
+      this._hiddenChips = chipRecords.hidden || [];
       this._chipsLoaded = true;
       this._dishes = dishRecords.dishes || [];
       this._dishesLoaded = true;
@@ -1053,20 +1072,26 @@ class HaListManagerPanel extends HTMLElement {
     return this._runDialogAction(() => this._manageWatchlistLabels());
   }
 
-  async _loadChips() {
-    if (!this._hass || this._chipsLoading) return;
+  async _loadChips(force = false) {
+    if (!this._hass || (this._chipsLoading && !force)) return;
+    const request = this._chipsRequest = { dialog: this._dialog };
     this._chipsLoading = true;
-    this._error = "";
+    if (!request.dialog) this._error = "";
     if (!this._chipsLoaded) this._render();
     try {
       const result = await haListManagerPanelTextRequest(this._hass, { type: `${API}/chips/list` });
+      if (this._chipsRequest !== request) return;
       this._chips = result.chips || [];
+      this._hiddenChips = result.hidden || [];
       this._chipsLoaded = true;
     } catch (error) {
-      this._error = this._formatError(error);
+      if (this._chipsRequest === request && !request.dialog) this._error = this._formatError(error);
     } finally {
-      this._chipsLoading = false;
-      this._render();
+      if (this._chipsRequest === request) {
+        this._chipsRequest = null;
+        this._chipsLoading = false;
+        if (!request.dialog || !this._dialog) this._render();
+      }
     }
   }
 
@@ -1271,6 +1296,17 @@ class HaListManagerPanel extends HTMLElement {
 
   _render() {
     if (!this._hass || this._nativeTranslationState?.ready === false) return;
+    if (this._inlineChipEditor) {
+      this.shadowRoot.innerHTML = `<style>${this._styles()}</style>${this._dialog ? this._renderChipDialog() : ""}`;
+      if (this._dialog) {
+        this._bindEvents();
+        this._initializeRenderedComponents();
+        this.shadowRoot.querySelector("[data-dialog-panel]")?.addEventListener("keydown", (event) => {
+          if (event.key === "Escape" && !event.defaultPrevented) this._closeDialog();
+        });
+      }
+      return;
+    }
     const language = String(this._hass?.language || haListManagerPanelTextLocale(this._hass));
     const languageChanged = this._renderedLanguage !== language;
     this._renderedLanguage = language;
@@ -1328,7 +1364,7 @@ class HaListManagerPanel extends HTMLElement {
             <button class="icon-button sidebar-menu" type="button" data-sidebar-menu title="${haListManagerPanelText("ui.open_sidebar", {}, this._hass)}" aria-label="${haListManagerPanelText("ui.open_sidebar", {}, this._hass)}"><ha-icon icon="mdi:menu" aria-hidden="true"></ha-icon></button>
             <div class="title-wrap"><ha-icon icon="mdi:cart-variant"></ha-icon><div><h1>HA List Manager</h1><p>${haListManagerPanelText("ui.backend_management", {}, this._hass)} <span class="version">v${PANEL_VERSION}</span></p></div></div>
           </div>
-          <span class="release-stage">${haListManagerPanelText("ui.release_beta", {}, this._hass)}</span>
+          ${/b\d+$/.test(PANEL_VERSION) ? `<span class="release-stage">${haListManagerPanelText("ui.release_beta", {}, this._hass)}</span>` : ""}
         </header>
         <div class="layout"><nav aria-label="${haListManagerPanelText("ui.administration", {}, this._hass)}">${navigation}</nav><main>${this._renderPageFavorite()}${content}</main></div>
       </div>
@@ -1537,6 +1573,7 @@ class HaListManagerPanel extends HTMLElement {
     if (favorite.section === "watchlist") void this._loadWatchlistManagement();
     if (favorite.section === "tv_guide") void this._loadTvGuide();
     if (favorite.section === "products" && !this._productsLoaded) this._loadProducts();
+    if (favorite.section === "chips") this._loadChips();
     if (favorite.section === "history") this._loadScannerSection();
     if (favorite.section === "backup") this._loadDataBackupInfo();
   }
@@ -2544,7 +2581,42 @@ class HaListManagerPanel extends HTMLElement {
       : activeTab[0] === "specific"
         ? `data-chip-scope="list" data-chip-list-id="${this._escape(selectedListId)}" data-chip-kind="${selectedList?.list_type === "todo" ? "todo_template" : "entry"}"`
         : `data-chip-scope="list_type" data-chip-list-type="${activeTab[0]}" data-chip-kind="${activeTab[0] === "todo" ? "todo_template" : "entry"}"`;
-    return `<section class="content-header with-action"><div class="heading-wrap"><ha-icon icon="mdi:gesture-tap-button"></ha-icon><div><h2>${haListManagerPanelText("ui.quick_entries_todo_templates", {}, this._hass)}</h2><p>${this._escape(descriptions[activeTab[0]])}</p></div></div><button class="ha-button primary" type="button" data-add-chip ${addDefaults}><ha-icon icon="mdi:plus"></ha-icon>${activeTab[0] === "todo" || selectedList?.list_type === "todo" ? haListManagerPanelText("ui.create_todo_template", {}, this._hass) : haListManagerPanelText("chips.create", {}, this._hass)}</button></section>${tabBar}${specificPicker}<div class="search-field"><ha-icon icon="mdi:magnify"></ha-icon><input type="search" data-chip-search value="${this._escape(this._chipSearch)}" placeholder="${haListManagerPanelText("ui.search_chip_template", {}, this._hass)}"></div>${this._inlineError()}${content}`;
+    const hidden = activeTab[0] === "specific" ? this._renderHiddenChips(selectedList) : "";
+    return `<section class="content-header with-action"><div class="heading-wrap"><ha-icon icon="mdi:gesture-tap-button"></ha-icon><div><h2>${haListManagerPanelText("ui.quick_entries_todo_templates", {}, this._hass)}</h2><p>${this._escape(descriptions[activeTab[0]])}</p></div></div><button class="ha-button primary" type="button" data-add-chip ${addDefaults}><ha-icon icon="mdi:plus"></ha-icon>${activeTab[0] === "todo" || selectedList?.list_type === "todo" ? haListManagerPanelText("ui.create_todo_template", {}, this._hass) : haListManagerPanelText("chips.create", {}, this._hass)}</button></section>${tabBar}${specificPicker}<div class="search-field"><ha-icon icon="mdi:magnify"></ha-icon><input type="search" data-chip-search value="${this._escape(this._chipSearch)}" placeholder="${haListManagerPanelText("ui.search_chip_template", {}, this._hass)}"></div>${this._inlineError()}${content}${hidden}`;
+  }
+
+  _renderHiddenChips(list) {
+    if (!list || !["shopping", "bring"].includes(list.list_type) || !this._hass?.user?.is_admin) return "";
+    const text = (key) => haListManagerPanelText(key, {}, this._hass);
+    const origins = { product: "chips.origin_category_product", category_rule: "chips.origin_category_rule" };
+    const savedOrigins = { global: "chips.origin_global", list_type: "chips.origin_shopping", list: "chips.origin_this_list" };
+    const rows = this._hiddenChips.filter((entry) => entry.list_id === list.id).map((entry) => {
+      const origin = origins[entry.target_type] || savedOrigins[entry.source_scope] || "chips.origin_saved";
+      return `<article class="category-row definition-row"><div class="category-symbol"><ha-icon icon="mdi:eye-off-outline"></ha-icon></div><div class="category-open"><strong>${this._escape(entry.name)}</strong><small>${text(origin)}</small></div><div></div><div class="row-actions"><button class="ha-button" type="button" data-restore-chip="${this._escape(entry.target_id)}" data-restore-chip-type="${this._escape(entry.target_type)}" data-restore-chip-list="${this._escape(list.id)}">${text("chips.restore_hidden")}</button></div></article>`;
+    }).join("");
+    return `<section class="hidden-chips"><h3>${text("chips.hidden_title")}</h3>${rows ? `<ha-card class="list-card">${rows}</ha-card>` : `<p class="field-help">${text("chips.hidden_empty")}</p>`}</section>`;
+  }
+
+  _renderRestoreChipDialog() {
+    const entry = this._dialog.record;
+    const title = haListManagerPanelText("chips.restore_hidden", {}, this._hass);
+    const message = haListManagerPanelText("chips.restore_hidden_confirm", { p0: entry.name, p1: this._findList(entry.list_id)?.name || "" }, this._hass);
+    return `<div class="dialog-backdrop" data-close-dialog><section class="dialog" role="alertdialog" aria-modal="true" data-dialog-panel>${this._dialogHeader(title)}<p>${this._escape(message)}</p>${this._dialogError()}<div class="dialog-actions"><button class="ha-button primary" type="button" data-confirm-restore-chip ${this._busy ? "disabled" : ""}>${title}</button><button class="ha-button" type="button" data-cancel-dialog ${this._busy ? "disabled" : ""}>${haListManagerPanelText("ui.cancel", {}, this._hass)}</button></div></section></div>`;
+  }
+
+  async _restoreHiddenChip() {
+    const dialog = this._dialog;
+    if (dialog?.kind !== "restore-chip" || this._busy || !this._hass?.user?.is_admin) return;
+    const { list_id, target_id, target_type } = dialog.record;
+    await this._runDialogAction(async () => {
+      await haListManagerPanelTextRequest(this._hass, {
+        type: `${API}/chips/hidden/set`, list_id, target_id, target_type, hidden: false,
+      });
+      this._hiddenChips = this._hiddenChips.filter((entry) =>
+        entry.list_id !== list_id || entry.target_type !== target_type || entry.target_id !== target_id);
+      if (this._dialog === dialog) this._dialog = null;
+      await this._loadChips(true);
+    });
   }
 
   _renderDishes() {
@@ -5881,6 +5953,7 @@ class HaListManagerPanel extends HTMLElement {
 
   _renderDialog() {
     if (!this._dialog) return "";
+    if (this._dialog.kind === "restore-chip") return this._renderRestoreChipDialog();
     if (this._dialog.kind === "tv-test-target") return this._renderTvTestTargetDialog(this._dialog);
     if (this._dialog.kind === "tv-extra-editor") return this._renderTvExtraEditor(this._dialog);
     if (this._dialog.kind === "discard-pending-scan") return this._renderDiscardPendingScan();
@@ -6178,6 +6251,7 @@ class HaListManagerPanel extends HTMLElement {
     const availableLabels = this._labels.filter((label) => label.scope === "global" || (label.scope === "list_type" && label.list_type === "todo") || (draft.scope === "list" && label.scope === "list" && label.list_id === targetList?.id));
     const selectedLabels = availableLabels.filter((label) => draft.label_ids?.includes(label.id));
     const selectedProduct = (this._dialog.product_options || []).find((product) => product.id === draft.product_id)
+      || (this._dialog.initial_product?.id === draft.product_id ? this._dialog.initial_product : null)
       || (draft.product_id ? { id: draft.product_id, name: this._dialog.record?.product_name || haListManagerPanelText("ui.linked_product", {}, this._hass) } : null);
     const productSummary = selectedProduct
       ? `<div class="chip-product-selected"><span>${this._categoryProductIdentity(selectedProduct)}</span><button class="icon-button" type="button" data-clear-chip-product title="${haListManagerPanelText("products.remove_link", {}, this._hass)}"><ha-icon icon="mdi:close"></ha-icon></button></div>`
@@ -6210,6 +6284,7 @@ class HaListManagerPanel extends HTMLElement {
       ${draft.scope === "list" ? `<label class="field"><span>${haListManagerPanelText("ui.target_list", {}, this._hass)}</span><div class="chip-template-combo"><input type="text" data-chip-list-combo role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off" value="${this._escape(targetList?.name || "")}" placeholder="${haListManagerPanelText("ui.search_lists", {}, this._hass)}"><div class="chip-template-options" data-chip-list-options hidden>${this._lists.filter((list) => isTodo ? list.list_type === "todo" : list.list_type !== "todo").map((list) => `<button type="button" data-chip-list-option="${this._escape(list.id)}"><ha-icon icon="${this._escape(list.icon || "mdi:format-list-bulleted")}"></ha-icon><span><strong>${this._escape(list.name)}</strong><small>${this._escape(LIST_TYPES(this._hass)[list.list_type]?.label || list.list_type)}</small></span></button>`).join("")}</div></div></label>` : ""}
       <div class="color-field"><ha-input class="selector-field" type="color" data-chip-color-selector></ha-input><button class="ha-button" type="button" data-clear-chip-color ${draft.color ? "" : "disabled"}><ha-icon icon="mdi:palette-remove-outline"></ha-icon>${haListManagerPanelText("ui.use_default_color", {}, this._hass)}</button></div>
       <p class="field-help">${isTodo ? haListManagerPanelText("help.todo_template_separation", {}, this._hass) : haListManagerPanelText("help.item_chip_scopes", {}, this._hass)}</p>
+      ${this._inlineChipEditor ? `<p class="field-help" data-inline-chip-scope>${this._escape(this._inlineChipScopeText(draft))}</p>` : ""}
       ${conflict ? `<div class="chip-conflict"><ha-icon icon="mdi:alert-outline"></ha-icon><div><strong>${haListManagerPanelText("ui.destination_name_exists", {p0:(this._escape(conflict.name))}, this._hass)}</strong><span>${haListManagerPanelText("help.replace_chip_scope", {}, this._hass)}</span><div><button class="ha-button destructive" type="button" data-replace-chip>${haListManagerPanelText("ui.replace_existing_chip", {}, this._hass)}</button><button class="ha-button" type="button" data-cancel-chip-replace>${haListManagerPanelText("ui.cancel", {}, this._hass)}</button></div></div></div>` : ""}
       ${this._dialogError()}
       <div class="dialog-actions"><button class="ha-button primary" data-save-chip ${this._busy ? "disabled" : ""}>${this._busy ? haListManagerPanelText("ui.save_pending", {}, this._hass) : haListManagerPanelText("ui.save", {}, this._hass)}</button><button class="ha-button" data-cancel-dialog>${haListManagerPanelText("ui.cancel", {}, this._hass)}</button></div>
@@ -6768,7 +6843,7 @@ class HaListManagerPanel extends HTMLElement {
         if (this._categorySpecificListId) this._loadListAssignments(this._categorySpecificListId, true);
       }
       else if (this._activeSection === "labels" && !this._labelsLoaded) this._loadLabels();
-      else if (this._activeSection === "chips" && !this._chipsLoaded) this._loadChips();
+      else if (this._activeSection === "chips") this._loadChips();
       else if (this._activeSection === "dishes" && !this._dishesLoaded) this._loadDishes();
       else if (this._activeSection === "inventory") this._loadInventory();
       else if (this._activeSection === "entity_history") this._render();
@@ -7111,7 +7186,18 @@ class HaListManagerPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-add-label]").forEach((button) => button.addEventListener("click", () => this._openLabelDialog(null, { scope: button.dataset.labelScope, list_type: button.dataset.labelListType, list_id: button.dataset.labelListId })));
     this.shadowRoot.querySelectorAll("[data-edit-label]").forEach((button) => button.addEventListener("click", () => this._openLabelDialog(this._findLabel(button.dataset.editLabel) || this._watchlistLabels?.custom.find(label => label.id === button.dataset.editLabel))));
     this.shadowRoot.querySelectorAll("[data-delete-label]").forEach((button) => button.addEventListener("click", () => this._openDeleteDialog("delete-label", this._findLabel(button.dataset.deleteLabel) || this._watchlistLabels?.custom.find(label => label.id === button.dataset.deleteLabel))));
-    this.shadowRoot.querySelectorAll("[data-chip-tab]").forEach((button) => button.addEventListener("click", () => { this._chipTab = button.dataset.chipTab; this._render(); }));
+    this.shadowRoot.querySelectorAll("[data-chip-tab]").forEach((button) => button.addEventListener("click", () => { this._chipTab = button.dataset.chipTab; this._render(); if (this._chipTab === "specific") this._loadChips(); }));
+    this.shadowRoot.querySelectorAll("[data-restore-chip]").forEach((button) => button.addEventListener("click", () => {
+      if (this._busy || !this._hass?.user?.is_admin) return;
+      const { restoreChip, restoreChipType, restoreChipList } = button.dataset;
+      const record = this._hiddenChips.find((entry) => entry.target_id === restoreChip && entry.target_type === restoreChipType && entry.list_id === restoreChipList);
+      if (!record) return;
+      this._error = "";
+      this._dialog = { kind: "restore-chip", record };
+      this._render();
+      this.shadowRoot.querySelector(".dialog-actions [data-cancel-dialog]")?.focus({ preventScroll: true });
+    }));
+    this.shadowRoot.querySelector("[data-confirm-restore-chip]")?.addEventListener("click", () => this._restoreHiddenChip());
     this.shadowRoot.querySelectorAll("[data-add-chip]").forEach((button) => button.addEventListener("click", () => this._openChipDialog(null, { scope: button.dataset.chipScope, list_type: button.dataset.chipListType, list_id: button.dataset.chipListId, chip_kind: button.dataset.chipKind })));
     this.shadowRoot.querySelectorAll("[data-edit-chip]").forEach((button) => button.addEventListener("click", () => this._openChipDialog(this._findChip(button.dataset.editChip))));
     this.shadowRoot.querySelectorAll("[data-delete-chip]").forEach((button) => button.addEventListener("click", () => this._openDeleteDialog("delete-chip", this._findChip(button.dataset.deleteChip))));
@@ -7781,7 +7867,10 @@ class HaListManagerPanel extends HTMLElement {
           { value: "shopping", label: haListManagerPanelText("ui.shopping_including_bring", {}, this._hass) },
           { value: "inventory", label: haListManagerPanelText("ui.inventory", {}, this._hass) },
           { value: "todo", label: haListManagerPanelText("ui.todo", {}, this._hass) },
-        ], draft.list_type, (value) => { draft.list_type = value || "shopping"; },
+        ], draft.list_type, (value) => {
+          draft.list_type = value || "shopping";
+          if (this._inlineChipEditor) this._render();
+        },
       );
       configureSelect(
         "[data-label-list-select]", haListManagerPanelText("ui.list", {}, this._hass),
@@ -9200,20 +9289,50 @@ class HaListManagerPanel extends HTMLElement {
     this.shadowRoot.querySelector("[data-label-name]")?.focus();
   }
 
+  async openInlineChipEditor(hass, chipId, defaults = null) {
+    if (!hass.user?.is_admin) throw new Error(haListManagerPanelText("chips.edit_admin_only", {}, hass));
+    this._inlineChipEditor = true;
+    this._hass = hass;
+    const [lists, chips] = await Promise.all([
+      haListManagerPanelTextRequest(hass, { type: `${API}/lists/list` }),
+      haListManagerPanelTextRequest(hass, { type: `${API}/chips/list` }),
+    ]);
+    this._lists = lists.lists || [];
+    this._chips = chips.chips || [];
+    if (defaults) {
+      const list = this._findList(defaults.list_id);
+      if (!["shopping", "bring"].includes(list?.list_type) || !defaults.name?.trim()) throw new Error(haListManagerPanelText("ui.no_longer_exists", {}, hass));
+      await this._openChipDialog(null, { scope: "list", list_id: list.id, product: defaults.product, name: defaults.name });
+      return;
+    }
+    const chip = this._findChip(chipId);
+    if (!chip || chip.chip_kind !== "entry") throw new Error(haListManagerPanelText("ui.no_longer_exists", {}, hass));
+    await this._openChipDialog(chip);
+  }
+
+  _inlineChipScopeText(draft) {
+    const scope = draft.scope === "global"
+      ? haListManagerPanelText("chips.scope_global", {}, this._hass)
+      : draft.scope === "list_type"
+        ? haListManagerPanelText(draft.list_type === "inventory" ? "chips.scope_inventory" : "chips.scope_shopping", {}, this._hass)
+        : haListManagerPanelText("chips.scope_list", { p0: this._findList(draft.list_id)?.name || "" }, this._hass);
+    return scope;
+  }
+
   async _openChipDialog(record, defaults = {}) {
     this._error = "";
     const destinationList = this._findList(record?.list_id || defaults.list_id);
     const chipKind = record?.chip_kind || defaults.chip_kind || (record?.list_type === "todo" || defaults.list_type === "todo" || destinationList?.list_type === "todo" ? "todo_template" : "entry");
     const template = record?.template_data || {};
-    this._dialog = { kind: "chip-editor", record, draft: {
-      name: record?.name || "",
+    this._dialog = { kind: "chip-editor", record, initial_product: defaults.product, draft: {
+      name: record?.name || defaults.name || defaults.product?.name || "",
       chip_kind: chipKind,
       icon: record?.icon || (chipKind === "todo_template" ? "mdi:checkbox-marked-outline" : ""),
       color: record?.color || "",
       scope: record?.scope || defaults.scope || (chipKind === "todo_template" ? "list_type" : "global"),
       list_type: chipKind === "todo_template" ? "todo" : record?.list_type || defaults.list_type || "shopping",
       list_id: record?.list_id || defaults.list_id || this._lists.find((list) => list.list_type === (chipKind === "todo_template" ? "todo" : "shopping"))?.id || "",
-      product_id: record?.product_id || null,
+      product_id: record?.product_id || defaults.product?.id || null,
       item_name: template.item_name || record?.name || "",
       description: template.description || "",
       category_id: template.category_id || null,
@@ -9898,6 +10017,10 @@ class HaListManagerPanel extends HTMLElement {
 
   _closeDialog(discardProductChanges = false) {
     if (this._busy) return;
+    if (this._inlineChipEditor) {
+      this.dispatchEvent(new CustomEvent("inline-chip-editor-closed"));
+      return;
+    }
     const tvTest = this._dialog?.kind === "tv-test-target" ? this._dialog : null;
     const tvExtra = this._isTvExtraDialog() ? this._dialog : null;
     const tvExtraTarget = tvExtra?.target || tvExtra?.record.draft;
@@ -10231,7 +10354,7 @@ class HaListManagerPanel extends HTMLElement {
   }
 
   _installPickerListTriggers(root = this.shadowRoot) {
-    const inputSelector = "[data-category-input],[data-label-input],[data-d-category],[data-dish-category-search],[data-tandoor-category-search],[data-chip-category-combo],[data-chip-label-combo],[data-inventory-category-name],[data-inventory-product-search],[data-inventory-entry-category-search],[data-inventory-group-category-search],[data-item-category-search],[data-product-global-category],[data-product-shopping-category],[data-product-inventory-category],[data-product-exception-category]";
+    const inputSelector = "[data-category-input],[data-label-input],[data-d-category],[data-dish-category-search],[data-tandoor-category-search],[data-chip-list-combo],[data-chip-category-combo],[data-chip-label-combo],[data-inventory-category-name],[data-inventory-product-search],[data-inventory-entry-category-search],[data-inventory-group-category-search],[data-item-category-search],[data-product-global-category],[data-product-shopping-category],[data-product-inventory-category],[data-product-exception-category]";
     root.querySelectorAll(inputSelector).forEach((input) => {
       const menuSelector = ".category-picker-options,.category-options,.label-picker-options,.label-options,.chip-template-options";
       const searchRow = input.parentElement?.classList?.contains("label-search") ? input.parentElement : null;
@@ -10240,16 +10363,17 @@ class HaListManagerPanel extends HTMLElement {
       const menu = menuHost?.querySelector(menuSelector);
       if (!triggerHost || !menu || triggerHost.querySelector(":scope > [data-picker-list-trigger]")) return;
       triggerHost.classList.add("picker-trigger-host");
-      const paired = !input.matches("[data-inventory-product-search]");
+      const targetList = input.matches("[data-chip-list-combo]");
+      const paired = !targetList && !input.matches("[data-inventory-product-search]");
       triggerHost.classList.toggle("picker-paired", paired);
       input.style.setProperty("padding-right", paired ? "86px" : "44px", "important");
       const trigger = document.createElement("button");
       trigger.type = "button";
       trigger.className = "picker-list-trigger";
       trigger.dataset.pickerListTrigger = "";
-      trigger.title = haListManagerPanelText("ui.open_picker_close_keyboard", {}, this._hass);
+      trigger.title = haListManagerPanelText(targetList ? "ui.target_list" : "ui.open_picker_close_keyboard", {}, this._hass);
       trigger.setAttribute("aria-label", trigger.title);
-      trigger.innerHTML = '<ha-icon icon="mdi:gesture-tap-button"></ha-icon>';
+      trigger.innerHTML = `<ha-icon icon="mdi:${targetList ? "chevron-down" : "gesture-tap-button"}"></ha-icon>`;
       trigger.disabled = input.disabled;
       trigger.addEventListener("pointerdown", (event) => { event.preventDefault(); event.stopPropagation(); });
       trigger.addEventListener("click", (event) => {
@@ -10443,23 +10567,59 @@ class HaListManagerPanel extends HTMLElement {
 
   _configureTodoChipPickers() {
     const dialog = this._dialog;
-    if (dialog?.kind !== "chip-editor" || dialog.draft.chip_kind !== "todo_template") return;
+    if (dialog?.kind !== "chip-editor") return;
     const configureCombo = (inputSelector, menuSelector, optionSelector, onInput, onChoose) => {
       const input = this.shadowRoot.querySelector(inputSelector); const menu = this.shadowRoot.querySelector(menuSelector);
       if (!input || !menu) return;
-      const filter = () => {
-        const query = input.value.trim().toLocaleLowerCase();
+      const targetList = input.matches("[data-chip-list-combo]");
+      let closeTimer;
+      const filter = (value) => {
+        clearTimeout(closeTimer);
+        const query = value.trim().toLocaleLowerCase();
         menu.querySelectorAll(optionSelector).forEach((button) => {
           const text = button.textContent.toLocaleLowerCase(); button.hidden = Boolean(query && !text.includes(query));
         });
         menu.hidden = false; input.setAttribute("aria-expanded", "true");
       };
-      input.addEventListener("focus", filter);
-      input.addEventListener("input", () => { onInput(input.value); filter(); });
-      input.addEventListener("blur", () => setTimeout(() => { menu.hidden = true; input.setAttribute("aria-expanded", "false"); }, 120));
+      input.addEventListener("focus", () => filter(targetList ? "" : input.value));
+      input.addEventListener("input", () => { onInput(input.value); filter(input.value); });
+      const close = () => {
+        clearTimeout(closeTimer);
+        if (!input.isConnected) return;
+        menu.hidden = true;
+        input.setAttribute("aria-expanded", "false");
+        if (targetList) {
+          input.value = this._findList(dialog.draft.list_id)?.name || "";
+          const trigger = input.parentElement.querySelector("[data-picker-list-trigger]");
+          trigger?.classList.remove("active");
+          trigger?.setAttribute("aria-expanded", "false");
+        }
+      };
+      input.addEventListener("blur", () => {
+        clearTimeout(closeTimer);
+        closeTimer = setTimeout(close, 120);
+      });
+      if (targetList) input.closest("[data-dialog-panel]")?.addEventListener("pointerdown", (event) => {
+        if (!menu.hidden && !input.parentElement.contains(event.target)) close();
+      });
+      if (targetList) input.addEventListener("keydown", (event) => {
+        if (menu.hidden && event.key === "ArrowDown") {
+          event.preventDefault();
+          filter("");
+        } else if (!menu.hidden && event.key === "Escape") {
+          event.preventDefault();
+          close();
+        } else if (!menu.hidden && event.key === "Enter") {
+          const visible = [...menu.querySelectorAll(optionSelector)].filter((button) => !button.hidden);
+          const match = visible.find((button) => button.querySelector("strong")?.textContent === input.value.trim());
+          event.preventDefault();
+          if (match || visible.length === 1) onChoose(match || visible[0]);
+        }
+      });
       menu.querySelectorAll(optionSelector).forEach((button) => button.addEventListener("mousedown", (event) => { event.preventDefault(); onChoose(button); }));
     };
     configureCombo("[data-chip-list-combo]", "[data-chip-list-options]", "[data-chip-list-option]", () => {}, (button) => { dialog.draft.list_id = button.dataset.chipListOption; this._render(); });
+    if (dialog.draft.chip_kind !== "todo_template") return;
     configureCombo("[data-chip-category-combo]", "[data-chip-category-options]", "[data-chip-category-option]", (value) => { dialog.draft.category_id = null; dialog.draft.category_name = value; }, (button) => { const category = this._categories.find((entry) => entry.id === button.dataset.chipCategoryOption); dialog.draft.category_id = category?.id || null; dialog.draft.category_name = category?.name || ""; this._render(); });
     configureCombo("[data-chip-label-combo]", "[data-chip-label-options]", "[data-chip-label-option]", () => {}, (button) => { const id = button.dataset.chipLabelOption; if (!dialog.draft.label_ids.includes(id)) dialog.draft.label_ids.push(id); this._render(); });
     this.shadowRoot.querySelectorAll("[data-chip-remove-label]").forEach((button) => button.addEventListener("click", () => { dialog.draft.label_ids = dialog.draft.label_ids.filter((id) => id !== button.dataset.chipRemoveLabel); this._render(); }));
@@ -10518,6 +10678,10 @@ class HaListManagerPanel extends HTMLElement {
         payload.replace_existing = Boolean(replaceExisting);
       }
       await haListManagerPanelTextRequest(this._hass, payload);
+      if (this._inlineChipEditor) {
+        this.dispatchEvent(new CustomEvent("inline-chip-editor-closed", { detail: { saved: true } }));
+        return;
+      }
       this._dialog = null;
       this._chipsLoaded = false;
       await Promise.all([this._loadChips(), this._refreshInfo()]);
@@ -11495,6 +11659,7 @@ class HaListManagerPanel extends HTMLElement {
     .list-script-dialog{width:min(720px,100%)}.list-script-dialog input[type=checkbox]{width:20px;min-height:20px;flex:0 0 auto}.list-script-dialog .setting-row{padding:9px 0}
     .inventory-restock-dialog{width:min(680px,100%)}.inventory-restock-toggle{align-items:center}.inventory-restock-toggle input{flex:0 0 auto;width:22px;height:22px}.restock-mode-help{margin-top:16px;padding:11px 13px;border-left:4px solid var(--primary-color);border-radius:7px;background:color-mix(in srgb,var(--primary-color) 8%,transparent)}.restock-mode-help p{margin:6px 0;color:var(--secondary-text-color);font-size:14px;line-height:1.45}.inventory-restock-notice{display:flex;align-items:flex-start;gap:9px;margin-top:10px;padding:11px 13px;border-left:4px solid var(--warning-color,#f0a000);border-radius:7px;background:color-mix(in srgb,var(--warning-color,#f0a000) 10%,transparent)}.inventory-restock-notice ha-icon{flex:0 0 auto;--mdc-icon-size:21px;color:var(--warning-color,#f0a000)}.inventory-restock-notice span{line-height:1.45}.inventory-product-help{margin-top:7px}.inventory-create-product{margin-top:10px}.inventory-minimum-help{margin-top:7px}.inventory-category-help{margin-top:7px}.inventory-category-notice{display:flex;align-items:flex-start;gap:9px;margin-top:10px;padding:11px 13px;border-left:4px solid var(--primary-color);border-radius:7px;color:var(--primary-text-color);background:color-mix(in srgb,var(--primary-color) 11%,var(--card-background-color))}.inventory-category-notice ha-icon{flex:0 0 auto;--mdc-icon-size:21px;color:var(--primary-color)}.inventory-category-notice span{line-height:1.45}.inventory-product-clear{position:absolute;z-index:5;right:43px;top:50%;display:grid;place-items:center;width:34px;height:34px;padding:0;transform:translateY(-50%);border:0;border-radius:50%;color:var(--secondary-text-color);background:transparent;cursor:pointer}.inventory-product-clear[hidden]{display:none}.inventory-product-clear:hover,.inventory-product-clear:focus-visible{color:var(--primary-text-color);background:color-mix(in srgb,var(--primary-text-color) 12%,transparent)}.inventory-product-clear ha-icon{--mdc-icon-size:21px}.inventory-dialog-product-actions{align-items:center;justify-content:space-between;flex-direction:row;gap:14px}.inventory-dialog-product-actions>span{display:flex;min-width:0;flex-direction:column;gap:4px}.category-picker-options.inventory-product-picker-options button{grid-template-columns:44px minmax(0,1fr);gap:12px;min-height:60px}.inventory-product-picker-options button:disabled{opacity:.58;cursor:default}.inventory-product-option-image{position:relative!important;display:grid!important;place-items:center;width:42px;height:42px;overflow:hidden;border-radius:7px;color:var(--secondary-text-color);background:var(--secondary-background-color)}.inventory-product-option-image img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
     .empty-state.compact{min-height:170px}.category-list-empty{padding:18px;color:var(--secondary-text-color);text-align:center}.category-page-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:10px;margin:14px 0 18px}.category-specific-picker{display:grid;grid-template-columns:minmax(220px,440px);align-items:center;margin:18px 0 12px}.category-specific-heading{margin:18px 0 10px}.category-specific-heading>div{min-width:0}.category-specific-heading h3{margin:0 0 4px}.category-specific-heading p{margin:0;color:var(--secondary-text-color);line-height:1.45}.category-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;min-height:64px;border-bottom:1px solid var(--divider-color)}.category-row.definition-row{grid-template-columns:auto minmax(0,1fr) auto auto}.category-row.definition-row>.category-symbol{margin-left:14px}.category-row.definition-row>.category-open{display:flex;min-width:0;flex-direction:column;align-items:flex-start;gap:4px;padding:10px 14px}.category-row.definition-row>.category-open strong,.category-row.definition-row>.category-open small{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.category-row.definition-row>.row-actions{grid-column:4}.category-row:last-child,.dynamic-category-row:last-child{border-bottom:0}.category-symbol{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;color:var(--category-color,var(--primary-color));background:color-mix(in srgb,var(--category-color,var(--primary-color)) 14%,transparent)}.category-open{display:grid;grid-template-columns:42px minmax(0,1fr);align-items:center;gap:12px;width:100%;min-height:63px;padding:10px 14px;border:0;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.category-open-copy{display:flex;min-width:0;flex-direction:column;align-items:flex-start;gap:4px}.category-open-copy strong,.category-open-copy small{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.category-open:hover{background:var(--secondary-background-color)}.category-open small,.dynamic-category-row small{color:var(--secondary-text-color);font-size:14px}.color-swatch{width:26px;height:26px;border:2px solid var(--divider-color);border-radius:50%;background:var(--category-color)}.color-swatch.default{display:grid;place-items:center;width:34px;height:34px;color:var(--secondary-text-color);background:transparent}.color-swatch.default ha-icon{--mdc-icon-size:22px}.dynamic-category-row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:72px;padding:10px 14px 10px 18px;border-bottom:1px solid var(--divider-color)}.dynamic-category-row>div{display:flex;flex-direction:column;gap:4px;min-width:0}.color-field{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:12px}.color-field .ha-button{margin-bottom:3px}.category-product-page-header{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:14px;margin-bottom:22px}.category-product-page-header .heading-wrap{display:flex;align-items:center;gap:12px}.category-product-page-header h2{margin:0}.category-product-page-header p{margin:4px 0 0;color:var(--secondary-text-color)}.category-product-page-header .category-symbol{margin-left:0}.category-product-back{width:44px;height:44px}.category-rule-section{margin-bottom:24px}.category-rule-quick{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:9px}.category-rule-quick input{min-height:44px;padding:8px 11px;border:1px solid var(--divider-color);border-radius:8px;color:var(--primary-text-color);background:var(--secondary-background-color)}.category-rule-list{margin-top:12px;border:1px solid var(--divider-color);border-radius:9px;overflow:hidden}.category-rule-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;min-height:54px;padding:5px 8px 5px 14px;border-bottom:1px solid var(--divider-color)}.category-rule-row:last-child{border-bottom:0}.category-rule-row code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--primary-text-color);font-size:15px}.category-rule-state{display:flex;align-items:center;justify-content:center;gap:8px;min-height:72px;color:var(--secondary-text-color)}.category-rule-state ha-circular-progress{width:24px;height:24px}.category-rule-empty{margin:0;padding:18px;color:var(--secondary-text-color);text-align:center}.category-products-section{margin-top:24px}.category-rules-dialog textarea,.category-dialog textarea{box-sizing:border-box;width:100%;padding:10px 12px;border:1px solid var(--divider-color);border-radius:8px;color:var(--primary-text-color);background:var(--secondary-background-color);font:inherit;resize:vertical}.category-product-page-list{padding:0;overflow:hidden}.category-product-page-row{display:grid;grid-template-columns:48px minmax(0,1fr) auto;align-items:center;gap:12px;min-height:76px;padding:8px 14px;border-bottom:1px solid var(--divider-color)}.category-product-page-row:last-child{border-bottom:0}.category-dialog{width:min(620px,100%)}.category-products-dialog{width:min(760px,100%)}.category-products-dialog>p{color:var(--secondary-text-color)}.category-product-search{display:grid;grid-template-columns:28px minmax(0,1fr);align-items:center;margin-top:16px;padding:0 12px;border:1px solid var(--divider-color);border-radius:9px;background:var(--secondary-background-color)}.category-product-search ha-icon{color:var(--secondary-text-color)}.category-product-search input{width:100%;min-height:48px;border:0;outline:0;color:var(--primary-text-color);background:transparent}.category-product-filter{display:flex;align-items:center;gap:8px;margin:10px 2px 0;color:var(--secondary-text-color);font-size:14px;cursor:pointer}.category-product-filter input{width:18px;height:18px;margin:0;accent-color:var(--primary-color)}.category-product-results{max-height:min(31vh,300px);overflow:auto;border:1px solid var(--divider-color);border-radius:9px;overscroll-behavior:contain}.category-product-results{margin-top:8px}.category-product-result{display:grid;grid-template-columns:48px minmax(0,1fr) auto;align-items:center;gap:10px;width:100%;min-height:64px;padding:7px 10px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left}.category-product-result{cursor:pointer}.category-product-result:hover{background:var(--secondary-background-color)}.category-product-result.conflict{background:color-mix(in srgb,var(--warning-color,#f0a000) 7%,transparent)}.category-product-result:disabled{opacity:.72;cursor:default}.category-product-result:last-child{border-bottom:0}.category-product-image{position:relative;display:grid;place-items:center;width:44px;height:44px;overflow:hidden;border-radius:7px;color:var(--secondary-text-color);background:var(--secondary-background-color)}.category-product-image img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}.category-product-copy{display:flex;min-width:0;flex-direction:column;gap:3px}.category-product-copy strong,.category-product-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.category-product-copy small{color:var(--secondary-text-color);font-size:13px}.category-product-status{display:flex;align-items:center;gap:5px;color:var(--primary-color);font-size:13px;white-space:nowrap}.category-product-status.current{color:var(--success-color,#43a047)}.category-product-status.conflict{color:var(--warning-color,#f0a000)}.category-product-status ha-icon{--mdc-icon-size:18px}.category-product-state{display:flex;align-items:center;justify-content:center;gap:9px;min-height:72px;padding:14px;color:var(--secondary-text-color);text-align:center}.category-product-state ha-circular-progress{width:24px;height:24px}.category-product-result-note{margin:0;padding:8px 10px;color:var(--secondary-text-color);font-size:12px}.inventory-toolbar{display:grid;grid-template-columns:minmax(220px,360px);margin-bottom:16px}.inventory-detail-stats{display:grid;grid-template-columns:repeat(4,minmax(120px,1fr));gap:12px;margin-bottom:18px}.inventory-detail-stats ha-card{display:flex;flex-direction:column;gap:3px;padding:16px}.inventory-detail-stats strong{font-size:25px}.inventory-detail-stats span{color:var(--secondary-text-color)}.inventory-detail-stats .warning strong{color:var(--warning-color,#f0a000)}.inventory-detail-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}.detail-section{padding:18px}.section-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}.section-heading h3{margin:0 0 4px}.section-heading p{margin:0;color:var(--secondary-text-color)}.muted-copy{margin:8px 0 0;color:var(--secondary-text-color);line-height:1.5}.list-category-chips{display:flex;flex-wrap:wrap;gap:8px}.list-category-chips span{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:16px;color:var(--primary-text-color);background:color-mix(in srgb,var(--category-color,var(--primary-color)) 18%,transparent)}.list-category-chips ha-icon{--mdc-icon-size:18px;color:var(--category-color,var(--primary-color))}.dashboard-usage-list{display:grid;gap:8px}.dashboard-usage-list a{display:grid;grid-template-columns:28px minmax(0,1fr) 24px;align-items:center;gap:8px;padding:10px;border:1px solid var(--divider-color);border-radius:8px;color:var(--primary-text-color);text-decoration:none}.dashboard-usage-list a:hover{border-color:var(--primary-color);background:var(--secondary-background-color)}.dashboard-usage-list a>span{display:flex;flex-direction:column;gap:3px}.dashboard-usage-list small{color:var(--secondary-text-color)}.usage-state{display:flex;align-items:center;gap:9px;min-height:50px;color:var(--secondary-text-color)}.usage-state ha-circular-progress{width:28px;height:28px}.error-text{color:var(--error-color)}.inventory-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;min-height:82px;border-bottom:1px solid var(--divider-color);border-left:4px solid transparent}.inventory-row.low{border-left-color:var(--warning-color,#f0a000)}.inventory-row.empty{border-left-color:var(--error-color)}.inventory-image{position:relative;display:grid;place-items:center;width:54px;height:54px;margin-left:12px;overflow:hidden;border-radius:8px;color:var(--secondary-text-color);background:var(--secondary-background-color)}button.inventory-image{padding:0;border:0;cursor:pointer}button.inventory-image:hover{outline:2px solid var(--primary-color)}.inventory-image img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}.inventory-open{display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-height:80px;padding:12px 14px;border:0;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.inventory-open:hover{background:var(--secondary-background-color)}.inventory-open small,.inventory-dialog-product small{color:var(--secondary-text-color);font-size:14px}.inventory-stock{display:grid;grid-template-columns:42px minmax(38px,auto) 42px;align-items:center;text-align:center}.inventory-stock>strong{font-size:20px}.inventory-dialog-product{display:flex;flex-direction:column;gap:4px;padding:12px 0}.inventory-groups{margin-bottom:22px}.inventory-groups>h3,.inventory-products>h3{margin:0 0 6px}.inventory-groups>p{margin:0 0 10px;color:var(--secondary-text-color)}.inventory-group-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;min-height:82px;border-bottom:1px solid var(--divider-color)}.inventory-group-row .detail-icon{margin-left:12px}.group-member-list{margin-top:18px;padding:10px 14px;border:1px solid var(--divider-color);border-radius:10px}.group-member-list legend{padding:0 6px}.group-member-choice{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--divider-color)}.group-member-choice:last-child{border-bottom:0}.selected-group-member{grid-template-columns:minmax(0,1fr) auto}.selected-group-members{max-height:min(35vh,320px);overflow:auto;overscroll-behavior:contain}.group-add-title{margin:20px 0 8px;font-size:16px}.group-member-choice>span{display:flex;flex-direction:column}.group-member-choice small{color:var(--secondary-text-color)}.inventory-group-dialog{width:min(720px,100%)}.inventory-group-fields{display:grid;grid-template-columns:minmax(180px,1fr) minmax(0,1fr);gap:14px;align-items:end}.inventory-group-fields .selector-field{width:100%}.group-move-warning{display:flex;flex-wrap:wrap;align-items:flex-start;gap:9px;margin:7px 0 12px;padding:10px 12px;border-left:4px solid var(--warning-color,#f0a000);border-radius:6px;background:color-mix(in srgb,var(--warning-color,#f0a000) 14%,var(--card-background-color));font-size:13px;line-height:1.45}.group-move-warning ha-icon{flex:0 0 auto;color:var(--warning-color,#f0a000)}.group-move-warning>span{flex:1;min-width:0}.show-grouped-toggle{display:flex;flex:0 0 100%;align-items:center;gap:8px;margin:4px 0 0 33px;color:var(--primary-text-color)}.show-grouped-toggle input{width:18px;height:18px}.group-member-search{display:grid;grid-template-columns:28px minmax(0,1fr);align-items:center;margin:0 0 9px;padding:0 10px;border:1px solid var(--divider-color);border-radius:8px;background:var(--secondary-background-color)}.group-member-search input{width:100%;min-height:44px;border:0;outline:0;color:var(--primary-text-color);background:transparent}.group-member-scroll{max-height:min(45vh,430px);overflow:auto;overscroll-behavior:contain}.group-member-choice.belongs-to-group{background:color-mix(in srgb,var(--warning-color,#f0a000) 7%,transparent)}.group-member-choice .move-note{display:flex;align-items:center;gap:4px;color:var(--warning-color,#f0a000)}.group-member-choice .move-note ha-icon{--mdc-icon-size:16px}.group-result-note,.group-picker-empty{padding:10px 4px;color:var(--secondary-text-color);font-size:12px}.nested-confirmation{z-index:1100}.confirmation-dialog{width:min(480px,100%);text-align:center}.confirmation-dialog>p{margin-top:10px;color:var(--secondary-text-color);line-height:1.5}.confirmation-dialog .dialog-actions{justify-content:center}.confirmation-icon{display:grid;place-items:center;width:54px;height:54px;margin:0 auto 12px;border-radius:50%;color:var(--warning-color,#f0a000);background:color-mix(in srgb,var(--warning-color,#f0a000) 14%,transparent)}.confirmation-icon ha-icon{--mdc-icon-size:31px}
+    .hidden-chips{margin-block-start:18px}.hidden-chips>h3{margin:0 0 8px}
     .scanner-requirements,.scanner-target-card,.simulation-card,.scanner-defaults{margin-top:16px}.scanner-requirements{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:start;gap:14px}.scanner-requirements>ha-icon{--mdc-icon-size:34px;color:var(--primary-color)}.scanner-requirements>div{display:flex;flex-direction:column;align-items:flex-start;gap:10px}.scanner-requirements p{color:var(--secondary-text-color);line-height:1.55}.scanner-requirements .ha-button{text-decoration:none}.scanner-default-grid{grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}.scanner-route-fields{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}.active-target{display:flex;align-items:center;gap:14px;padding:14px;border-left:4px solid var(--success-color,#43a047);border-radius:8px;background:color-mix(in srgb,var(--success-color,#43a047) 10%,transparent)}.active-target.inactive{border-left-color:var(--secondary-text-color);background:var(--secondary-background-color)}.active-target>ha-icon{--mdc-icon-size:30px;color:var(--success-color,#43a047)}.active-target.inactive>ha-icon{color:var(--secondary-text-color)}.active-target>div{display:flex;flex:1;flex-direction:column;gap:4px}.active-target small{color:var(--secondary-text-color)}.scanner-heading{margin-top:26px}.scanner-heading>div>p{margin-top:4px}.scanner-heading code{font-size:13px}.scanner-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;min-height:82px;border-bottom:1px solid var(--divider-color)}.scanner-row:last-child,.history-row:last-child{border-bottom:0}.scanner-row.disabled{opacity:.62}.scanner-icon{display:grid;place-items:center;width:48px;height:48px;margin-left:14px;border-radius:50%;color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 13%,transparent)}.scanner-open{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-height:80px;padding:10px 14px;border:0;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.scanner-open:hover{background:var(--secondary-background-color)}.scanner-open small,.scanner-open span{color:var(--secondary-text-color)}.scanner-state{margin-right:8px;padding:4px 8px;border-radius:12px;color:var(--secondary-text-color);background:var(--secondary-background-color);font-size:12px}.scanner-state.enabled{color:var(--success-color,#43a047);background:color-mix(in srgb,var(--success-color,#43a047) 12%,transparent)}.simulation-grid{display:grid;grid-template-columns:repeat(3,minmax(150px,1fr));column-gap:16px;row-gap:20px;align-items:end}.simulation-grid>.field{margin-top:0}.scanner-route-fields{margin-top:14px}.simulation-result{display:flex;align-items:center;gap:9px;margin-top:14px;padding:11px 13px;border-left:4px solid var(--error-color);background:color-mix(in srgb,var(--error-color) 10%,transparent)}.simulation-result.success{border-left-color:var(--success-color,#43a047);background:color-mix(in srgb,var(--success-color,#43a047) 10%,transparent)}.simulation-result.warning{border-left-color:var(--warning-color,#f0a000);background:color-mix(in srgb,var(--warning-color,#f0a000) 10%,transparent)}.scan-history-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:14px 0;border-bottom:1px solid var(--divider-color)}.scan-history-tabs button{display:flex;align-items:center;gap:8px;padding:11px 16px;border:0;border-bottom:3px solid transparent;color:var(--secondary-text-color);background:transparent;cursor:pointer}.scan-history-tabs button.active{border-bottom-color:var(--primary-color);color:var(--primary-color)}.scan-history-tabs ha-icon{--mdc-icon-size:21px}.label-tabs button>span{min-width:24px;padding:2px 7px;border-radius:999px;background:var(--secondary-background-color);font-size:12px}.todo-due-fields{grid-template-columns:minmax(150px,1fr) minmax(110px,.65fr)}.todo-recurrence-fields{grid-template-columns:minmax(100px,1fr) minmax(120px,1fr)}.scan-pagination{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:14px;margin:12px 0 24px;color:var(--secondary-text-color);font-size:13px}.scan-pagination label,.scan-pagination>div{display:flex;align-items:center;gap:8px}.scan-pagination select{min-height:34px;padding:4px 28px 4px 9px;border:1px solid var(--divider-color);border-radius:6px;color:var(--primary-text-color);background:var(--card-background-color)}.scan-pagination .icon-button:disabled{opacity:.35;cursor:default}.history-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:start;gap:12px;padding:14px;border-bottom:1px solid var(--divider-color)}.history-status{display:grid;place-items:center;width:38px;height:38px;border-radius:50%;color:var(--error-color);background:color-mix(in srgb,var(--error-color) 12%,transparent)}.history-status.success{color:var(--success-color,#43a047);background:color-mix(in srgb,var(--success-color,#43a047) 12%,transparent)}.history-status.warning{color:var(--warning-color,#f0a000);background:color-mix(in srgb,var(--warning-color,#f0a000) 12%,transparent)}.history-status.neutral{color:var(--secondary-text-color);background:var(--secondary-background-color)}.history-main{display:flex;flex-direction:column;gap:3px}.history-main small,.history-main span,.history-main em{color:var(--secondary-text-color);font-size:13px}.history-main em{margin-top:3px}.history-row>code{color:var(--secondary-text-color);font-size:12px}.pending-history-row>.row-actions{display:flex;align-items:center;gap:5px}.pending-scan-notice{display:flex;align-items:flex-start;gap:11px;margin:4px 0 12px;padding:11px 13px;border-left:4px solid var(--warning-color,#f0a000);border-radius:6px;background:color-mix(in srgb,var(--warning-color,#f0a000) 12%,transparent)}.pending-scan-notice>ha-icon{color:var(--warning-color,#f0a000)}.pending-scan-notice>div{display:flex;flex-direction:column;gap:3px}.pending-scan-notice span{color:var(--secondary-text-color);font-size:13px;line-height:1.45}.compact-setting{margin-top:8px}.scanner-dialog{width:min(620px,100%)}
     .category-order-controls{display:grid;grid-template-columns:minmax(240px,360px) minmax(0,1fr);align-items:center;gap:18px;margin-bottom:14px;padding:16px}.category-order-selectors{display:grid;gap:10px}.category-order-controls label{display:flex;flex-direction:column;gap:6px;color:var(--secondary-text-color)}.category-order-controls select{min-height:46px;padding:0 12px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--secondary-background-color)}.category-order-controls p{display:flex;align-items:flex-start;gap:9px;margin:0;color:var(--secondary-text-color);line-height:1.45}.category-order-controls p ha-icon{flex:0 0 auto;color:var(--primary-color)}.category-order-state{grid-column:1/-1;display:inline-flex;align-items:center;gap:7px;width:max-content;max-width:100%;padding:6px 10px;border-radius:16px;color:var(--secondary-text-color);background:var(--secondary-background-color);font-size:13px}.category-order-state.custom{color:var(--warning-color,#f0a000);background:color-mix(in srgb,var(--warning-color,#f0a000) 13%,transparent)}.category-order-state ha-icon{--mdc-icon-size:18px}.category-order-row{display:grid;grid-template-columns:42px 58px minmax(0,1fr) 110px 92px;align-items:center;min-height:76px;border-bottom:1px solid var(--divider-color)}.category-order-row:last-child{border-bottom:0}.category-order-row.dragging{opacity:.45}.drag-handle{display:grid;place-items:center;height:100%;color:var(--secondary-text-color);cursor:grab}.drag-handle:active{cursor:grabbing}.category-order-name{display:flex;flex-direction:column;gap:4px;min-width:0}.category-order-name strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.category-order-name small{color:var(--secondary-text-color)}.category-position-field{display:flex;flex-direction:column;gap:3px;color:var(--secondary-text-color);font-size:12px}.category-position-field input{width:86px;min-height:40px;padding:0 8px;border:1px solid var(--divider-color);border-radius:6px;color:var(--primary-text-color);background:var(--secondary-background-color)}.category-order-arrows{display:flex}.category-order-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
     .favorite-overview{margin:0 0 22px}.favorite-overview-heading{display:flex;align-items:center;gap:11px;margin-bottom:10px}.favorite-overview-heading>ha-icon{color:#ffc107;--mdc-icon-size:27px}.favorite-overview-heading p{margin-top:3px;color:var(--secondary-text-color)}.favorite-shortcut-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}.favorite-shortcut{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;min-height:70px;border:1px solid var(--divider-color);border-radius:11px;background:var(--card-background-color);overflow:hidden}.favorite-shortcut>button:first-child{display:grid;grid-template-columns:38px minmax(0,1fr);align-items:center;gap:10px;min-height:68px;padding:9px 8px 9px 14px;border:0;color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.favorite-shortcut>button:first-child:hover{background:var(--secondary-background-color)}.favorite-shortcut>button:first-child>ha-icon{color:var(--primary-color)}.favorite-shortcut>button:first-child>span{display:flex;flex-direction:column;gap:3px;min-width:0}.favorite-shortcut strong,.favorite-shortcut small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.favorite-shortcut small{color:var(--secondary-text-color)}.favorite-shortcut.missing{opacity:.7}.overview-section-title{margin:26px 0 12px;font-size:18px;font-weight:600}.overview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.overview-card{display:flex;flex-direction:column;gap:16px;min-height:142px}.overview-card-head{display:flex;align-items:center;gap:14px}.overview-card-head>ha-icon{--mdc-icon-size:30px;color:var(--primary-color)}.overview-card.warning .overview-card-head>ha-icon{color:var(--warning-color,#f0a000)}.overview-card-head>div{display:flex;flex:1;align-items:baseline;justify-content:space-between;gap:12px}.overview-card-head span{color:var(--secondary-text-color)}.overview-card-head strong{font-size:28px;font-weight:500}.overview-card-details{display:flex;flex-wrap:wrap;gap:8px 20px;padding-top:13px;border-top:1px solid var(--divider-color)}.overview-card-details>span{display:flex;align-items:baseline;gap:7px}.overview-card-details small{color:var(--secondary-text-color);font-size:13px}.overview-card-details strong{font-size:14px}.overview-note{display:flex;align-items:flex-start;gap:10px;margin-top:18px;padding:4px 2px;color:var(--secondary-text-color);font-size:13px;line-height:1.5}.overview-note ha-icon{flex:0 0 auto;--mdc-icon-size:19px;color:var(--primary-color)}

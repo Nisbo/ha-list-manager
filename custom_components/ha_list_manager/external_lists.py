@@ -22,7 +22,7 @@ from .bring_quantity import (
 )
 from .const import EVENT_ITEMS_CHANGED
 from .database import HaListManagerDatabase
-from .models import ListItemRecord, ListRecord
+from .models import CategoryRecord, ListItemRecord, ListRecord, ProductRecord
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -128,6 +128,24 @@ class ExternalListManager:
                 self._public_item(item)
                 for item in await self._database.async_list_items(list_id)
             ]
+
+    async def async_set_product_list_category(
+        self,
+        product_id: str,
+        list_id: str,
+        category_id: str | None,
+        replace_existing: bool,
+        *,
+        use_available_category: bool = False,
+    ) -> tuple[ProductRecord, CategoryRecord | None, bool, str]:
+        """Set local product metadata after any in-flight reconciliation."""
+        # Reconciliation can replay the category from the item snapshot it read
+        # before updating a Bring item. Serialize the assignment with that work.
+        async with self._lock(list_id):
+            return await self._database.async_set_product_list_category(
+                product_id, list_id, category_id, replace_existing,
+                use_available_category=use_available_category,
+            )
 
     async def async_create_item(
         self,

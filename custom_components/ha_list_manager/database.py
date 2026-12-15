@@ -1349,6 +1349,7 @@ class HaListManagerDatabase:
         list_id: str,
         category_id: str | None,
         replace_existing: bool,
+        use_available_category: bool = False,
     ) -> tuple[ProductRecord, CategoryRecord | None, bool, str]:
         """Set one product's category override for a concrete list."""
         return await self._async_run(
@@ -1357,6 +1358,7 @@ class HaListManagerDatabase:
             list_id,
             category_id,
             replace_existing,
+            use_available_category,
         )
 
     async def async_list_categories(
@@ -1388,6 +1390,16 @@ class HaListManagerDatabase:
     ) -> CategoryRecord | None:
         """Return the category selected by an automatic item-name rule."""
         return await self._async_run(self._resolve_category_rule, list_id, name)
+
+    async def async_update_category_rule(
+        self, rule_id: str, expected_pattern: str, pattern: str
+    ) -> None:
+        """Update a single rule while preserving its identity and markers."""
+        await self._async_run(self._update_category_rule, rule_id, expected_pattern, pattern)
+
+    async def async_list_category_rule_entries(self, list_id: str) -> list[dict[str, str]]:
+        """Return named shopping shortcuts from the list's applicable rules."""
+        return await self._async_run(self._list_category_rule_entries, list_id)
 
     async def async_resolve_chip_categories(
         self, list_id: str, candidates: list[dict[str, str | None]]
@@ -1514,6 +1526,14 @@ class HaListManagerDatabase:
     async def async_list_chips(self, list_id: str | None = None) -> list[ChipRecord]:
         """Return all chips or the effective chips for one list."""
         return await self._async_run(self._list_chips, list_id)
+
+    async def async_list_hidden_chips(self, list_id: str | None = None) -> list[dict[str, str]]:
+        return await self._async_run(self._list_hidden_chips, list_id)
+
+    async def async_set_hidden_chip(
+        self, list_id: str, target_type: str, target_id: str, hidden: bool
+    ) -> None:
+        await self._async_run(self._set_hidden_chip, list_id, target_type, target_id, hidden)
 
     async def async_create_chip(
         self, *, name: str, color: str | None, scope: str = "global",
@@ -2299,11 +2319,60 @@ class HaListManagerDatabase:
                     watchlist.add_watch_timestamps(connection)
                 if version < 17:
                     watchlist.create_continue_schema(connection)
+                if version < 18:
+                    self._upgrade_important_chip_targets(connection)
+                if version < 19:
+                    self._create_hidden_chip_schema(connection)
                 connection.execute(
                     "UPDATE schema_metadata SET value = ? WHERE key = 'schema_version'",
                     (str(DATABASE_SCHEMA_VERSION),),
                 )
             self._prune_alexa_tombstones_in(connection, self._now())
+
+    @staticmethod
+    def _create_hidden_chip_schema(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hidden_chip_assignments (
+                list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+                chip_id TEXT REFERENCES chips(id) ON DELETE CASCADE,
+                product_id TEXT REFERENCES products(id) ON DELETE CASCADE,
+                rule_id TEXT REFERENCES category_rules(id) ON DELETE CASCADE,
+                CHECK ((chip_id IS NOT NULL) + (product_id IS NOT NULL) + (rule_id IS NOT NULL) = 1),
+                UNIQUE(list_id, chip_id),
+                UNIQUE(list_id, product_id),
+                UNIQUE(list_id, rule_id)
+            )
+            """
+        )
+
+    @staticmethod
+    def _create_important_chip_schema(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            CREATE TABLE important_chip_assignments (
+                list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+                target_type TEXT NOT NULL CHECK (target_type IN ('chip', 'product', 'category_rule')),
+                target_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (list_id, target_type, target_id)
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX important_chip_assignments_list_idx "
+            "ON important_chip_assignments(list_id, created_at)"
+        )
+
+    def _upgrade_important_chip_targets(self, connection: sqlite3.Connection) -> None:
+        connection.execute("ALTER TABLE important_chip_assignments RENAME TO old_important_chip_assignments")
+        connection.execute("DROP INDEX important_chip_assignments_list_idx")
+        self._create_important_chip_schema(connection)
+        connection.execute(
+            "INSERT INTO important_chip_assignments(list_id, target_type, target_id, created_at) "
+            "SELECT list_id, target_type, target_id, created_at FROM old_important_chip_assignments"
+        )
+        connection.execute("DROP TABLE old_important_chip_assignments")
 
     @staticmethod
     def _create_entity_scanner_schema(connection):
@@ -2573,15 +2642,7 @@ CREATE TABLE chips (
                 )
             );
 
-CREATE TABLE important_chip_assignments (
-                list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
-                target_type TEXT NOT NULL CHECK (target_type IN ('chip', 'product')),
-                target_id TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (list_id, target_type, target_id)
-            );
-CREATE INDEX important_chip_assignments_list_idx
-    ON important_chip_assignments(list_id, created_at);
+
 
 CREATE TABLE dishes (
                 id TEXT PRIMARY KEY,
@@ -2914,6 +2975,8 @@ CREATE UNIQUE INDEX chips_list_name_unique ON chips(list_id, priority_name) WHER
         self._create_inventory_restock_transfers_schema(connection)
         self._create_list_scripts_schema(connection)
         self._create_alexa_schema(connection)
+        self._create_important_chip_schema(connection)
+        self._create_hidden_chip_schema(connection)
         self._create_alexa_outbox_schema(connection)
         self._create_label_filters_schema(connection)
         self._create_completed_cleanup_schema(connection)
@@ -5965,25 +6028,21 @@ WHERE registry_entry_id IS NOT NULL;
                 (self._now(), product_id),
             )
 
-    def _remember_item_product_category(
-        self,
-        connection: sqlite3.Connection,
-        list_id: str,
-        product_id: str | None,
-        category_id: str | None,
+    def _local_shopping_category(
+        self, connection: sqlite3.Connection, list_id: str, category_id: str | None,
+        *, allow_bring: bool = False,
     ) -> tuple[str, str]:
-        """Store the saved item's default only in this product/list context."""
+        """Get or copy a category available to this shopping list."""
         target = connection.execute(
             "SELECT list_type, provider, use_global_categories, use_type_categories "
             "FROM lists WHERE id = ?", (list_id,),
         ).fetchone()
         if target is None:
             raise ListNotFoundError(list_id)
-        if target["list_type"] != "shopping" or target["provider"] != "local":
+        if target["list_type"] != "shopping" or (
+            target["provider"] != "local" and not (allow_bring and target["provider"] == "bring")
+        ):
             raise ValueError(localized_text("backend.local_shopping_target_required"))
-        if product_id is None:
-            raise ProductNotFoundError(product_id)
-        self._require_product(connection, product_id)
         category = connection.execute(
             "SELECT * FROM categories WHERE id = ?", (category_id,),
         ).fetchone()
@@ -6007,6 +6066,20 @@ WHERE registry_entry_id IS NOT NULL;
                 (local_id, category["name"], list_id, category["icon"],
                  category["color"], category["position"], now, now),
             )
+        return local_id, local["name"] if local else category["name"]
+
+    def _remember_item_product_category(
+        self,
+        connection: sqlite3.Connection,
+        list_id: str,
+        product_id: str | None,
+        category_id: str | None,
+    ) -> tuple[str, str]:
+        """Store the saved item's default only in this product/list context."""
+        if product_id is None:
+            raise ProductNotFoundError(product_id)
+        self._require_product(connection, product_id)
+        local_id, local_name = self._local_shopping_category(connection, list_id, category_id)
         # Unlike category administration, this opt-in save must never move
         # sibling entries or overwrite the product's broader defaults.
         connection.execute(
@@ -6019,7 +6092,7 @@ WHERE registry_entry_id IS NOT NULL;
             "INSERT INTO product_category_assignments(product_id, category_id) VALUES (?, ?)",
             (product_id, local_id),
         )
-        return local_id, local["name"] if local else category["name"]
+        return local_id, local_name
 
     @staticmethod
     def _resolve_item_category(
@@ -6396,9 +6469,12 @@ WHERE registry_entry_id IS NOT NULL;
         list_id: str,
         category_id: str | None,
         replace_existing: bool,
+        use_available_category: bool = False,
     ) -> tuple[ProductRecord, CategoryRecord | None, bool, str]:
         """Replace only the list-specific product category and synchronize live rows."""
         with self._connect() as connection:
+            if use_available_category:
+                connection.execute("BEGIN IMMEDIATE")
             self._require_product(connection, product_id)
             list_row = connection.execute(
                 "SELECT list_type FROM lists WHERE id = ?", (list_id,)
@@ -6410,7 +6486,7 @@ WHERE registry_entry_id IS NOT NULL;
                     localized_text("backend.todo_product_categories_unavailable")
                 )
             target_row = None
-            if category_id is not None:
+            if category_id is not None and not use_available_category:
                 target_row = connection.execute(
                     "SELECT * FROM categories WHERE id = ? AND scope = 'list' AND list_id = ?",
                     (category_id, list_id),
@@ -6445,6 +6521,13 @@ WHERE registry_entry_id IS NOT NULL;
                     )
                     return product, current, False, list_row["list_type"]
 
+            if use_available_category and category_id is not None:
+                category_id, category_name = self._local_shopping_category(
+                    connection, list_id, category_id, allow_bring=True
+                )
+            else:
+                category_name = target_row["name"] if target_row is not None else None
+
             connection.execute(
                 """
                 DELETE FROM product_category_assignments
@@ -6459,7 +6542,7 @@ WHERE registry_entry_id IS NOT NULL;
                     "INSERT INTO product_category_assignments(product_id, category_id) VALUES (?, ?)",
                     (product_id, category_id),
                 )
-                resolved_id, resolved_name = category_id, target_row["name"]
+                resolved_id, resolved_name = category_id, category_name
             else:
                 resolved_id, resolved_name = self._resolve_product_category_for_list(
                     connection, product_id, list_id
@@ -6576,6 +6659,42 @@ WHERE registry_entry_id IS NOT NULL;
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def _update_category_rule(self, rule_id: str, expected_pattern: str, pattern: str) -> None:
+        normalized = self._normalize_category_rules([pattern])
+        if not normalized:
+            raise ValueError(localized_text("errors.rule_word_required"))
+        pattern = normalized[0]
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT rules.pattern, categories.*
+                FROM category_rules AS rules
+                JOIN categories ON categories.id = rules.category_id
+                WHERE rules.id = ?
+                """,
+                (rule_id,),
+            ).fetchone()
+            if row is None:
+                raise CategoryNotFoundError(rule_id)
+            if row["pattern"] != expected_pattern:
+                raise ValueError(localized_text("backend.category_rule_changed"))
+            others = connection.execute(
+                "SELECT pattern FROM category_rules WHERE category_id = ? AND id != ?",
+                (row["id"], rule_id),
+            ).fetchall()
+            if any(other["pattern"].casefold() == pattern.casefold() for other in others):
+                raise ValueError(localized_text(
+                    "backend.category_rule_overlap", p0=pattern, p1=pattern, p2=row["name"]
+                ))
+            self._ensure_category_rules_unique_in_scope(
+                connection, row["id"], [pattern], row["scope"], row["list_type"], row["list_id"]
+            )
+            connection.execute(
+                "UPDATE category_rules SET pattern = ?, updated_at = ? WHERE id = ?",
+                (pattern, self._now(), rule_id),
+            )
+
     def _replace_category_rules(
         self, category_id: str, patterns: list[str]
     ) -> list[dict[str, Any]]:
@@ -6626,6 +6745,11 @@ WHERE registry_entry_id IS NOT NULL;
                     now,
                 ),
             )
+        removed_patterns = existing.keys() - {pattern.casefold() for pattern in normalized}
+        connection.executemany(
+            "DELETE FROM important_chip_assignments WHERE target_type = 'category_rule' AND target_id = ?",
+            [(existing[pattern]["id"],) for pattern in removed_patterns],
+        )
         rows = connection.execute(
             "SELECT id, category_id, pattern, position, created_at, updated_at "
             "FROM category_rules WHERE category_id = ? ORDER BY position",
@@ -7041,6 +7165,11 @@ WHERE registry_entry_id IS NOT NULL;
                 "UPDATE inventory_groups SET category_id = NULL, category = NULL, updated_at = ? "
                 "WHERE category_id = ?",
                 (now, category_id),
+            )
+            connection.execute(
+                "DELETE FROM important_chip_assignments WHERE target_type = 'category_rule' "
+                "AND target_id IN (SELECT id FROM category_rules WHERE category_id = ?)",
+                (category_id,),
             )
             cursor = connection.execute(
                 "DELETE FROM categories WHERE id = ?", (category_id,)
@@ -7992,6 +8121,69 @@ WHERE registry_entry_id IS NOT NULL;
                 "created": created, "updated": updated,
             }
 
+    def _list_hidden_chips(self, list_id: str | None = None) -> list[dict[str, str]]:
+        with self._connect() as connection:
+            if list_id is not None:
+                self._require_list(connection, list_id)
+            rows = connection.execute(
+                """
+                SELECT hidden.list_id,
+                    CASE WHEN hidden.chip_id IS NOT NULL THEN 'chip'
+                         WHEN hidden.product_id IS NOT NULL THEN 'product'
+                         ELSE 'category_rule' END AS target_type,
+                    COALESCE(hidden.chip_id, hidden.product_id, hidden.rule_id) AS target_id,
+                    COALESCE(chips.name, products.name, category_rules.pattern) AS name,
+                    COALESCE(chips.scope, '') AS source_scope
+                FROM hidden_chip_assignments AS hidden
+                LEFT JOIN chips ON chips.id = hidden.chip_id
+                LEFT JOIN products ON products.id = hidden.product_id
+                LEFT JOIN category_rules ON category_rules.id = hidden.rule_id
+                WHERE (? IS NULL OR hidden.list_id = ?)
+                ORDER BY name COLLATE NOCASE, target_type, target_id
+                """,
+                (list_id, list_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _set_hidden_chip(self, list_id: str, target_type: str, target_id: str, hidden: bool) -> None:
+        column = {"chip": "chip_id", "product": "product_id", "category_rule": "rule_id"}.get(target_type)
+        if column is None:
+            raise ChipNotFoundError(target_id)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            list_row = self._category_rule_list(connection, list_id)
+            if not hidden:
+                connection.execute(
+                    f"DELETE FROM hidden_chip_assignments WHERE list_id = ? AND {column} = ?",
+                    (list_id, target_id),
+                )
+                return
+            if list_row["list_type"] not in ("shopping", "bring"):
+                raise ValueError(localized_text("backend.chip_list_type_mismatch"))
+            if target_type == "chip":
+                chip = connection.execute("SELECT * FROM chips WHERE id = ?", (target_id,)).fetchone()
+                if chip is None or chip["chip_kind"] != "entry" or not (
+                    chip["scope"] == "list" and chip["list_id"] == list_id
+                    or chip["scope"] == "list_type" and chip["list_type"] == list_row["list_type"]
+                    and list_row["use_type_chips"]
+                    or chip["scope"] == "global" and list_row["use_global_chips"]
+                ):
+                    raise ChipNotFoundError(target_id)
+            elif target_type == "product":
+                self._require_product(connection, target_id)
+                if self._resolve_product_category_for_list(connection, target_id, list_id)[0] is None:
+                    raise ChipNotFoundError(target_id)
+            elif not any(
+                row["rule_id"] == target_id and "*" not in row["pattern"]
+                for row in self._category_rule_rows(connection, list_id, list_row)
+            ):
+                raise ChipNotFoundError(target_id)
+            connection.execute(
+                f"INSERT INTO hidden_chip_assignments(list_id, {column}) VALUES (?, ?) "
+                f"ON CONFLICT(list_id, {column}) DO NOTHING",
+                (list_id, target_id),
+            )
+
     def _list_important_chip_assignments(
         self, list_id: str
     ) -> list[dict[str, str]]:
@@ -8007,6 +8199,9 @@ WHERE registry_entry_id IS NOT NULL;
                     )) OR
                     (target_type = 'product' AND EXISTS (
                         SELECT 1 FROM products WHERE products.id = assignments.target_id
+                    )) OR
+                    (target_type = 'category_rule' AND EXISTS (
+                        SELECT 1 FROM category_rules WHERE category_rules.id = assignments.target_id
                     ))
                 )
                 ORDER BY created_at, target_type, target_id
@@ -8021,25 +8216,29 @@ WHERE registry_entry_id IS NOT NULL;
     def _set_important_chip_assignment(
         self, list_id: str, target_type: str, target_id: str, important: bool
     ) -> None:
-        if target_type not in {"chip", "product"}:
+        tables = {"chip": "chips", "product": "products", "category_rule": "category_rules"}
+        if target_type not in tables:
             raise ValueError(localized_text("backend.important_chip_target_invalid"))
         with self._connect() as connection:
-            self._require_list(connection, list_id)
-            list_row = connection.execute(
-                "SELECT list_type FROM lists WHERE id = ?", (list_id,)
-            ).fetchone()
-            table = "chips" if target_type == "chip" else "products"
-            target_row = connection.execute(
-                f"SELECT * FROM {table} WHERE id = ?", (target_id,)
-            ).fetchone()
-            if target_row is None:
-                if target_type == "chip":
+            list_row = self._category_rule_list(connection, list_id)
+            if target_type == "category_rule":
+                if list_row["list_type"] != "shopping" or not any(
+                    row["rule_id"] == target_id and "*" not in row["pattern"]
+                    for row in self._category_rule_rows(connection, list_id, list_row)
+                ):
                     raise ChipNotFoundError(target_id)
-                raise ProductNotFoundError(target_id)
-            if target_type == "chip":
-                expected_kind = "todo_template" if list_row["list_type"] == "todo" else "entry"
-                if target_row["chip_kind"] != expected_kind:
-                    raise ValueError(localized_text("backend.chip_list_type_mismatch"))
+            else:
+                target_row = connection.execute(
+                    f"SELECT * FROM {tables[target_type]} WHERE id = ?", (target_id,)
+                ).fetchone()
+                if target_row is None:
+                    if target_type == "chip":
+                        raise ChipNotFoundError(target_id)
+                    raise ProductNotFoundError(target_id)
+                if target_type == "chip":
+                    expected_kind = "todo_template" if list_row["list_type"] == "todo" else "entry"
+                    if target_row["chip_kind"] != expected_kind:
+                        raise ValueError(localized_text("backend.chip_list_type_mismatch"))
             if important:
                 connection.execute(
                     "INSERT OR IGNORE INTO important_chip_assignments("
@@ -9968,20 +10167,63 @@ WHERE registry_entry_id IS NOT NULL;
                 resolved[key] = self._category_record_from_row(row) if row else None
         return resolved
 
+    def _list_category_rule_entries(self, list_id: str) -> list[dict[str, str]]:
+        """Use literal rules as names and resolve their actual destination."""
+        with self._connect() as connection:
+            list_row = self._category_rule_list(connection, list_id)
+            if list_row["list_type"] != "shopping":
+                return []
+            rows = self._category_rule_rows(connection, list_id, list_row)
+            ordered = sorted(rows, key=self._category_rule_rank, reverse=True)
+            literal_rules: dict[str, sqlite3.Row] = {}
+            wildcard_rules = []
+            for row in ordered:
+                pattern = row["pattern"]
+                if "*" in pattern:
+                    wildcard_rules.append(row)
+                else:
+                    literal_rules.setdefault(" ".join(pattern.casefold().split()), row)
+            effective_ids: dict[str, str] = {}
+            entries = []
+            for row in literal_rules.values():
+                name = row["pattern"]
+                rank = self._category_rule_rank(row)
+                winner = row
+                for wildcard in wildcard_rules:
+                    if self._category_rule_rank(wildcard) <= rank:
+                        break
+                    if self._category_rule_matches(wildcard["pattern"], name):
+                        winner = wildcard
+                        break
+                category_name = winner["name"]
+                if category_name not in effective_ids:
+                    effective_ids[category_name] = self._effective_rule_category(
+                        connection, list_id, list_row, winner
+                    )["id"]
+                entries.append({
+                    "id": row["rule_id"], "name": name,
+                    "category_id": effective_ids[category_name],
+                    "source_name": row["name"], "source_scope": row["scope"],
+                })
+        return entries
+
     @staticmethod
-    def _resolve_category_rule_for_list(
-        connection: sqlite3.Connection, list_id: str, name: str
-    ) -> tuple[str | None, str | None]:
-        """Resolve the strongest visible automatic rule for a new list item."""
+    def _category_rule_list(connection: sqlite3.Connection, list_id: str) -> sqlite3.Row:
         list_row = connection.execute(
-            "SELECT list_type, use_global_categories, use_type_categories "
+            "SELECT list_type, use_global_categories, use_type_categories, use_global_chips, use_type_chips "
             "FROM lists WHERE id = ?", (list_id,)
         ).fetchone()
         if list_row is None:
             raise ListNotFoundError(list_id)
-        rows = connection.execute(
+        return list_row
+
+    @staticmethod
+    def _category_rule_rows(
+        connection: sqlite3.Connection, list_id: str, list_row: sqlite3.Row
+    ) -> list[sqlite3.Row]:
+        return connection.execute(
             """
-            SELECT rules.pattern, rules.position AS rule_position,
+            SELECT rules.id AS rule_id, rules.pattern, rules.position AS rule_position,
                    categories.*
             FROM category_rules AS rules
             JOIN categories ON categories.id = rules.category_id
@@ -9998,22 +10240,21 @@ WHERE registry_entry_id IS NOT NULL;
                 int(bool(list_row["use_global_categories"])),
             ),
         ).fetchall()
-        matches = [
-            row for row in rows
-            if HaListManagerDatabase._category_rule_matches(row["pattern"], name)
-        ]
-        if not matches:
-            return None, None
+
+    @staticmethod
+    def _category_rule_rank(row: sqlite3.Row) -> tuple[int, int, int, int]:
         scope_rank = {"global": 1, "list_type": 2, "list": 3}
-        winner = max(
-            matches,
-            key=lambda row: (
-                scope_rank[row["scope"]],
-                int("*" not in row["pattern"]),
-                len(row["pattern"].replace("*", "")),
-                -int(row["rule_position"]),
-            ),
+        return (
+            scope_rank[row["scope"]],
+            int("*" not in row["pattern"]),
+            len(row["pattern"].replace("*", "")),
+            -int(row["rule_position"]),
         )
+
+    @staticmethod
+    def _effective_rule_category(
+        connection: sqlite3.Connection, list_id: str, list_row: sqlite3.Row, winner: sqlite3.Row
+    ) -> sqlite3.Row:
         effective = connection.execute(
             """
             SELECT * FROM categories
@@ -10034,7 +10275,23 @@ WHERE registry_entry_id IS NOT NULL;
                 int(bool(list_row["use_global_categories"])),
             ),
         ).fetchone()
-        selected = effective or winner
+        return effective or winner
+
+    @staticmethod
+    def _resolve_category_rule_for_list(
+        connection: sqlite3.Connection, list_id: str, name: str
+    ) -> tuple[str | None, str | None]:
+        """Resolve the strongest visible automatic rule for a new list item."""
+        list_row = HaListManagerDatabase._category_rule_list(connection, list_id)
+        rows = HaListManagerDatabase._category_rule_rows(connection, list_id, list_row)
+        winner = max(
+            (row for row in rows if HaListManagerDatabase._category_rule_matches(row["pattern"], name)),
+            key=HaListManagerDatabase._category_rule_rank,
+            default=None,
+        )
+        if winner is None:
+            return None, None
+        selected = HaListManagerDatabase._effective_rule_category(connection, list_id, list_row, winner)
         return selected["id"], selected["name"]
 
     @staticmethod

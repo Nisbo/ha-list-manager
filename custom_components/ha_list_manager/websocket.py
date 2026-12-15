@@ -358,6 +358,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_list_categories)
     websocket_api.async_register_command(hass, websocket_list_category_rules)
     websocket_api.async_register_command(hass, websocket_set_category_rules)
+    websocket_api.async_register_command(hass, websocket_update_category_rule)
     websocket_api.async_register_command(hass, websocket_resolve_category_rule)
     websocket_api.async_register_command(hass, websocket_resolve_chip_categories)
     websocket_api.async_register_command(hass, websocket_create_category)
@@ -384,6 +385,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_delete_label_filter)
     websocket_api.async_register_command(hass, websocket_list_important_chips)
     websocket_api.async_register_command(hass, websocket_set_important_chip)
+    websocket_api.async_register_command(hass, websocket_set_hidden_chip)
     websocket_api.async_register_command(hass, websocket_list_inventory_lists)
     websocket_api.async_register_command(hass, websocket_list_inventory)
     websocket_api.async_register_command(hass, websocket_inventory_options)
@@ -2362,6 +2364,7 @@ async def websocket_list_category_products(
         probatio.Required("list_id"): str,
         probatio.Required("category_id"): probatio.Any(str, None),
         probatio.Optional("replace_existing", default=False): bool,
+        probatio.Optional("use_available_category", default=False): bool,
     }
 )
 async def websocket_set_product_list_category(
@@ -2371,12 +2374,16 @@ async def websocket_set_product_list_category(
 ) -> None:
     """Set one list-specific product category without rewriting other scopes."""
     try:
+        runtime = _runtime(hass)
+        list_record = await runtime.database.async_get_list(msg["list_id"])
+        manager = runtime.external_lists if list_record.provider == "bring" else runtime.database
         product, previous, changed, list_type = (
-            await _runtime(hass).database.async_set_product_list_category(
+            await manager.async_set_product_list_category(
                 msg["product_id"],
                 msg["list_id"],
                 msg["category_id"],
                 msg["replace_existing"],
+                use_available_category=msg.get("use_available_category", False),
             )
         )
     except ValueError as error:
@@ -2907,6 +2914,33 @@ async def websocket_set_category_rules(
     connection.send_result(msg["id"], {"rules": rules})
 
 
+@websocket_api.require_admin
+@localized_command(
+    {
+        probatio.Required("type"): f"{DOMAIN}/categories/rules/update",
+        probatio.Required("rule_id"): str,
+        probatio.Required("expected_pattern"): str,
+        probatio.Required("pattern"): str,
+    }
+)
+async def websocket_update_category_rule(hass, connection, msg):
+    """Edit one category rule from its existing definition."""
+    try:
+        await _runtime(hass).database.async_update_category_rule(
+            _clean_text(msg["rule_id"], maximum=64, required=True),
+            _clean_text(msg["expected_pattern"], maximum=200, required=True),
+            _clean_text(msg["pattern"], maximum=100, required=True),
+        )
+    except CategoryNotFoundError:
+        _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.category_not_found"))
+        return
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    _fire_lists_changed(hass)
+    connection.send_result(msg["id"])
+
+
 @localized_command(
     {
         probatio.Required("type"): f"{DOMAIN}/categories/rules/resolve",
@@ -3162,6 +3196,7 @@ async def websocket_delete_category(
         probatio.Optional("scope"): probatio.In(("global", "list_type", "list")),
         probatio.Optional("list_type"): str,
         probatio.Optional("list_id"): str,
+        probatio.Optional("include_rule_entries"): bool,
     }
 )
 async def websocket_get_category_order(
@@ -3175,6 +3210,7 @@ async def websocket_get_category_order(
     if "scope" in msg and not connection.user.is_admin:
         _send_error(connection, msg["id"], "unauthorized", localized_text("errors.unauthorized"))
         return
+    rule_entries = None
     try:
         database = _runtime(hass).database
         if "scope" in msg:
@@ -3187,6 +3223,8 @@ async def websocket_get_category_order(
             list_id = _clean_text(msg.get("list_id"), maximum=64, required=True)
             categories = await database.async_get_category_order(list_id)
             custom = await database.async_has_custom_category_order(list_id)
+            if msg.get("include_rule_entries"):
+                rule_entries = await database.async_list_category_rule_entries(list_id)
     except ValueError as error:
         _send_input_error(connection, msg, error)
         return
@@ -3198,6 +3236,7 @@ async def websocket_get_category_order(
         {
             "categories": [category.as_dict() for category in categories],
             "custom": custom,
+            **({"rule_entries": rule_entries} if rule_entries is not None else {}),
         },
     )
 
@@ -3430,11 +3469,39 @@ async def websocket_list_chips(
     if not _require_list_context(connection, msg):
         return
     try:
-        chips = await _runtime(hass).database.async_list_chips(msg.get("list_id"))
+        database = _runtime(hass).database
+        chips = await database.async_list_chips(msg.get("list_id"))
+        hidden = await database.async_list_hidden_chips(msg.get("list_id"))
     except ListNotFoundError:
         _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("backend.list_not_found"))
         return
-    connection.send_result(msg["id"], {"chips": [chip.as_dict() for chip in chips]})
+    connection.send_result(msg["id"], {"chips": [chip.as_dict() for chip in chips], "hidden": hidden})
+
+
+@websocket_api.require_admin
+@localized_command(
+    {
+        probatio.Required("type"): f"{DOMAIN}/chips/hidden/set",
+        probatio.Required("list_id"): str,
+        probatio.Required("target_type"): probatio.In({"chip", "product", "category_rule"}),
+        probatio.Required("target_id"): str,
+        probatio.Required("hidden"): bool,
+    }
+)
+async def websocket_set_hidden_chip(hass, connection, msg) -> None:
+    """Hide or restore a quick-entry chip in one shopping list."""
+    try:
+        await _runtime(hass).database.async_set_hidden_chip(
+            msg["list_id"], msg["target_type"], msg["target_id"], msg["hidden"]
+        )
+    except (ListNotFoundError, ChipNotFoundError, ProductNotFoundError):
+        _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("backend.chip_not_found"))
+        return
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    hass.bus.async_fire(EVENT_ITEMS_CHANGED, {"list_id": msg["list_id"], "chip_visibility": True})
+    connection.send_result(msg["id"])
 
 
 @localized_command(
@@ -3793,7 +3860,7 @@ async def websocket_list_important_chips(
     {
         probatio.Required("type"): f"{DOMAIN}/chips/important/set",
         probatio.Required("list_id"): str,
-        probatio.Required("target_type"): probatio.In({"chip", "product"}),
+        probatio.Required("target_type"): probatio.In({"chip", "product", "category_rule"}),
         probatio.Required("target_id"): str,
         probatio.Required("important"): bool,
     }

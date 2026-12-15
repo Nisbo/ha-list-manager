@@ -97,6 +97,8 @@ def validate(path: Path) -> dict:
                     version = int(connection.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()[0])
                     if version not in range(1, DATABASE_SCHEMA_VERSION + 1):
                         raise BackupError(text('backup.version'))
+                    if version < 19:
+                        expected.execute("DROP TABLE hidden_chip_assignments")
                     if version < 17:
                         expected.execute("DROP TABLE watchlist_continue_positions")
                     if 11 <= version < 16:
