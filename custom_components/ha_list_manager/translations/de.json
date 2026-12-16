@@ -1,5 +1,25 @@
 {
   "title": "HA List Manager",
+  "services": {
+    "add_item": {
+      "name": "Artikel zur Einkaufsliste hinzufügen",
+      "description": "Fügt einen Artikel zu einer Einkaufsliste in HA List Manager hinzu.",
+      "fields": {
+        "list_id": {
+          "name": "Einkaufsliste",
+          "description": "Wähle die Liste aus, zu der du den Artikel hinzufügen möchtest."
+        },
+        "item": {
+          "name": "Artikelname",
+          "description": "Gib den Namen des Artikels ein."
+        },
+        "quantity": {
+          "name": "Menge",
+          "description": "Anzahl der hinzuzufügenden Stücke. Die Vorgabe ist 1."
+        }
+      }
+    }
+  },
   "config": {
     "step": {
       "user": {
@@ -9,6 +29,8 @@
     }
   },
   "common": {
+    "automation_shopping_list_required": "Wähle eine aktive Einkaufsliste in HA List Manager aus. Die ursprüngliche Liste wurde möglicherweise gelöscht oder deaktiviert.",
+    "automation_quantity_invalid": "Die Gesamtmenge darf höchstens 1.000.000 betragen.",
     "tvremote_control_unavailable": "Diese Steuerung ist derzeit nicht verfügbar.",
     "tvremote_control_failed": "Der Steuerbefehl konnte nicht ausgeführt werden.",
     "tvremote_station_save_failed": "Der Umschaltbefehl wurde gesendet, der Sender konnte aber nicht gespeichert werden.",
@@ -1718,6 +1740,10 @@
       "scanner": "EAN und Scanner"
     },
     "ui": {
+      "list_id": "Listen-ID",
+      "copy_list_id": "Listen-ID kopieren",
+      "list_id_copied": "Listen-ID kopiert.",
+      "list_id_copy_failed": "Kopieren war nicht möglich. Die Listen-ID ist zum manuellen Kopieren markiert.",
       "refocus_after_add": "Eingabefeld nach dem Hinzufügen fokussieren",
       "sync_in_progress": "Abgleich läuft …",
       "divider_top_spacing": "Abstand oberhalb der Trennlinie",
@@ -4057,6 +4083,15 @@
     }
   },
   "exceptions": {
+    "action_shopping_list": {
+      "message": "Wähle eine aktive Einkaufsliste in HA List Manager aus. Die ursprüngliche Liste wurde möglicherweise gelöscht oder deaktiviert."
+    },
+    "action_item_name": {
+      "message": "Gib einen Artikelnamen mit 1 bis 200 Zeichen ein."
+    },
+    "action_quantity": {
+      "message": "Die Menge muss eine ganze Zahl zwischen 1 und 1.000.000 sein."
+    },
     "backend_active_scanner_fixed_route_forbidden": {
       "message": "Scanner mit aktivem Ziel dürfen keine feste Liste oder Aktion haben"
     },

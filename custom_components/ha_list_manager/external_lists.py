@@ -163,39 +163,51 @@ class ExternalListManager:
         """Create a clean Bring item and keep HA-LM metadata locally."""
         async with self._lock(list_id):
             record = await self._require_bring_list(list_id)
-            before = await self._fetch_items(record)
-            if record.capitalize_first_letter and not product_id:
-                name = name[:1].upper() + name[1:]
-            remote_description = self._description_for_quantity(quantity, description)
-            await self._call_todo(
-                "add_item",
-                record.external_entity_id,
-                {"item": name, "description": remote_description},
+            return await self._create_item_locked(
+                record, name=name, description=description, quantity=quantity,
+                category_id=category_id, category=category, label_ids=label_ids,
+                product_id=product_id, offer_only=offer_only,
             )
-            after = await self._fetch_items(record)
-            external = self._find_created(before, after, name)
-            if external is None:
-                raise ExternalListError(
-                    localized_text("backend.bring_item_id_missing")
-                )
-            created = await self._database.async_create_item(
-                list_id,
-                name,
-                remote_description,
-                quantity,
-                category_id,
-                category,
-                None,
-                label_ids,
-                product_id,
-                self._uid(external),
-                offer_only=offer_only,
+
+    async def _create_item_locked(
+        self, record: ListRecord, *, name: str, description: str | None,
+        quantity: int, category_id: str | None, category: str | None,
+        label_ids: list[str], product_id: str | None, offer_only: bool = False,
+    ) -> ListItemRecord:
+        list_id = record.id
+        before = await self._fetch_items(record)
+        if record.capitalize_first_letter and not product_id:
+            name = name[:1].upper() + name[1:]
+        remote_description = self._description_for_quantity(quantity, description)
+        await self._call_todo(
+            "add_item",
+            record.external_entity_id,
+            {"item": name, "description": remote_description},
+        )
+        after = await self._fetch_items(record)
+        external = self._find_created(before, after, name)
+        if external is None:
+            raise ExternalListError(
+                localized_text("backend.bring_item_id_missing")
             )
-            await self._database.async_mark_external_sync_success(
-                list_id, changed=True
-            )
-            self._fire_changed(list_id)
-            return self._public_item(created)
+        created = await self._database.async_create_item(
+            list_id,
+            name,
+            remote_description,
+            quantity,
+            category_id,
+            category,
+            None,
+            label_ids,
+            product_id,
+            self._uid(external),
+            offer_only=offer_only,
+        )
+        await self._database.async_mark_external_sync_success(
+            list_id, changed=True
+        )
+        self._fire_changed(list_id)
+        return self._public_item(created)
 
     async def async_update_item(
         self, item_id: str, **updates: Any
@@ -204,49 +216,85 @@ class ExternalListManager:
         existing = await self._database.async_get_item(item_id)
         async with self._lock(existing.list_id):
             list_record = await self._require_bring_list(existing.list_id)
-            if not existing.external_uid:
-                await self._reconcile(list_record, await self._fetch_items(list_record))
-                existing = await self._database.async_get_item(item_id)
-            if not existing.external_uid:
-                raise ExternalListError(localized_text("backend.local_bring_id_missing"))
+            return await self._update_item_locked(list_record, existing, **updates)
 
-            before = await self._fetch_items(list_record)
-            name = str(updates["name"])
-            if list_record.capitalize_first_letter and not updates.get("product_id", existing.product_id):
-                name = name[:1].upper() + name[1:]
-                updates["name"] = name
-            quantity = int(updates["quantity"])
-            description = self._description_for_quantity(
-                quantity, updates.get("description")
-            )
-            service_data: dict[str, Any] = {
-                "item": existing.external_uid,
-                "status": "completed" if updates["completed"] else "needs_action",
-                "description": description,
-            }
-            if name != existing.name:
-                service_data["rename"] = name
-            await self._call_todo(
-                "update_item", list_record.external_entity_id, service_data
-            )
-            after = await self._fetch_items(list_record)
-            external_uid = existing.external_uid
-            if not any(self._uid(item) == external_uid for item in after):
-                renamed = self._find_created(before, after, name)
-                if renamed is None:
-                    raise ExternalListError(
-                        localized_text("backend.bring_changed_id_ambiguous")
-                    )
-                external_uid = self._uid(renamed)
+    async def _update_item_locked(
+        self, list_record: ListRecord, existing: ListItemRecord, *,
+        preserve_name: bool = False, **updates: Any,
+    ) -> ListItemRecord:
+        item_id = existing.id
+        if not existing.external_uid:
+            await self._reconcile(list_record, await self._fetch_items(list_record))
+            existing = await self._database.async_get_item(item_id)
+        if not existing.external_uid:
+            raise ExternalListError(localized_text("backend.local_bring_id_missing"))
 
-            updates["description"] = description
-            updates["external_uid"] = external_uid
-            updated = await self._database.async_update_item(item_id, **updates)
-            await self._database.async_mark_external_sync_success(
-                updated.list_id, changed=True
+        before = await self._fetch_items(list_record)
+        name = str(updates["name"])
+        if not preserve_name and list_record.capitalize_first_letter and not updates.get("product_id", existing.product_id):
+            name = name[:1].upper() + name[1:]
+            updates["name"] = name
+        quantity = int(updates["quantity"])
+        description = self._description_for_quantity(
+            quantity, updates.get("description")
+        )
+        service_data: dict[str, Any] = {
+            "item": existing.external_uid,
+            "status": "completed" if updates["completed"] else "needs_action",
+            "description": description,
+        }
+        if name != existing.name:
+            service_data["rename"] = name
+        await self._call_todo(
+            "update_item", list_record.external_entity_id, service_data
+        )
+        after = await self._fetch_items(list_record)
+        external_uid = existing.external_uid
+        if not any(self._uid(item) == external_uid for item in after):
+            renamed = self._find_created(before, after, name)
+            if renamed is None:
+                raise ExternalListError(
+                    localized_text("backend.bring_changed_id_ambiguous")
+                )
+            external_uid = self._uid(renamed)
+
+        updates["description"] = description
+        updates["external_uid"] = external_uid
+        updated = await self._database.async_update_item(item_id, **updates)
+        await self._database.async_mark_external_sync_success(
+            updated.list_id, changed=True
+        )
+        self._fire_changed(updated.list_id)
+        return self._public_item(updated)
+
+    async def async_add_automation_item(
+        self, list_id: str, name: str, quantity: int,
+    ) -> ListItemRecord:
+        """Resolve and add an item while serializing other Bring mutations."""
+        async with self._lock(list_id):
+            record = await self._require_bring_list(list_id)
+            if not record.enabled:
+                raise ValueError(localized_text("automation.shopping_list_required"))
+            if await self._reconcile(record, await self._fetch_items(record)):
+                self._fire_changed(list_id)
+            name, product_id, label_ids, existing = await self._database.async_resolve_automation_item(
+                list_id, name
             )
-            self._fire_changed(updated.list_id)
-            return self._public_item(updated)
+            if existing is None:
+                return await self._create_item_locked(
+                    record, name=name, description=None, quantity=quantity, category_id=None,
+                    category=None, label_ids=label_ids, product_id=product_id,
+                )
+            new_quantity = existing.quantity + quantity
+            if new_quantity > 1_000_000:
+                raise ValueError(localized_text("automation.quantity_invalid"))
+            return await self._update_item_locked(
+                record, existing, preserve_name=True, name=existing.name,
+                description=existing.description,
+                quantity=new_quantity, category_id=existing.category_id,
+                category=existing.category, due_at=existing.due_at, completed=False,
+                label_ids=[label.id for label in existing.labels],
+            )
 
     async def async_set_completed(
         self, item_id: str, completed: bool

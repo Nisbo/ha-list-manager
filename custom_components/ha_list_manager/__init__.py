@@ -21,6 +21,7 @@ from .notifications import NotificationManager
 from .panel import async_register_panel, async_unregister_panel
 from .runtime import HaListManagerRuntime
 from .scanner import ScannerManager
+from .services import async_register_actions
 from .scripts import ListScriptManager
 from .tandoor_image import TandoorRecipeImageView
 from .tv_guide import TvGuide
@@ -80,6 +81,7 @@ async def async_setup_entry(
         await runtime.watchlist_sync.async_start()
         runtime.tv_guide = TvGuide(hass, entry)
         await runtime.tv_guide.async_start()
+        await async_register_actions(hass, runtime)
     except BaseException:
         await _async_cleanup_failed_setup(hass, entry, runtime, forward_attempted)
         raise

@@ -701,6 +701,84 @@ class HaListManagerDatabase:
         self._fire_item_mutated(None, record)
         return record
 
+    async def async_add_automation_item(
+        self, list_id: str, name: str, quantity: int
+    ) -> ListItemRecord:
+        """Add or increment one shopping item in a single transaction."""
+        before, item = await self._async_run(self._add_automation_item, list_id, name, quantity)
+        self._fire_item_mutated(before, item)
+        return item
+
+    async def async_resolve_automation_item(self, list_id: str, name: str):
+        """Resolve the same item identity for a linked shopping list."""
+        return await self._async_run(self._resolve_automation_item, list_id, name)
+
+    def _resolve_automation_item(self, list_id: str, name: str, *, connection=None):
+        with (self._connect() if connection is None else nullcontext(connection)) as connection:
+            normalized = name.strip().lower()
+            products = [
+                row for row in connection.execute(
+                    "SELECT id, name FROM products WHERE product_text(name) = product_text(?)",
+                    (name,),
+                )
+                if row["name"].strip().lower() == normalized
+            ]
+            product_id = products[0]["id"] if len(products) == 1 else None
+            if product_id:
+                name = products[0]["name"]
+                rows = connection.execute(
+                    "SELECT * FROM list_items WHERE list_id = ? AND product_id = ? "
+                    "ORDER BY completed, position, created_at LIMIT 1", (list_id, product_id),
+                )
+            else:
+                rows = (
+                    row for row in connection.execute(
+                        "SELECT * FROM list_items WHERE list_id = ? AND product_id IS NULL "
+                        "AND product_text(name) = product_text(?) ORDER BY completed, position, created_at",
+                        (list_id, name),
+                    )
+                    if row["name"].strip().lower() == normalized
+                )
+            existing = next(iter(rows), None)
+            if existing is not None:
+                labels = self._labels_for(
+                    connection, "list_item_labels", "item_id", existing["id"], list_id
+                )
+                existing = self._item_record_from_row(existing, labels)
+            labels = self._labels_for(
+                connection, "product_labels", "product_id", product_id, list_id
+            ) if product_id else ()
+            return name, product_id, [label.id for label in labels], existing
+
+    def _add_automation_item(self, list_id: str, name: str, quantity: int):
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            target = connection.execute("SELECT * FROM lists WHERE id = ?", (list_id,)).fetchone()
+            if target is None:
+                raise ListNotFoundError(list_id)
+            if target["list_type"] != "shopping" or target["provider"] != "local" or not target["enabled"]:
+                raise ValueError(localized_text("automation.shopping_list_required"))
+            name, product_id, label_ids, before = self._resolve_automation_item(
+                list_id, name, connection=connection
+            )
+            if before is None:
+                item = self._create_item(
+                    list_id, name, None, quantity, None, None, None,
+                    label_ids, product_id, None, connection=connection,
+                )
+            else:
+                new_quantity = before.quantity + quantity
+                if new_quantity > 1_000_000:
+                    raise ValueError(localized_text("automation.quantity_invalid"))
+                now = self._now()
+                connection.execute(
+                    "UPDATE list_items SET quantity = ?, completed = 0, completed_delete_at = NULL, "
+                    "updated_at = ? WHERE id = ?", (new_quantity, now, before.id),
+                )
+                item = replace(before, quantity=new_quantity, completed=False,
+                               completed_delete_at=None, updated_at=now)
+        return before, item
+
     async def async_save_shopping_item_with_extras(
         self, list_id: str, values: dict, *, create_product: bool,
         create_list_chip: bool = False, item_id: str | None = None,

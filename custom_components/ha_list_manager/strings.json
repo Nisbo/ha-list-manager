@@ -1,5 +1,36 @@
 {
   "title": "HA List Manager",
+  "services": {
+    "add_item": {
+      "name": "Add item to shopping list",
+      "description": "Adds an item to a HA List Manager shopping list.",
+      "fields": {
+        "list_id": {
+          "name": "Shopping list",
+          "description": "Select the list to add the item to."
+        },
+        "item": {
+          "name": "Item name",
+          "description": "Enter the name of the item to add."
+        },
+        "quantity": {
+          "name": "Quantity",
+          "description": "Number of pieces to add. The default is 1."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "action_shopping_list": {
+      "message": "Choose an enabled HA List Manager shopping list. The original list may have been deleted or disabled."
+    },
+    "action_item_name": {
+      "message": "Enter an item name with 1 to 200 characters."
+    },
+    "action_quantity": {
+      "message": "The quantity must be a whole number between 1 and 1,000,000."
+    }
+  },
   "config": {
     "step": {
       "user": {

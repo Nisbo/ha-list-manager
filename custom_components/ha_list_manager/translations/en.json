@@ -1,5 +1,25 @@
 {
   "title": "HA List Manager",
+  "services": {
+    "add_item": {
+      "name": "Add item to shopping list",
+      "description": "Adds an item to a HA List Manager shopping list.",
+      "fields": {
+        "list_id": {
+          "name": "Shopping list",
+          "description": "Select the list to add the item to."
+        },
+        "item": {
+          "name": "Item name",
+          "description": "Enter the name of the item to add."
+        },
+        "quantity": {
+          "name": "Quantity",
+          "description": "Number of pieces to add. The default is 1."
+        }
+      }
+    }
+  },
   "config": {
     "step": {
       "user": {
@@ -9,6 +29,8 @@
     }
   },
   "common": {
+    "automation_shopping_list_required": "Choose an enabled HA List Manager shopping list. The original list may have been deleted or disabled.",
+    "automation_quantity_invalid": "The resulting quantity cannot exceed 1,000,000.",
     "tvremote_control_unavailable": "This control is currently unavailable.",
     "tvremote_control_failed": "Could not run the control command.",
     "tvremote_station_save_failed": "The channel command was sent, but the channel could not be saved.",
@@ -1718,6 +1740,10 @@
       "scanner": "EAN and scanners"
     },
     "ui": {
+      "list_id": "List ID",
+      "copy_list_id": "Copy list ID",
+      "list_id_copied": "List ID copied.",
+      "list_id_copy_failed": "Could not copy the list ID. The ID is selected for manual copying.",
       "refocus_after_add": "Focus input after adding",
       "sync_in_progress": "Syncing …",
       "divider_top_spacing": "Space above divider",
@@ -4057,6 +4083,15 @@
     }
   },
   "exceptions": {
+    "action_shopping_list": {
+      "message": "Choose an enabled HA List Manager shopping list. The original list may have been deleted or disabled."
+    },
+    "action_item_name": {
+      "message": "Enter an item name with 1 to 200 characters."
+    },
+    "action_quantity": {
+      "message": "The quantity must be a whole number between 1 and 1,000,000."
+    },
     "backend_active_scanner_fixed_route_forbidden": {
       "message": "Scanners using the active target cannot have a fixed list or action"
     },
