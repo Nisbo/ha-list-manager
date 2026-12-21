@@ -40,4 +40,5 @@ class HaListManagerRuntime:
     tv_guide: "TvGuide | None" = None
     tandoor: "TandoorClient | None" = None
     tandoor_config: tuple[str, str] | None = None
+    link_check_batch: dict | None = None
     tandoor_image_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))

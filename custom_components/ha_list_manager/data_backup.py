@@ -13,6 +13,7 @@ import json
 import re
 from datetime import UTC, datetime
 
+from . import links
 from .const import DATABASE_SCHEMA_VERSION, DOMAIN
 from .watchlist import LABEL_TABLES, PREFERENCE_TABLES, TABLES as WATCHLIST_TABLES
 from .database import HaListManagerDatabase, HaListManagerDatabaseError
@@ -97,6 +98,20 @@ def validate(path: Path) -> dict:
                     version = int(connection.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()[0])
                     if version not in range(1, DATABASE_SCHEMA_VERSION + 1):
                         raise BackupError(text('backup.version'))
+                    if version < 25:
+                        expected.execute("ALTER TABLE lists DROP COLUMN link_check_disabled")
+                    if version < 24:
+                        expected.execute("ALTER TABLE link_item_details DROP COLUMN search_suggestions_json")
+                    if version < 23:
+                        expected.execute("ALTER TABLE lists DROP COLUMN link_check_enabled")
+                        expected.execute("ALTER TABLE link_item_details DROP COLUMN check_mode")
+                        expected.execute("ALTER TABLE link_item_details DROP COLUMN check_result")
+                    if version < 22:
+                        expected.execute("DROP TABLE link_item_details")
+                    if version == 21:
+                        links.create_legacy_schema(expected)
+                    if version < 20:
+                        expected.execute("ALTER TABLE list_items DROP COLUMN url")
                     if version < 19:
                         expected.execute("DROP TABLE hidden_chip_assignments")
                     if version < 17:

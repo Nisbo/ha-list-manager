@@ -38,6 +38,7 @@ from .const import (
     EVENT_INVENTORY_CHANGED,
     EVENT_ITEMS_CHANGED,
     EVENT_LISTS_CHANGED,
+    EVENT_LINK_LISTS_CHANGED,
     EVENT_SCAN_PROCESSED,
     EVENT_SCANNER_TARGET_CHANGED,
     EVENT_TV_GUIDE_CHANGED,
@@ -79,9 +80,9 @@ from .external_lists import ExternalListError
 from .entity_history_import import async_import_entity_history
 from .runtime import HaListManagerRuntime
 from .frontend_assets import assets_for
-from .panel import async_register_panel
+from .panel import LINK_SIDEBAR_OPTION, async_register_panel, link_sidebar_settings, update_link_sidebar
 from .scanner import normalize_scanner_address
-from . import watchlist
+from . import links, watchlist
 from .tmdb import Tmdb
 from .watchlist_cache import availability_key, streaming_region, valid_region, watchlist_cache
 from .watchlist_subscriptions import watchlist_subscriptions
@@ -275,6 +276,345 @@ async def websocket_alexa_rules(hass, connection, msg) -> None:
                        kind=msg["kind"], query=msg["query"], offset=msg["offset"], limit=msg["limit"])
 
 
+def _hidden_link_sidebar_lists(entry) -> set[str]:
+    return set(entry.options.get(LINK_SIDEBAR_OPTION, {}).get("hidden_list_ids", ()))
+
+
+async def _link_sidebar_start_available(runtime, list_id: str | None) -> bool:
+    if not list_id:
+        return False
+    available = await runtime.database.async_link_operation(links.library, None)
+    return list_id not in _hidden_link_sidebar_lists(runtime.config_entry) and any(
+        record["id"] == list_id for record in available["lists"]
+    )
+
+
+def _set_link_sidebar_visibility(hass, list_id: str, visible: bool) -> None:
+    entry = _runtime(hass).config_entry
+    hidden = _hidden_link_sidebar_lists(entry)
+    if visible == (list_id not in hidden):
+        return
+    if visible:
+        hidden.discard(list_id)
+    else:
+        hidden.add(list_id)
+    settings = {**entry.options.get(LINK_SIDEBAR_OPTION, {}), "hidden_list_ids": sorted(hidden)}
+    hass.config_entries.async_update_entry(entry, options={**entry.options, LINK_SIDEBAR_OPTION: settings})
+
+
+async def _link_result(hass, connection, msg, operation, *args):
+    try:
+        result = await _runtime(hass).database.async_link_operation(operation, *args)
+    except links.LinkNotFoundError:
+        _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("links.not_found"))
+        return
+    except links.DuplicateLinkError as error:
+        _send_error(connection, msg["id"], "duplicate_link", links.duplicate_message(str(error), error.count))
+        return
+    except PermissionError:
+        _send_error(connection, msg["id"], websocket_api.ERR_UNAUTHORIZED, localized_text("errors.unauthorized"))
+        return
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    if operation is links.library:
+        if msg.get("sidebar"):
+            hidden = _hidden_link_sidebar_lists(_runtime(hass).config_entry)
+            result["lists"] = [record for record in result["lists"] if record["id"] not in hidden]
+        batch = _runtime(hass).link_check_batch
+        if connection.user.is_admin and batch and batch["list_id"] == msg.get("list_id"):
+            result["check_batch"] = _link_check_batch_snapshot(batch)
+    elif operation is not links.preview_duplicate:
+        hass.bus.async_fire(EVENT_LINK_LISTS_CHANGED, {"list_id": msg["list_id"]})
+        hass.bus.async_fire(EVENT_ITEMS_CHANGED, {"list_id": msg["list_id"]})
+    connection.send_result(msg["id"], result)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/library",
+    probatio.Optional("list_id"): str,
+    probatio.Optional("sidebar"): bool,
+})
+async def websocket_link_library(hass, connection, msg):
+    await _link_result(hass, connection, msg, links.library, msg.get("list_id"))
+
+
+@websocket_api.require_admin
+@localized_command({probatio.Required("type"): f"{DOMAIN}/links/sidebar/get"})
+async def websocket_link_sidebar_get(hass, connection, msg):
+    runtime = _runtime(hass)
+    settings = link_sidebar_settings(runtime.config_entry.options)
+    if settings["start_mode"] == "list" and not await _link_sidebar_start_available(runtime, settings["start_list_id"]):
+        settings.update(start_mode="overview", start_list_id=None)
+    connection.send_result(msg["id"], settings)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/sidebar/save",
+    probatio.Required("settings"): {
+        probatio.Required("enabled"): bool,
+        probatio.Required("start_mode"): probatio.In({"overview", "list"}),
+        probatio.Optional("start_list_id", default=None): probatio.Any(str, None),
+        probatio.Required("layout"): probatio.In({"list", "tiles", "auto"}),
+        probatio.Required("show_notes"): bool,
+        probatio.Required("show_link_address"): bool,
+    },
+})
+async def websocket_link_sidebar_save(hass, connection, msg):
+    runtime = _runtime(hass)
+    settings = msg["settings"]
+    if (settings["enabled"] and settings["start_mode"] == "list"
+            and not await _link_sidebar_start_available(runtime, settings["start_list_id"])):
+        _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("links.sidebar_choose_start"))
+        return
+    try:
+        update_link_sidebar(hass, settings)
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    entry = runtime.config_entry
+    stored_settings = {**entry.options.get(LINK_SIDEBAR_OPTION, {}), **settings}
+    hass.config_entries.async_update_entry(entry, options={**entry.options, LINK_SIDEBAR_OPTION: stored_settings})
+    connection.send_result(msg["id"], settings)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/duplicate_preview",
+    probatio.Required("list_id"): str,
+    probatio.Optional("entry_id"): str,
+    probatio.Required("url"): str,
+})
+async def websocket_link_duplicate_preview(hass, connection, msg):
+    await _link_result(hass, connection, msg, links.preview_duplicate, msg["list_id"],
+                       msg.get("entry_id"), msg["url"], connection.user.is_admin)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/save_entry",
+    probatio.Required("list_id"): str,
+    probatio.Optional("entry_id"): str,
+    probatio.Required("entry"): {
+        probatio.Required("url"): str,
+        **{probatio.Optional(key, default=""): str for key in ("title", "note", "icon", "color")},
+        probatio.Optional("label_ids", default=list): [str],
+        probatio.Optional("category_id", default=None): probatio.Any(str, None),
+        probatio.Optional("category"): str,
+        probatio.Optional("check_mode"): probatio.In({"default", "yes", "no"}),
+        probatio.Optional("search_suggestions"): str,
+    },
+    probatio.Optional("allow_duplicate", default=False): bool,
+})
+async def websocket_link_save_entry(hass, connection, msg):
+    await _link_result(hass, connection, msg, links.save_entry, msg["list_id"],
+                       msg.get("entry_id"), msg["entry"], msg["allow_duplicate"], connection.user.is_admin)
+
+
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/change_entry",
+    probatio.Required("list_id"): str,
+    probatio.Required("entry_id"): str,
+    probatio.Required("operation"): probatio.In({"pin", "unpin", "up", "down", "delete"}),
+})
+async def websocket_link_change_entry(hass, connection, msg):
+    await _link_result(hass, connection, msg, links.change_entry, msg["list_id"],
+                       msg["entry_id"], msg["operation"], connection.user.is_admin)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/page_title",
+    probatio.Required("url"): str,
+})
+async def websocket_link_page_title(hass, connection, msg):
+    from .link_certificates import trust_for
+
+    try:
+        title = await links.async_page_title(hass, msg["url"].strip(), trust=trust_for(hass))
+    except links.LinkCertificateError:
+        connection.send_result(msg["id"], {"title": "", "certificate_error": True})
+    else:
+        connection.send_result(msg["id"], {"title": title})
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/certificate",
+    probatio.Required("url"): str,
+})
+async def websocket_link_certificate(hass, connection, msg):
+    certificate = await links.async_review_certificate(hass, msg["url"].strip())
+    connection.send_result(msg["id"], {"certificate": certificate})
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/trust_certificate",
+    probatio.Required("url"): str,
+    probatio.Required("fingerprint"): str,
+    probatio.Required("previous"): probatio.Any(str, None),
+})
+async def websocket_link_trust_certificate(hass, connection, msg):
+    from .link_certificates import trust_for
+
+    certificate = await links.async_review_certificate(hass, msg["url"].strip())
+    trusted = bool(certificate and certificate["fingerprint"] == msg["fingerprint"] and
+                   await trust_for(hass).remember(certificate, msg["previous"]))
+    connection.send_result(msg["id"], {"trusted": trusted})
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/certificates",
+    probatio.Optional("url"): str,
+})
+async def websocket_link_certificates(hass, connection, msg):
+    from .link_certificates import certificate_origin, trust_for
+
+    trust = trust_for(hass)
+    if "url" not in msg:
+        connection.send_result(msg["id"], {"certificates": await trust.certificates()})
+        return
+    try:
+        url = msg["url"].strip()
+        links.url_parts(url)
+        origin = certificate_origin(url)
+    except ValueError:
+        origin = None
+    certificate = await trust.remembered_certificate(origin[2]) if origin is not None else None
+    connection.send_result(msg["id"], {"certificate": certificate})
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/revoke_certificate",
+    probatio.Required("authority"): str,
+    probatio.Required("fingerprint"): str,
+    probatio.Required("confirm"): bool,
+})
+async def websocket_link_revoke_certificate(hass, connection, msg):
+    from .link_certificates import trust_for
+
+    trust = trust_for(hass)
+    removed = msg["confirm"] and await trust.revoke(msg["authority"], msg["fingerprint"])
+    connection.send_result(msg["id"], {"removed": removed, "certificates": await trust.certificates()})
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/check",
+    probatio.Required("list_id"): str,
+    probatio.Optional("entry_id"): str,
+    probatio.Optional("url"): str,
+    probatio.Optional("check_mode"): probatio.In({"default", "yes", "no"}),
+})
+async def websocket_link_check(hass, connection, msg):
+    from .link_certificates import trust_for
+
+    database = _runtime(hass).database
+    list_id, entry_id = msg["list_id"], msg.get("entry_id")
+    try:
+        url = await database.async_link_operation(
+            links.check_target, list_id, entry_id, msg.get("url"), msg.get("check_mode")
+        )
+        result = await links.async_check_url(hass, url, trust=trust_for(hass))
+        if entry_id and await database.async_link_operation(
+            links.save_check_result, list_id, entry_id, url, result
+        ):
+            hass.bus.async_fire(EVENT_ITEMS_CHANGED, {"list_id": list_id})
+    except links.LinkNotFoundError:
+        _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("links.not_found"))
+        return
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    connection.send_result(msg["id"], result)
+
+
+def _link_check_batch_snapshot(state):
+    return {**state, "pending_ids": list(state["pending_ids"])}
+
+
+async def _run_link_check_batch(hass, database, state, entries):
+    from .link_certificates import trust_for
+
+    remaining = iter(entries)
+    list_id = state["list_id"]
+
+    def publish_progress(entry=None):
+        progress = {key: value for key, value in state.items() if key != "pending_ids"}
+        data = {"list_id": list_id, "check_batch": progress}
+        if entry is not None:
+            data["check_entry"] = entry
+        hass.bus.async_fire(EVENT_LINK_LISTS_CHANGED, data)
+
+    async def worker():
+        for entry_id, expected_url in remaining:
+            update = {"id": entry_id, "url": expected_url}
+            try:
+                url = await database.async_link_operation(links.check_target, list_id, entry_id, None, None)
+            except (links.LinkNotFoundError, ValueError):
+                url = None
+            if url == expected_url:
+                result = await links.async_check_url(hass, url, wait=True, trust=trust_for(hass))
+                if await database.async_link_operation(links.save_check_result, list_id, entry_id, url, result):
+                    state["checked"] += 1
+                    state["reachable"] += int(result["ok"])
+                    update["result"] = result
+            state["pending_ids"].discard(entry_id)
+            state["done"] += 1
+            publish_progress(update)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            for _ in range(min(2, len(entries))):
+                group.create_task(worker())
+    except Exception:
+        state["failed"] = True
+        _LOGGER.exception("Link availability batch stopped")
+    finally:
+        state["running"] = False
+        state["pending_ids"].clear()
+        publish_progress()
+        _fire_items_changed(hass, list_id)
+
+
+@websocket_api.require_admin
+@localized_command({
+    probatio.Required("type"): f"{DOMAIN}/links/check_batch",
+    probatio.Required("list_id"): str,
+    probatio.Required("confirm"): bool,
+})
+async def websocket_link_check_batch(hass, connection, msg):
+    runtime = _runtime(hass)
+    list_id = msg["list_id"]
+    try:
+        if not msg["confirm"]:
+            raise ValueError(localized_text("links.check_batch_confirmation_required"))
+        entries = await runtime.database.async_link_operation(links.check_batch_entries, list_id)
+        if runtime.link_check_batch and runtime.link_check_batch["running"]:
+            raise ValueError(localized_text("links.check_batch_busy"))
+        if not entries:
+            raise ValueError(localized_text("links.check_batch_empty"))
+    except links.LinkNotFoundError:
+        _send_error(connection, msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("links.not_found"))
+        return
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
+        return
+    run_id = runtime.link_check_batch["run_id"] + 1 if runtime.link_check_batch else 1
+    state = {"list_id": list_id, "run_id": run_id, "running": True, "failed": False,
+             "done": 0, "checked": 0, "reachable": 0, "total": len(entries),
+             "pending_ids": {entry_id for entry_id, _ in entries}}
+    runtime.link_check_batch = state
+    runtime.config_entry.async_create_background_task(
+        hass, _run_link_check_batch(hass, runtime.database, state, entries), "HA List Manager link checks"
+    )
+    snapshot = _link_check_batch_snapshot(state)
+    hass.bus.async_fire(EVENT_LINK_LISTS_CHANGED, {"list_id": list_id, "check_batch": snapshot})
+    connection.send_result(msg["id"], snapshot)
+
+
 @callback
 def async_register_websocket_commands(hass: HomeAssistant) -> None:
     """Register commands once for the current Home Assistant process."""
@@ -299,6 +639,19 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_frontend_renew)
     websocket_api.async_register_command(hass, websocket_list_favorites)
     websocket_api.async_register_command(hass, websocket_set_favorite)
+    websocket_api.async_register_command(hass, websocket_link_library)
+    websocket_api.async_register_command(hass, websocket_link_sidebar_get)
+    websocket_api.async_register_command(hass, websocket_link_sidebar_save)
+    websocket_api.async_register_command(hass, websocket_link_duplicate_preview)
+    websocket_api.async_register_command(hass, websocket_link_save_entry)
+    websocket_api.async_register_command(hass, websocket_link_change_entry)
+    websocket_api.async_register_command(hass, websocket_link_page_title)
+    websocket_api.async_register_command(hass, websocket_link_certificate)
+    websocket_api.async_register_command(hass, websocket_link_trust_certificate)
+    websocket_api.async_register_command(hass, websocket_link_certificates)
+    websocket_api.async_register_command(hass, websocket_link_revoke_certificate)
+    websocket_api.async_register_command(hass, websocket_link_check)
+    websocket_api.async_register_command(hass, websocket_link_check_batch)
     websocket_api.async_register_command(hass, websocket_list_lists)
     websocket_api.async_register_command(hass, websocket_create_list)
     websocket_api.async_register_command(hass, websocket_update_list)
@@ -345,6 +698,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
                     websocket_watchlist_orders, websocket_watchlist_order_save):
         websocket_api.async_register_command(hass, handler)
     for handler in (websocket_tv_guide_settings, websocket_tv_guide_save, websocket_tv_guide_custom, websocket_tv_guide_remove_feed, websocket_tv_guide_refresh,
+                    websocket_tv_guide_display_names,
                     websocket_tv_guide_programme, websocket_tv_guide_destinations, websocket_tv_guide_detect,
                     websocket_tv_guide_search, websocket_tv_guide_playback_save,
                     websocket_tv_guide_playback_change, websocket_tv_guide_action_change,
@@ -539,6 +893,7 @@ async def websocket_legacy_import_apply(hass, connection, msg):
     probatio.Required("event_type"): probatio.In({
         EVENT_ITEMS_CHANGED,
         EVENT_LISTS_CHANGED,
+        EVENT_LINK_LISTS_CHANGED,
         EVENT_INVENTORY_CHANGED,
         EVENT_WATCHLIST_CHANGED,
         EVENT_TV_GUIDE_CHANGED,
@@ -555,6 +910,8 @@ async def websocket_subscribe(
     @callback
     def forward_event(event) -> None:
         data = event.as_dict().get("data", {})
+        if data.get("check_batch") and not connection.user.is_admin:
+            return
         if (data.get("label_filters") or data.get("watchlist_private") or data.get("tv_guide_favorites")) and data.get("user_id") != connection.user.id:
             return
         connection.send_message(websocket_api.event_message(msg["id"], event.as_dict()))
@@ -1210,9 +1567,12 @@ async def websocket_list_lists(
     database = _runtime(hass).database
     records = await database.async_list_lists()
     statuses = await database.async_list_external_sync_statuses()
+    hidden = _hidden_link_sidebar_lists(_runtime(hass).config_entry)
     result = []
     for record in records:
         data = record.as_dict()
+        if record.list_type == "links":
+            data["link_sidebar_visible"] = record.id not in hidden
         if record.provider == "bring":
             data["sync_status"] = statuses.get(record.id, {
                 "status": "never",
@@ -1244,6 +1604,9 @@ async def websocket_list_lists(
         probatio.Optional("use_list_labels", default=True): bool,
         probatio.Optional("use_global_chips", default=True): bool,
         probatio.Optional("use_type_chips", default=True): bool,
+        probatio.Optional("link_check_enabled", default=True): bool,
+        probatio.Optional("link_check_disabled", default=False): bool,
+        probatio.Optional("link_sidebar_visible", default=True): bool,
         probatio.Optional("use_dishes", default=False): bool,
         probatio.Optional("use_tandoor", default=False): bool,
         probatio.Optional("tandoor_skip_small_units", default=False): bool,
@@ -1293,6 +1656,8 @@ async def websocket_create_list(
             use_list_labels=msg["use_list_labels"],
             use_global_chips=msg["use_global_chips"],
             use_type_chips=msg["use_type_chips"],
+            link_check_enabled=msg["link_check_enabled"],
+            link_check_disabled=msg["link_check_disabled"],
             use_dishes=msg["use_dishes"],
             use_tandoor=msg["use_tandoor"],
             tandoor_skip_small_units=msg["tandoor_skip_small_units"],
@@ -1309,8 +1674,14 @@ async def websocket_create_list(
         )
         return
 
+    data = record.as_dict()
+    if record.list_type == "links":
+        visible = msg["link_sidebar_visible"]
+        if not visible:
+            _set_link_sidebar_visibility(hass, record.id, visible)
+        data["link_sidebar_visible"] = visible
     _fire_lists_changed(hass, record.id)
-    connection.send_result(msg["id"], {"list": record.as_dict()})
+    connection.send_result(msg["id"], {"list": data})
 
 
 @websocket_api.require_admin
@@ -1333,6 +1704,9 @@ async def websocket_create_list(
         probatio.Optional("use_list_labels"): bool,
         probatio.Optional("use_global_chips"): bool,
         probatio.Optional("use_type_chips"): bool,
+        probatio.Optional("link_check_enabled"): bool,
+        probatio.Optional("link_check_disabled"): bool,
+        probatio.Optional("link_sidebar_visible"): bool,
         probatio.Optional("use_dishes"): bool,
         probatio.Optional("use_tandoor"): bool,
         probatio.Optional("tandoor_skip_small_units"): bool,
@@ -1378,6 +1752,8 @@ async def websocket_update_list(
             "use_list_labels": msg.get("use_list_labels"),
             "use_global_chips": msg.get("use_global_chips"),
             "use_type_chips": msg.get("use_type_chips"),
+            "link_check_enabled": msg.get("link_check_enabled"),
+            "link_check_disabled": msg.get("link_check_disabled"),
             "use_dishes": msg.get("use_dishes"),
             "use_tandoor": msg.get("use_tandoor"),
             "tandoor_skip_small_units": msg.get("tandoor_skip_small_units"),
@@ -1416,8 +1792,13 @@ async def websocket_update_list(
         )
         return
 
+    data = record.as_dict()
+    if record.list_type == "links":
+        if "link_sidebar_visible" in msg:
+            _set_link_sidebar_visibility(hass, record.id, msg["link_sidebar_visible"])
+        data["link_sidebar_visible"] = record.id not in _hidden_link_sidebar_lists(_runtime(hass).config_entry)
     _fire_lists_changed(hass, record.id)
-    connection.send_result(msg["id"], {"list": record.as_dict()})
+    connection.send_result(msg["id"], {"list": data})
 
 
 @websocket_api.require_admin
@@ -1475,6 +1856,7 @@ async def websocket_delete_list(
             msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.list_not_found")
         )
         return
+    _set_link_sidebar_visibility(hass, msg["list_id"], True)
     _fire_lists_changed(hass, msg["list_id"])
     connection.send_result(msg["id"])
 
@@ -1582,6 +1964,7 @@ def _shopping_product_details(data: dict | None) -> dict | None:
         probatio.Required("list_id"): str,
         probatio.Required("name"): str,
         probatio.Optional("description"): probatio.Any(str, None),
+        probatio.Optional("url"): probatio.Any(str, None),
         probatio.Required("quantity"): int,
         probatio.Optional("category_id"): probatio.Any(str, None),
         probatio.Optional("category"): probatio.Any(str, None),
@@ -1612,6 +1995,8 @@ async def websocket_create_item(
     create_list_chip = msg.get("create_list_chip", False)
     try:
         list_record = await _runtime(hass).database.async_get_list(msg["list_id"])
+        if "url" in msg and list_record.list_type != "todo":
+            raise ValueError(localized_text("backend.todo_url_only"))
         values = {
             "offer_only": msg.get("offer_only", False),
             "name": _clean_text(msg["name"], maximum=200, required=True),
@@ -1663,6 +2048,7 @@ async def websocket_create_item(
                 msg.get("remember_product_category", False),
                 msg.get("remember_product_labels", False),
                 msg.get("monitoring_paused", False),
+                url=msg.get("url"),
             )
     except ValueError as error:
         _send_input_error(connection, msg, error)
@@ -1777,6 +2163,7 @@ async def websocket_item_action_send(hass, connection, msg) -> None:
         probatio.Required("item_id"): str,
         probatio.Required("name"): str,
         probatio.Optional("description"): probatio.Any(str, None),
+        probatio.Optional("url"): probatio.Any(str, None),
         probatio.Required("quantity"): int,
         probatio.Optional("category_id"): probatio.Any(str, None),
         probatio.Optional("category"): probatio.Any(str, None),
@@ -1827,6 +2214,10 @@ async def websocket_update_item(
             )
         existing = await _runtime(hass).database.async_get_item(msg["item_id"])
         list_record = await _runtime(hass).database.async_get_list(existing.list_id)
+        if "url" in msg:
+            if list_record.list_type != "todo":
+                raise ValueError(localized_text("backend.todo_url_only"))
+            updates["url"] = msg["url"]
         if any(key in msg for key in ("monitoring_paused", "mark_checked")) and list_record.list_type != "todo":
             raise ValueError(localized_text("backend.todo_monitoring_only"))
         for key in ("monitoring_paused", "mark_checked"):
@@ -1916,6 +2307,9 @@ async def websocket_set_item_completed(
         _send_error(connection,
             msg["id"], websocket_api.ERR_NOT_FOUND, localized_text("errors.item_not_found")
         )
+        return
+    except ValueError as error:
+        _send_input_error(connection, msg, error)
         return
     except ExternalListError as error:
         _send_error(connection, msg["id"], "external_list_error", error)
@@ -2016,6 +2410,11 @@ async def websocket_delete_item(
     try:
         existing = await _runtime(hass).database.async_get_item(msg["item_id"])
         list_record = await _runtime(hass).database.async_get_list(existing.list_id)
+        if list_record.list_type == "links":
+            await _link_result(hass, connection, {**msg, "list_id": existing.list_id},
+                               links.change_entry, existing.list_id, msg["item_id"], "delete",
+                               connection.user.is_admin)
+            return
         if list_record.provider == "bring":
             list_id = await _runtime(hass).external_lists.async_delete_item(
                 msg["item_id"]
@@ -6144,6 +6543,22 @@ async def websocket_tv_guide_settings(hass, connection, msg):
 
 @websocket_api.require_admin
 @localized_command({
+    probatio.Required("type"): f"{DOMAIN}/tv_guide/display_names",
+    probatio.Required("feed_id"): probatio.All(str, probatio.Length(min=1, max=64)),
+})
+async def websocket_tv_guide_display_names(hass, connection, msg):
+    guide = _runtime(hass).tv_guide
+    identifier = msg["feed_id"]
+    try:
+        await guide.load_display_names(identifier)
+    except (ValueError, OSError):
+        _send_error(connection, msg["id"], "display_names_failed", localized_text("tvguide.invalid"))
+        return
+    connection.send_result(msg["id"], next((feed for feed in guide.settings()["feeds"] if feed["id"] == identifier), None))
+
+
+@websocket_api.require_admin
+@localized_command({
     probatio.Required("type"): f"{DOMAIN}/tv_guide/playback_save",
     probatio.Required("script"): probatio.All(str, probatio.Length(max=255)),
     probatio.Required("players"): probatio.All(str, probatio.Length(max=4000)),
@@ -6477,7 +6892,8 @@ async def websocket_tv_guide_tune(hass, connection, msg):
         return
     if target:
         try:
-            value = tv_station_value(settings, target, msg["feed_id"], msg["station_id"], variables["station_name"])
+            names = guide.station_lookup_names(msg["feed_id"], msg["station_id"], variables["station_name"])
+            value = tv_station_value(settings, target, msg["feed_id"], msg["station_id"], *names)
             request = tv_service_request(target, value, variables)
         except ValueError:
             _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_missing_value"))
@@ -6540,9 +6956,10 @@ async def websocket_tv_remote_catalog(hass, connection, msg):
             stations = {}
             station_keys = {}
             for index, row in enumerate(channels):
-                value = resolve(row["feed"], row["id"], row["name"])
+                original = row.get("original_name")
+                value = resolve(row["feed"], row["id"], original or row["name"], row.get("display_names", ()) if original else ())
                 if value:
-                    key = tv_station_key(row["name"]), value
+                    key = tv_station_key(original or row["name"]), value
                     station_keys[row["feed"], row["id"]] = key
                     if key not in stations or (not channels[stations[key]].get("logo") and row.get("logo")):
                         stations[key] = index
@@ -6580,7 +6997,8 @@ async def websocket_tv_remote_tune(hass, connection, msg):
     except ValueError:
         _send_error(connection, msg["id"], "invalid_input", localized_text("tvremote.station_unavailable"))
         return
-    value = tv_station_value(settings, target, msg["feed_id"], msg["station_id"], variables["station_name"])
+    names = guide.station_lookup_names(msg["feed_id"], msg["station_id"], variables["station_name"])
+    value = tv_station_value(settings, target, msg["feed_id"], msg["station_id"], *names)
     if not value:
         _send_error(connection, msg["id"], "invalid_input", localized_text("tvguide.playback_missing_value"))
         return
@@ -6619,6 +7037,7 @@ async def websocket_tv_remote_control(hass, connection, msg):
 @localized_command({probatio.Required("type"): f"{DOMAIN}/tv_guide/save",
                     probatio.Optional("feeds"): dict,
                     probatio.Optional("hidden"): probatio.All([str], probatio.Length(max=150)),
+                    probatio.Optional("name_indexes"): probatio.All(dict, probatio.Length(max=150)),
                     probatio.Optional("refresh_time"): str,
                     probatio.Optional("station_order"): probatio.All([
                         probatio.All([probatio.All(str, probatio.Length(min=1, max=256))],
@@ -6626,7 +7045,7 @@ async def websocket_tv_remote_control(hass, connection, msg):
                     ], probatio.Length(max=150_000))})
 async def websocket_tv_guide_save(hass, connection, msg):
     feeds = msg.get("feeds")
-    if feeds is None and ("station_order" not in msg or "hidden" in msg or "refresh_time" in msg):
+    if feeds is None and ("station_order" not in msg or any(key in msg for key in ("hidden", "refresh_time", "name_indexes"))):
         _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))
         return
     if feeds is not None and (len(feeds) > 150 or any(
@@ -6639,7 +7058,7 @@ async def websocket_tv_guide_save(hass, connection, msg):
     try:
         settings = await _runtime(hass).tv_guide.configure(
             feeds, hidden=msg.get("hidden"), station_order=msg.get("station_order"),
-            refresh_time=msg.get("refresh_time"),
+            refresh_time=msg.get("refresh_time"), name_indexes=msg.get("name_indexes"),
         )
     except ValueError:
         _send_error(connection, msg["id"], websocket_api.ERR_INVALID_FORMAT, localized_text("tvguide.invalid"))

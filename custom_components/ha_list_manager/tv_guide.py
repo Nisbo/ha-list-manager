@@ -118,6 +118,17 @@ def parse_catalog(rows):
     return list(feeds.values())
 
 
+def _station_name_at(channel, index):
+    names = channel.get("display_names", ())
+    return (names[index] if index < len(names) else "") or channel["name"]
+
+
+def _station_display(channel, index):
+    if not index:
+        return channel
+    return {**channel, "name": _station_name_at(channel, index), "original_name": channel["name"]}
+
+
 def parse_xmltv(payload, selected, source_url=None, detection_at=None):
     """Collect sender metadata and programme details only for selected stations."""
     data = payload
@@ -155,10 +166,11 @@ def parse_xmltv(payload, selected, source_url=None, detection_at=None):
                         icon_url = None
                 else:
                     icon_url = icon_url if _ICON_URL.fullmatch(icon_url) else None
-                channels[identifier] = {
-                    "id": identifier, "name": _text(element, "display-name", 160) or identifier,
-                    "logo": icon_url,
-                }
+                names = [(node.text or "").strip()[:160] for node in element.findall("display-name")]
+                name = (names[0] if names else "") or identifier
+                channels[identifier] = {"id": identifier, "name": name, "logo": icon_url}
+                if len(names) > 1:
+                    channels[identifier]["display_names"] = names
             elif element.tag == "programme":
                 identifier = element.get("channel")
                 start, stop = _stamp(element.get("start")), _stamp(element.get("stop"))
@@ -203,7 +215,7 @@ def parse_xmltv(payload, selected, source_url=None, detection_at=None):
         channel["has_guide"] = channel["id"] in airing_channels
     for rows in programmes.values():
         rows.sort(key=lambda row: row["start"])
-    return {"channels": sorted(channels.values(), key=lambda row: row["name"].casefold()),
+    return {"channels": sorted(channels.values(), key=lambda row: row["name"].casefold()), "name_variants_loaded": True,
             "programmes": programmes, "start": coverage_start, "end": coverage_end,
             **({"detection": {"until": detection_end, "titles": detection}} if detection_end is not None else {})}
 
@@ -490,10 +502,19 @@ class TvGuide:
         station = next((row for row in snapshot.get("channels", ()) if row["id"] == station_id), None)
         if not station:
             raise ValueError("Programme no longer available")
+        display = _station_display(station, records.get("name_indexes", {}).get(feed, 0))
         return {
-            "action": "tune", "player": player, "station_id": station_id, "station_name": station["name"],
+            "action": "tune", "player": player, "station_id": station_id, "station_name": display["name"],
             "feed_id": feed, "feed_name": self._feed_name(records, feed),
         }, snapshot.get("programmes", {}).get(station_id, ())
+
+    def station_lookup_names(self, feed, station_id, name):
+        index = self.records.get("name_indexes", {}).get(feed, 0)
+        if not index:
+            return name, ()
+        channels = self.records.get("snapshots", {}).get(feed, {}).get("channels", ())
+        station = next((row for row in channels if row["id"] == station_id), None)
+        return (station["name"], tuple(station.get("display_names", ()))) if station else (name, ())
 
     @staticmethod
     def _feed_name(records, feed):
@@ -582,6 +603,7 @@ class TvGuide:
         snapshots = self.records.get("snapshots", {})
         custom = self.records.get("custom_feeds", {})
         hidden = self.records.get("hidden_feeds", ())
+        name_indexes = self.records.get("name_indexes", {})
         return {
             "home_country": getattr(self.hass.config, "country", None),
             "playback": self.playback_settings(),
@@ -590,6 +612,8 @@ class TvGuide:
             "station_order": self._station_order(feeds, self._saved_station_order(self.records)),
             "feeds": [
                 {"id": identifier, "selected": selected, "hidden": identifier in hidden,
+                 "name_index": name_indexes.get(identifier, 0),
+                 "display_names_loaded": snapshots.get(identifier, {}).get("name_variants_loaded", False),
                  **({"custom": True, "name": custom[identifier]["name"], "country": custom[identifier]["country"],
                      "url": custom[identifier]["url"]}
                     if identifier in custom else {}),
@@ -611,6 +635,36 @@ class TvGuide:
             finally:
                 self.requests.discard(task)
         return self.settings()
+
+    async def load_display_names(self, identifier):
+        """Backfill the display-name preview without updating stored programme data."""
+        task = asyncio.current_task()
+        self.requests.add(task)
+        try:
+            async with self.lock:
+                if self.stopped or identifier not in self.records.get("feeds", {}):
+                    raise ValueError("Unknown TV feed")
+                snapshots = self.records.get("snapshots", {})
+                old = snapshots.get(identifier, {})
+                if not old.get("channels") or old.get("name_variants_loaded"):
+                    return
+                url = self.records.get("custom_feeds", {}).get(identifier, {}).get("url")
+                slot = self._refresh_slot().date().isoformat()
+                try:
+                    loaded, _ = await self._read_programmes(identifier, (), url, slot, reuse_payload=True)
+                except (ClientError, TimeoutError, OSError, EOFError, ElementTree.ParseError, ValueError, zlib.error):
+                    raise ValueError("Could not load station names") from None
+                variants = {(row["id"], row["name"]): row.get("display_names")
+                            for row in loaded["channels"]}
+                channels = []
+                for row in old["channels"]:
+                    names = variants.get((row["id"], row["name"]))
+                    channels.append({**row, "display_names": names} if names else row)
+                await self._write(snapshots={**snapshots, identifier: {
+                    **old, "channels": channels, "name_variants_loaded": True,
+                }})
+        finally:
+            self.requests.discard(task)
 
     @staticmethod
     def _station_order(feeds, order):
@@ -634,7 +688,8 @@ class TvGuide:
         zone = ZoneInfo(self.hass.config.time_zone)
         return _latest_slot(datetime.now(zone), self.refresh_time)
 
-    async def configure(self, feeds, refresh=False, hidden=None, station_order=None, refresh_time=None, *, remove_feed=None):
+    async def configure(self, feeds, refresh=False, hidden=None, station_order=None, refresh_time=None, *,
+                        remove_feed=None, name_indexes=None):
         if refresh_time is not None and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", refresh_time):
             raise ValueError("Invalid TV guide refresh time")
         if self.stopped:
@@ -665,6 +720,11 @@ class TvGuide:
                     feeds = {identifier: list(dict.fromkeys(channels)) for identifier, channels in feeds.items()}
                     if hidden is not None and not set(hidden) <= feeds.keys():
                         raise ValueError("Unknown hidden TV feed")
+                    if name_indexes is not None and (not name_indexes.keys() <= feeds.keys() or any(
+                        type(index) is not int or index < 0 for index in name_indexes.values()
+                    )):
+                        raise ValueError("Invalid TV station name choice")
+                    indexes = self.records.get("name_indexes", {}) if name_indexes is None else name_indexes
                     schedule_changed = refresh_time is not None and time.fromisoformat(refresh_time) != self.refresh_time
                     snapshots = {}
                     for identifier, snapshot in self.records.get("snapshots", {}).items():
@@ -684,6 +744,7 @@ class TvGuide:
                         order = self._station_order(feeds, saved_order if station_order is None else station_order)
                         await self._write(feeds=feeds, snapshots=snapshots,
                                           hidden_feeds=sorted((old_hidden if hidden is None else set(hidden)) & feeds.keys()),
+                                          name_indexes={key: index for key, index in indexes.items() if key in feeds and index},
                                           custom_feeds={key: value for key, value in custom.items() if key in feeds},
                                           **({"refresh_time": refresh_time} if schedule_changed else {}))
                         if schedule_changed:
@@ -911,7 +972,8 @@ class TvGuide:
                 if start <= now < end
             }
             if matches:
-                return [{**row, "start": matches[row["id"]][0], "end": matches[row["id"]][1]}
+                name_index = self.records.get("name_indexes", {}).get(identifier, 0)
+                return [{**_station_display(row, name_index), "start": matches[row["id"]][0], "end": matches[row["id"]][1]}
                         for row in snapshot["channels"] if row["id"] in matches]
         return []
 
@@ -946,7 +1008,8 @@ class TvGuide:
         snapshots = records.get("snapshots", {})
         for feed, selected in self._visible_feeds(records).items():
             snapshot = snapshots.get(feed, {})
-            channels = {channel["id"]: channel for channel in snapshot.get("channels", [])}
+            name_index = records.get("name_indexes", {}).get(feed, 0)
+            channels = {channel["id"]: _station_display(channel, name_index) for channel in snapshot.get("channels", [])}
             for channel_id in selected:
                 if channel_id in channels:
                     for programme in snapshot.get("programmes", {}).get(channel_id, []):
@@ -1091,7 +1154,7 @@ class TvGuide:
         for feed, channel_id in self._station_order(feeds, self._saved_station_order(records)):
             channel = channels.get((feed, channel_id))
             if channel is not None:
-                yield feed, channel
+                yield feed, _station_display(channel, records.get("name_indexes", {}).get(feed, 0))
 
     def remote_channels(self):
         records = self.records

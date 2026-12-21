@@ -3,6 +3,7 @@
   if (globalThis.HaListManagerItemSort) return;
   const sessions = new WeakMap();
   const lifetimes = new WeakMap();
+  const dropMarkers = ["sort-before", "sort-after", "sort-inline-before", "sort-inline-after"];
   const enabled = card => card._config.sort_mode === "manual" && (!card._list?.provider || card._list.provider === "local") && card._groupingMode() !== "labels";
   function cancel(card) {
     const session = sessions.get(card);
@@ -10,7 +11,7 @@
     sessions.delete(card);
     cancelAnimationFrame(session.frame);
     session.row.classList.remove("sort-dragging");
-    session.target?.classList.remove("sort-before", "sort-after");
+    session.target?.classList.remove(...dropMarkers);
     if (session.grip.hasPointerCapture?.(session.pointer)) session.grip.releasePointerCapture(session.pointer);
   }
   function detach(card) {
@@ -59,14 +60,22 @@
     return window;
   }
   function point(card, session) {
-    const row = card.shadowRoot.elementFromPoint(session.x, session.y)?.closest("[data-item-id]");
-    session.target?.classList.remove("sort-before", "sort-after");
+    const hit = card.shadowRoot.elementFromPoint(session.x, session.y);
+    const row = hit?.closest("[data-item-id]")
+      || session.gapTarget?.(hit, session.row, session.x, session.y, session.canMove);
+    session.target?.classList.remove(...dropMarkers);
     session.target = row && session.canMove(session.id, row.dataset.itemId) ? row : null;
-    if (session.target) {
-      const box = row.getBoundingClientRect();
+    if (!session.target) return;
+    const box = row.getBoundingClientRect();
+    const inline = session.isInline?.(row);
+    if (inline) {
+      const rightHalf = session.x > box.left + box.width / 2;
+      session.after = getComputedStyle(row).direction === "rtl" ? !rightHalf : rightHalf;
+    } else {
       session.after = session.y > box.top + box.height / 2;
-      row.classList.add(session.after ? "sort-after" : "sort-before");
     }
+    const edge = session.after ? "after" : "before";
+    row.classList.add(inline ? `sort-inline-${edge}` : `sort-${edge}`);
   }
   function tick(card, session) {
     if (sessions.get(card) !== session || !session.grip.isConnected) { cancel(card); return; }
@@ -93,7 +102,7 @@
     });
   }
   function bindGrips(card, root, actions) {
-    const { listen, enabled: canSort, canMove, siblings, move: moveRow } = actions;
+    const { listen, enabled: canSort, canMove, siblings, move: moveRow, gapTarget, isInline } = actions;
     root.querySelectorAll("[data-sort-grip]").forEach(grip => {
       listen(grip, "click", event => { event.preventDefault(); event.stopPropagation(); });
       listen(grip, "keydown", event => {
@@ -110,7 +119,7 @@
         event.preventDefault(); event.stopPropagation(); cancel(card);
         grip.focus({preventScroll:true});
         const row = grip.closest("[data-item-id]");
-        const session = {grip, row, canMove, id:grip.dataset.sortGrip, pointer:event.pointerId, x:event.clientX, y:event.clientY, startX:event.clientX, startY:event.clientY, scroll:scrollParent(row), active:false};
+        const session = {grip, row, canMove, gapTarget, isInline, id:grip.dataset.sortGrip, pointer:event.pointerId, x:event.clientX, y:event.clientY, startX:event.clientX, startY:event.clientY, scroll:scrollParent(row), active:false};
         sessions.set(card, session); grip.setPointerCapture(event.pointerId);
         session.frame = requestAnimationFrame(() => tick(card, session));
       });
@@ -131,6 +140,6 @@
       for (const type of ["pointercancel", "lostpointercapture"]) listen(grip, type, () => cancel(card));
     });
   }
-  const styles = () => `.item.manual-sort:not(.with-image):not(.without-image){grid-template-columns:30px auto minmax(0,1fr)}.item.with-image.manual-sort{grid-template-columns:30px 38px 46px minmax(0,1fr) auto}.item.without-image.manual-sort{grid-template-columns:30px 38px minmax(0,1fr) auto}.item>.sort-grip{width:28px;min-height:44px;padding:0;border:0;background:transparent;color:var(--secondary-text-color);cursor:grab;touch-action:none;user-select:none}.sort-grip ha-icon{--mdc-icon-size:22px;pointer-events:none}.item.sort-dragging{opacity:.45}.item.sort-before{box-shadow:inset 0 3px var(--primary-color)}.item.sort-after{box-shadow:inset 0 -3px var(--primary-color)}.sort-grip:focus-visible{outline:2px solid var(--primary-color);border-radius:4px}`;
+  const styles = () => `.item.manual-sort:not(.with-image):not(.without-image){grid-template-columns:30px auto minmax(0,1fr)}.item.with-image.manual-sort{grid-template-columns:30px 38px 46px minmax(0,1fr) auto}.item.without-image.manual-sort{grid-template-columns:30px 38px minmax(0,1fr) auto}.item>.sort-grip{width:28px;min-height:44px;padding:0;border:0;background:transparent;color:var(--secondary-text-color);cursor:grab;touch-action:none;user-select:none}.sort-grip ha-icon{--mdc-icon-size:22px;pointer-events:none}.item.sort-dragging{opacity:.45}.item.sort-before{box-shadow:inset 0 3px var(--primary-color)}.item.sort-after{box-shadow:inset 0 -3px var(--primary-color)}.item:is(.sort-inline-before,.sort-inline-after){position:relative}.item:is(.sort-inline-before,.sort-inline-after)::before{content:"";position:absolute;inset-block:4px;width:3px;border-radius:2px;background:var(--primary-color);pointer-events:none;z-index:1}.item.sort-inline-before::before{inset-inline-start:0}.item.sort-inline-after::before{inset-inline-end:0}.sort-grip:focus-visible{outline:2px solid var(--primary-color);border-radius:4px}`;
   globalThis.HaListManagerItemSort = {enabled, compatible, move, bind, bindGrips, cancel, detach, styles};
 })();

@@ -38,6 +38,9 @@ class ListRecord:
     auto_delete_delay_minutes: int = 0
     auto_delete_confirm: bool = False
 
+    link_check_enabled: bool = True
+    link_check_disabled: bool = False
+
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
         result = asdict(self)
@@ -76,6 +79,7 @@ class ListItemRecord:
     last_checked_at: str | None = None
     monitoring_paused: bool = False
     labels: tuple["LabelRecord", ...] = ()
+    url: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""

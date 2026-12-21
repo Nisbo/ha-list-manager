@@ -4,12 +4,12 @@ from typing import Final
 
 DOMAIN: Final = "ha_list_manager"
 INTEGRATION_NAME: Final = "HA List Manager"
-VERSION: Final = "1.2.0b2"
+VERSION: Final = "1.2.0b3"
 DATABASE_FILENAME: Final = "ha_list_manager.db"
-DATABASE_SCHEMA_VERSION: Final = 19
+DATABASE_SCHEMA_VERSION: Final = 25
 EVENT_WATCHLIST_CHANGED: Final = f"{DOMAIN}_watchlist_changed"
 EVENT_TV_GUIDE_CHANGED: Final = f"{DOMAIN}_tv_guide_changed"
-LIST_TYPES: Final = ("shopping", "todo", "inventory")
+LIST_TYPES: Final = ("shopping", "todo", "inventory", "links")
 LIST_PROVIDERS: Final = ("local", "bring")
 SCANNER_ACTIONS: Final = ("add", "remove", "register", "correct")
 SCANNER_ROUTING: Final = ("active_target", "fixed")
@@ -17,6 +17,7 @@ EVENT_INVENTORY_CHANGED: Final = f"{DOMAIN}_inventory_changed"
 EVENT_SCANNER_TARGET_CHANGED: Final = f"{DOMAIN}_scanner_target_changed"
 EVENT_SCAN_PROCESSED: Final = f"{DOMAIN}_scan_processed"
 EVENT_LISTS_CHANGED: Final = f"{DOMAIN}_lists_changed"
+EVENT_LINK_LISTS_CHANGED: Final = f"{DOMAIN}_link_lists_changed"
 EVENT_ITEMS_CHANGED: Final = f"{DOMAIN}_items_changed"
 EVENT_ITEM_MUTATED: Final = f"{DOMAIN}_item_mutated"
 EVENT_ALEXA_CHANGED: Final = f"{DOMAIN}_alexa_changed"

@@ -1,4 +1,6 @@
 import "./ha-list-manager-qr-encoder.js";
+import "./ha-list-manager-link-check.js";
+import "./ha-list-manager-link-target.js";
 import "./ha-list-manager-frontend-refresh.js";
 import "./ha-list-manager-dialog-sections.js?v=1.1.0b3-labels";
 import "./ha-list-manager-shopping-scanner.js?v=1.1.0b3-toolbar2";
@@ -86,7 +88,7 @@ function haListManagerPanelTextRequest(hass, message) {
   return hass.callWS(message.type?.startsWith("ha_list_manager/") ? { ...message, language: haListManagerPanelTextLanguage(hass) } : message);
 }
 
-const PANEL_VERSION = "1.2.0b2";
+const PANEL_VERSION = "1.2.0b3";
 const GROUP_PICKER_RESULT_LIMIT = 100;
 const API = "ha_list_manager";
 const ITEMS_EVENT = "ha_list_manager_items_changed";
@@ -115,8 +117,13 @@ const LIST_TYPES = (hass = null) => ({
   shopping: { label: haListManagerPanelText("ui.shopping_list", {}, hass), icon: "mdi:cart-outline" },
   bring: { label: haListManagerPanelText("ui.bring", {}, hass), icon: "mdi:cart-arrow-down" },
   todo: { label: haListManagerPanelText("todo.task_list", {}, hass), icon: "mdi:checkbox-marked-outline" },
+  links: { label: haListManagerPanelText("links.title", {}, hass), icon: "mdi:link-variant" },
   inventory: { label: haListManagerPanelText("ui.inventory_list", {}, hass), icon: "mdi:package-variant-closed" },
 });
+const LIST_OVERVIEW_TABS = [
+  ["all", "ui.all"], ["shopping", "ui.shopping_lists"], ["todo", "ui.todo"],
+  ["inventory", "ui.inventory_lists"], ["links", "links.title"], ["bring", "ui.bring"],
+];
 const SCANNER_ACTIONS = (hass = null) => ({
   add: { label: haListManagerPanelText("ui.stock_in", {}, hass), icon: "mdi:package-variant-plus" },
   remove: { label: haListManagerPanelText("inventory.withdraw", {}, hass), icon: "mdi:package-variant-minus" },
@@ -155,6 +162,7 @@ class HaListManagerPanel extends HTMLElement {
     this._productTotal = 0;
     this._listItemSearch = "";
     this._listDetailTab = "overview";
+    this._listOverviewTab = "all";
     this._listAssignmentGroups = [];
     this._listAssignmentsLoading = false;
     this._listAssignmentsRequestId = 0;
@@ -847,7 +855,9 @@ class HaListManagerPanel extends HTMLElement {
     this._error = "";
     if (!quiet) this._render();
     try {
-      const result = await haListManagerPanelTextRequest(this._hass, { type: `${API}/items/list`, list_id: listId });
+      const isLinkList = this._findList(listId)?.list_type === "links";
+      const result = await haListManagerPanelTextRequest(this._hass, { type: `${API}/${isLinkList ? "links/library" : "items/list"}`, list_id: listId });
+      if (isLinkList) result.items = result.entries.map((entry) => ({...entry, name: entry.title, description: entry.note}));
       if (requestId !== this._itemsRequestId || listId !== this._selectedListId) return;
       const nextItems = result.items || [];
       const changed = JSON.stringify(nextItems) !== JSON.stringify(this._items);
@@ -1239,6 +1249,7 @@ class HaListManagerPanel extends HTMLElement {
       "custom:ha-list-manager-shopping-card",
       "custom:ha-list-manager-todo-card",
       "custom:ha-list-manager-inventory-card",
+      "custom:ha-list-manager-link-card",
     ].includes(node.type)) {
       const listId = node.list_id || entityMap.get(node.entity);
       if (listId) {
@@ -1533,6 +1544,7 @@ class HaListManagerPanel extends HTMLElement {
     this._categoryProducts = [];
     this._listAssignmentGroups = [];
     this._activeSection = favorite.section;
+    if (favorite.section === "lists" && !favorite.target_id) this._listOverviewTab = "all";
     if (favorite.section === "lists" && favorite.target_id) {
       this._selectedListId = favorite.target_id;
       this._listDetailTab = favorite.tab === "items" ? "items" : "overview";
@@ -1591,12 +1603,14 @@ class HaListManagerPanel extends HTMLElement {
       <div class="overview-grid">
         ${this._overviewCard("mdi:format-list-bulleted", haListManagerPanelText("ui.lists", {}, this._hass), value("lists_total", info.list_count ?? this._lists.length), [
           [haListManagerPanelText("ui.shopping", {}, this._hass), value("lists_shopping")], [haListManagerPanelText("ui.bring", {}, this._hass), value("lists_bring")], [haListManagerPanelText("ui.tasks", {}, this._hass), value("lists_todo")], [haListManagerPanelText("ui.inventory", {}, this._hass), value("lists_inventory")],
+          [LIST_TYPES(this._hass).links.label, value("lists_links")],
         ])}
         ${this._overviewCard("mdi:format-list-checks", haListManagerPanelText("ui.shopping_task_entries", {}, this._hass), value("items_total"), [
           [haListManagerPanelText("ui.open", {}, this._hass), value("items_open")], [haListManagerPanelText("ui.completed", {}, this._hass), value("items_completed")],
         ])}
-        ${this._overviewCard("mdi:playlist-edit", haListManagerPanelText("ui.entries_by_list_type", {}, this._hass), value("items_shopping") + value("items_bring") + value("items_todo"), [
+        ${this._overviewCard("mdi:playlist-edit", haListManagerPanelText("ui.entries_by_list_type", {}, this._hass), value("items_shopping") + value("items_bring") + value("items_todo") + value("items_links"), [
           [haListManagerPanelText("ui.shopping", {}, this._hass), value("items_shopping")], [haListManagerPanelText("ui.bring", {}, this._hass), value("items_bring")], [haListManagerPanelText("ui.tasks", {}, this._hass), value("items_todo")],
+          [LIST_TYPES(this._hass).links.label, value("items_links")],
         ])}
         ${this._overviewCard("mdi:package-variant-closed", haListManagerPanelText("inventory.products_in_inventory", {}, this._hass), value("inventory_entries"), [
           [haListManagerPanelText("ui.total_stock", {}, this._hass), value("inventory_stock")], [haListManagerPanelText("inventory.below_minimum", {}, this._hass), value("inventory_below_minimum")],
@@ -2059,8 +2073,16 @@ class HaListManagerPanel extends HTMLElement {
   }
 
   _renderLists() {
-    const rows = this._lists.map((record) => {
-      const type = LIST_TYPES(this._hass)[record.list_type] || LIST_TYPES(this._hass).shopping;
+    const activeTab = this._listOverviewTab;
+    const types = LIST_TYPES(this._hass);
+    const t = key => haListManagerPanelText(key, {}, this._hass);
+    const lists = activeTab === "all" ? this._lists : this._lists.filter(record => record.list_type === activeTab);
+    const tabs = `<div class="scan-history-tabs label-tabs" role="tablist" aria-label="${this._escape(t("ui.lists"))}">
+      ${LIST_OVERVIEW_TABS.map(([id, label]) => `<button type="button" class="${id === activeTab ? "active" : ""}"
+        data-list-overview-tab="${id}" id="list-overview-tab-${id}" role="tab" aria-selected="${id === activeTab}" aria-controls="list-overview-content">
+        <ha-icon icon="${types[id]?.icon || "mdi:format-list-bulleted"}"></ha-icon>${this._escape(t(label))}</button>`).join("")}</div>`;
+    const rows = lists.map((record) => {
+      const type = types[record.list_type] || types.shopping;
       return `<article class="list-row">
         <button class="list-open" type="button" data-open-list="${record.id}">
           <span class="list-icon"><ha-icon icon="${this._escape(record.icon || type.icon)}"></ha-icon></span>
@@ -2068,16 +2090,154 @@ class HaListManagerPanel extends HTMLElement {
           <ha-icon class="chevron" icon="mdi:chevron-right"></ha-icon>
         </button>
         <div class="row-actions">
-          <button class="icon-button" type="button" data-list-script="${record.id}" title="${haListManagerPanelText("scripts.title", {}, this._hass)}"><ha-icon icon="mdi:script-text-outline"></ha-icon></button>
+          ${record.list_type === "links" ? "" : `<button class="icon-button" type="button" data-list-script="${record.id}" title="${haListManagerPanelText("scripts.title", {}, this._hass)}"><ha-icon icon="mdi:script-text-outline"></ha-icon></button>`}
           <button class="icon-button" type="button" data-edit-list="${record.id}" title="${haListManagerPanelText("ui.edit_list", {}, this._hass)}"><ha-icon icon="mdi:pencil"></ha-icon></button>
           <button class="icon-button danger" type="button" data-delete-list="${record.id}" title="${haListManagerPanelText("ui.delete_list", {}, this._hass)}"><ha-icon icon="mdi:delete-outline"></ha-icon></button>
         </div>
       </article>`;
     }).join("");
-    const content = this._lists.length
+    const content = lists.length
       ? `<ha-card class="list-card">${rows}</ha-card>`
+      : activeTab !== "all"
+        ? `<ha-card class="empty-state"><ha-icon icon="${types[activeTab].icon}"></ha-icon><h3>${t("ui.no_lists_of_type")}</h3></ha-card>`
       : `<ha-card class="empty-state"><ha-icon icon="mdi:playlist-plus"></ha-icon><h3>${haListManagerPanelText("ui.no_lists_created", {}, this._hass)}</h3><p>${haListManagerPanelText("ui.create_first_list_hint", {}, this._hass)}</p><button class="ha-button primary" type="button" data-add-list><ha-icon icon="mdi:plus"></ha-icon>${haListManagerPanelText("ui.create_first_list", {}, this._hass)}</button></ha-card>`;
-    return `<section class="content-header with-action"><div class="heading-wrap"><ha-icon icon="mdi:format-list-bulleted"></ha-icon><div><h2>${haListManagerPanelText("ui.lists", {}, this._hass)}</h2><p>${haListManagerPanelText("help.backend_list_types", {}, this._hass)}</p></div></div><button class="ha-button primary" type="button" data-add-list><ha-icon icon="mdi:plus"></ha-icon>${haListManagerPanelText("ui.create_list", {}, this._hass)}</button></section>${this._inlineError()}${content}`;
+    return `<section class="content-header with-action"><div class="heading-wrap"><ha-icon icon="mdi:format-list-bulleted"></ha-icon><div><h2>${haListManagerPanelText("ui.lists", {}, this._hass)}</h2><p>${haListManagerPanelText("help.backend_list_types", {}, this._hass)}</p></div></div><div class="header-actions">
+      ${activeTab === "links" ? `<button class="ha-button" type="button" data-link-sidebar-settings><ha-icon icon="mdi:dock-left"></ha-icon>${t("links.sidebar_settings")}</button>
+      <button class="ha-button" type="button" data-link-certificates><ha-icon icon="mdi:certificate-outline"></ha-icon>${t("links.certificate_exceptions")}</button>` : ""}
+      <button class="ha-button primary" type="button" data-add-list><ha-icon icon="mdi:plus"></ha-icon>${t("ui.create_list")}</button></div></section>
+      ${tabs}${this._inlineError()}<div id="list-overview-content" role="tabpanel" aria-labelledby="list-overview-tab-${activeTab}">${content}</div>`;
+  }
+
+  async _openLinkSidebarSettings() {
+    const dialog = {kind:"link-sidebar"};
+    this._dialog = dialog;
+    this._error = "";
+    this._render();
+    try {
+      const [settings] = await Promise.all([
+        haListManagerPanelTextRequest(this._hass, {type:`${API}/links/sidebar/get`}),
+        import("./ha-list-manager-link-card.js"),
+      ]);
+      if (this._dialog !== dialog) return;
+      const editor = await customElements.get("ha-list-manager-link-card").getConfigForm(this._hass);
+      if (this._dialog !== dialog) return;
+      const startLists = this._lists.filter(record => record.list_type === "links" &&
+        record.enabled !== false && record.link_sidebar_visible !== false);
+      const appearance = editor.schema.find(field => field.name === "appearance");
+      const t = key => haListManagerPanelText(`links.${key}`, {}, this._hass);
+      dialog.settings = settings;
+      dialog.form = {
+        schema:[
+          {name:"enabled",selector:{boolean:{}}},
+          {name:"start_mode",selector:{select:{mode:"dropdown",options:[
+            {value:"overview",label:t("sidebar_start_overview")}, {value:"list",label:t("sidebar_start_list")},
+          ]}}},
+          {name:"start_list_id",selector:{select:{mode:"dropdown",
+            options:startLists.map(({id,name}) => ({value:id,label:name}))}},visible:{field:"start_mode",value:"list"}},
+          {...appearance,schema:appearance.schema.filter(({name}) => ["layout","show_notes","show_link_address"].includes(name))},
+        ],
+        computeLabel: field => ({
+          enabled:t("sidebar_enabled"),start_mode:t("sidebar_start_mode"),start_list_id:t("sidebar_start_list"),
+        })[field.name] || editor.computeLabel(field),
+        computeHelper: field => editor.computeHelper(field),
+      };
+    } catch (error) {
+      if (this._dialog === dialog) this._error = this._formatError(error);
+    }
+    if (this._dialog === dialog) this._render();
+  }
+
+  _renderLinkSidebarSettings() {
+    const {settings} = this._dialog;
+    const t = key => haListManagerPanelText(key, {}, this._hass);
+    return `<div class="dialog-backdrop" data-close-dialog><section class="dialog" role="dialog" aria-modal="true" data-dialog-panel>
+      ${this._dialogHeader(t("links.sidebar_settings"))}
+      ${settings ? `<ha-form data-link-sidebar-form></ha-form>` : this._error ? "" : `<p role="status">${t("links.loading")}</p>`}
+      ${this._dialogError()}
+      <div class="dialog-actions">
+        ${settings ? `<button class="ha-button primary" type="button" data-save-link-sidebar ${this._busy ? "disabled" : ""}>${t("ui.save")}</button>` : ""}
+        <button class="ha-button" type="button" data-cancel-dialog>${t("ui.cancel")}</button>
+      </div>
+    </section></div>`;
+  }
+
+  _bindLinkSidebarSettings() {
+    this.shadowRoot.querySelector("[data-link-sidebar-settings]")?.addEventListener("click", () => void this._openLinkSidebarSettings());
+    const form = this.shadowRoot.querySelector("[data-link-sidebar-form]");
+    if (!form) return;
+    const dialog = this._dialog;
+    Object.assign(form, dialog.form, {hass:this._hass, data:dialog.settings});
+    form.addEventListener("value-changed", event => {
+      dialog.settings = {...dialog.settings,...event.detail.value};
+      form.data = dialog.settings;
+    });
+    this.shadowRoot.querySelector("[data-save-link-sidebar]").addEventListener("click", () => {
+      if (this._busy) return;
+      void this._runDialogAction(async () => {
+        await haListManagerPanelTextRequest(this._hass, {
+          type:`${API}/links/sidebar/save`, settings:dialog.settings,
+        });
+        if (this._dialog === dialog) this._dialog = null;
+      });
+    });
+  }
+
+  async _openLinkCertificates() {
+    const dialog = {kind:"link-certificates", certificates:null, revoke:null};
+    this._dialog = dialog;
+    this._error = "";
+    this._render();
+    try {
+      const {certificates} = await haListManagerPanelTextRequest(this._hass, {type:`${API}/links/certificates`});
+      if (this._dialog === dialog) dialog.certificates = certificates;
+    } catch (error) {
+      if (this._dialog === dialog) {
+        dialog.certificates = [];
+        this._error = this._formatError(error);
+      }
+    } finally {
+      if (this._dialog === dialog) this._render();
+    }
+  }
+
+  _renderLinkCertificatesDialog() {
+    const {certificates, revoke} = this._dialog;
+    const t = (key, values = {}) => this._escape(haListManagerPanelText(`links.${key}`, values, this._hass));
+    const rows = certificates?.map(certificate => {
+      const {authority, expires_at} = certificate;
+      const expiry = this._formatDue(expires_at);
+      return `<article class="list-row certificate-exception-row"><div class="list-details">
+        <strong>${this._escape(authority)}</strong><small>${t(Date.parse(expires_at) <= Date.now() ? "certificate_expired_on" : "certificate_valid_until", {date:expiry})}</small>
+        </div><button class="ha-button danger" type="button" data-link-certificate-remove="${this._escape(authority)}">
+          <ha-icon icon="mdi:delete-outline"></ha-icon>${t("certificate_revoke")}</button></article>`;
+    }).join("");
+    const disabled = this._busy ? "disabled" : "";
+    const content = revoke
+      ? `<p>${t("certificate_revoke_confirm", {authority:revoke.authority})}</p>${this._dialogError()}
+        <div class="dialog-actions"><button class="ha-button destructive" type="button" data-link-certificate-confirm ${disabled}>${t("certificate_revoke")}</button>
+          <button class="ha-button" type="button" data-link-certificate-cancel ${disabled}>${haListManagerPanelText("ui.cancel", {}, this._hass)}</button></div>`
+      : `<p class="field-help">${t("certificate_exceptions_help")}</p>
+        ${this._dialogError()}${rows ? `<ha-card class="list-card">${rows}</ha-card>` : `<p class="field-help">${t(certificates ? "certificate_exceptions_empty" : "target_loading")}</p>`}
+        <div class="dialog-actions"><button class="ha-button" type="button" data-cancel-dialog>${haListManagerPanelText("ui.close", {}, this._hass)}</button></div>`;
+    return `<div class="dialog-backdrop" data-close-dialog><section class="dialog" role="${revoke ? "alertdialog" : "dialog"}" aria-modal="true" data-dialog-panel>
+      ${this._dialogHeader(t(revoke ? "certificate_revoke_title" : "certificate_exceptions"))}
+      ${content}</section></div>`;
+  }
+
+  async _revokeLinkCertificate() {
+    const dialog = this._dialog;
+    if (this._busy || dialog?.kind !== "link-certificates" || !dialog.revoke) return;
+    const {authority, fingerprint} = dialog.revoke;
+    await this._runDialogAction(async () => {
+      this._render();
+      const result = await haListManagerPanelTextRequest(this._hass, {
+        type:`${API}/links/revoke_certificate`, authority, fingerprint, confirm:true,
+      });
+      if (this._dialog !== dialog) return;
+      dialog.certificates = result.certificates;
+      dialog.revoke = null;
+      if (!result.removed) throw new Error(haListManagerPanelText("links.certificate_exception_changed", {}, this._hass));
+    });
   }
 
   _renderListDetail() {
@@ -2090,7 +2250,7 @@ class HaListManagerPanel extends HTMLElement {
       ? this._renderListItemsTab(list, type)
       : this._renderListOverview(list);
     return `<button class="back-button" type="button" data-back-lists><ha-icon icon="mdi:arrow-left"></ha-icon>${haListManagerPanelText("ui.back_to_lists", {}, this._hass)}</button>
-      <section class="content-header with-action"><div class="heading-wrap"><span class="detail-icon"><ha-icon icon="${this._escape(list.icon || type.icon)}"></ha-icon></span><div class="list-detail-heading"><h2>${this._escape(list.name)}</h2><p>${type.label}</p>${this._renderListIdentifier(list.id)}</div></div><div class="header-actions"><button class="ha-button" type="button" data-list-script="${list.id}"><ha-icon icon="mdi:script-text-outline"></ha-icon>${haListManagerPanelText("scripts.title", {}, this._hass)}</button><button class="ha-button" type="button" data-edit-current-list><ha-icon icon="mdi:pencil"></ha-icon>${haListManagerPanelText("ui.edit_list", {}, this._hass)}</button><button class="ha-button primary" type="button" data-add-item><ha-icon icon="mdi:plus"></ha-icon>${haListManagerPanelText("ui.create_entry", {}, this._hass)}</button></div></section>
+      <section class="content-header with-action"><div class="heading-wrap"><span class="detail-icon"><ha-icon icon="${this._escape(list.icon || type.icon)}"></ha-icon></span><div class="list-detail-heading"><h2>${this._escape(list.name)}</h2><p>${type.label}</p>${this._renderListIdentifier(list.id)}</div></div><div class="header-actions">${list.list_type === "links" ? "" : `<button class="ha-button" type="button" data-list-script="${list.id}"><ha-icon icon="mdi:script-text-outline"></ha-icon>${haListManagerPanelText("scripts.title", {}, this._hass)}</button>`}<button class="ha-button" type="button" data-edit-current-list><ha-icon icon="mdi:pencil"></ha-icon>${haListManagerPanelText("ui.edit_list", {}, this._hass)}</button><button class="ha-button primary" type="button" data-add-item><ha-icon icon="mdi:plus"></ha-icon>${haListManagerPanelText("ui.create_entry", {}, this._hass)}</button></div></section>
       ${tabs}${this._inlineError()}${body}`;
   }
 
@@ -2109,7 +2269,7 @@ class HaListManagerPanel extends HTMLElement {
       : haListManagerPanelText("ui.task_search_fields", {}, this._hass);
     const search = this._listItemSearch.trim().toLocaleLowerCase();
     const filteredItems = (search
-      ? this._items.filter((item) => [item.name, item.description, item.category, ...(item.labels || []).map((label) => label.name)]
+      ? this._items.filter((item) => [item.name, item.description, item.category, item.url, ...(item.labels || []).map((label) => label.name)]
         .some((value) => String(value || "").toLocaleLowerCase().includes(search)))
       : [...this._items]);
     filteredItems.sort((left, right) => left.name.localeCompare(right.name, haListManagerPanelTextLocale(this._hass), { sensitivity: "base", numeric: true }));
@@ -2162,7 +2322,7 @@ class HaListManagerPanel extends HTMLElement {
         <span class="matrix-corner" aria-hidden="true"></span><strong role="columnheader">${haListManagerPanelText("ui.global", {}, this._hass)}</strong><strong role="columnheader">${this._escape(typeLabel)}</strong><strong role="columnheader">${haListManagerPanelText("ui.custom", {}, this._hass)}</strong>
         <strong role="rowheader">${haListManagerPanelText("ui.categories", {}, this._hass)}</strong>${toggle("use_global_categories", list.use_global_categories, haListManagerPanelText("ui.categories", {}, this._hass), haListManagerPanelText("ui.global", {}, this._hass))}${toggle("use_type_categories", list.use_type_categories, haListManagerPanelText("ui.categories", {}, this._hass), typeLabel)}${own(categoryCount, haListManagerPanelText("ui.categories", {}, this._hass))}
         <strong role="rowheader">${haListManagerPanelText("ui.labels", {}, this._hass)}</strong>${toggle("use_global_labels", list.use_global_labels, haListManagerPanelText("ui.labels", {}, this._hass), haListManagerPanelText("ui.global", {}, this._hass))}${toggle("use_type_labels", list.use_type_labels, haListManagerPanelText("ui.labels", {}, this._hass), typeLabel)}${own(labelCount, haListManagerPanelText("ui.labels", {}, this._hass))}
-        <strong role="rowheader">${chipLabel}</strong>${globalChipCell}${toggle("use_type_chips", list.use_type_chips, chipLabel, typeLabel)}${own(chipCount, chipLabel)}
+        ${list.list_type === "links" ? "" : `<strong role="rowheader">${chipLabel}</strong>${globalChipCell}${toggle("use_type_chips", list.use_type_chips, chipLabel, typeLabel)}${own(chipCount, chipLabel)}`}
       </div>
       ${list.list_type === "shopping" && list.provider === "local" ? `<div class="list-dishes-toggle"><span><strong>${haListManagerPanelText("recipes.dishes", {}, this._hass)}</strong><small>${haListManagerPanelText("help.include_shared_dishes", {}, this._hass)}</small></span>${toggle("use_dishes", list.use_dishes, haListManagerPanelText("recipes.dishes", {}, this._hass), haListManagerPanelText("ui.this_list", {}, this._hass))}</div>` : ""}
       ${list.list_type === "shopping" && list.provider === "local" ? `<div class="list-dishes-toggle"><span><strong>${haListManagerPanelText("ui.tandoor_recipe_source", {}, this._hass)}</strong><small>${haListManagerPanelText("help.tandoor_recipe_search", {}, this._hass)}</small></span>${toggle("use_tandoor", list.use_tandoor, haListManagerPanelText("ui.tandoor_recipe_source", {}, this._hass), haListManagerPanelText("ui.this_list", {}, this._hass))}</div>` : ""}
@@ -2191,8 +2351,8 @@ class HaListManagerPanel extends HTMLElement {
       [haListManagerPanelText("categories.own", {}, this._hass), haListManagerPanelText("help.list_own_categories", {}, this._hass), "category", categories, `<button class="icon-button" type="button" data-add-list-category title="${haListManagerPanelText("ui.add_category", {}, this._hass)}" aria-label="${haListManagerPanelText("ui.add_category", {}, this._hass)}"><ha-icon icon="mdi:plus"></ha-icon></button>`],
       [haListManagerPanelText("ui.custom_labels", {}, this._hass), haListManagerPanelText("labels.this_list_only_help", {}, this._hass), "label", labels, `<button class="icon-button" type="button" data-add-label data-label-scope="list" data-label-list-id="${list.id}" title="${haListManagerPanelText("ui.add_label", {}, this._hass)}" aria-label="${haListManagerPanelText("ui.add_label", {}, this._hass)}"><ha-icon icon="mdi:plus"></ha-icon></button>`],
       [list.list_type === "todo" ? haListManagerPanelText("todo.own_templates", {}, this._hass) : haListManagerPanelText("ui.custom_item_chips", {}, this._hass), list.list_type === "todo" ? haListManagerPanelText("help.list_todo_templates", {}, this._hass) : haListManagerPanelText("chips.this_list_quick_inputs_help", {}, this._hass), "chip", chips, `<button class="icon-button" type="button" data-add-chip data-chip-scope="list" data-chip-list-id="${list.id}" data-chip-kind="${list.list_type === "todo" ? "todo_template" : "entry"}" title="${haListManagerPanelText("ui.add_named", {p0:(list.list_type === "todo" ? haListManagerPanelText("ui.template", {}, this._hass) : haListManagerPanelText("ui.chip", {}, this._hass))}, this._hass)}" aria-label="${haListManagerPanelText("ui.add_named", {p0:(list.list_type === "todo" ? haListManagerPanelText("ui.template", {}, this._hass) : haListManagerPanelText("ui.chip", {}, this._hass))}, this._hass)}"><ha-icon icon="mdi:plus"></ha-icon></button>`],
-    ].map(([title, description, kind, records, action]) => `<ha-card class="detail-section list-scope-card"><div class="section-heading"><div><h3>${title}</h3><p>${description}</p></div>${action}</div>${this._renderListScopePills(records, kind)}${kind === "category" ? this._renderListAssignmentLinks(list) : ""}</ha-card>`).join("");
-    return `${bringStatus}<div class="inventory-detail-stats list-detail-stats"><ha-card><strong>${this._items.length}</strong><span>${haListManagerPanelText("ui.entries", {}, this._hass)}</span></ha-card><ha-card><strong>${open}</strong><span>offen</span></ha-card><ha-card><strong>${completed}</strong><span>erledigt</span></ha-card><ha-card><strong>${categories.length + labels.length + chips.length}</strong><span>${haListManagerPanelText("ui.custom_content", {}, this._hass)}</span></ha-card></div>
+    ].filter(([, , kind]) => list.list_type !== "links" || kind !== "chip").map(([title, description, kind, records, action]) => `<ha-card class="detail-section list-scope-card"><div class="section-heading"><div><h3>${title}</h3><p>${description}</p></div>${action}</div>${this._renderListScopePills(records, kind)}${kind === "category" && list.list_type !== "links" ? this._renderListAssignmentLinks(list) : ""}</ha-card>`).join("");
+    return `${bringStatus}<div class="inventory-detail-stats list-detail-stats"><ha-card><strong>${this._items.length}</strong><span>${haListManagerPanelText("ui.entries", {}, this._hass)}</span></ha-card>${list.list_type === "links" ? "" : `<ha-card><strong>${open}</strong><span>offen</span></ha-card><ha-card><strong>${completed}</strong><span>erledigt</span></ha-card>`}<ha-card><strong>${categories.length + labels.length + chips.length}</strong><span>${haListManagerPanelText("ui.custom_content", {}, this._hass)}</span></ha-card></div>
       <div class="list-scope-grid">${contentCards}</div>
       <div class="inventory-detail-grid list-overview-bottom">${this._renderListAvailability(list, categories.length, labels.length, chips.length)}${this._renderDashboardUsage(list)}</div>`;
   }
@@ -2240,16 +2400,18 @@ class HaListManagerPanel extends HTMLElement {
   }
 
   _renderItemRow(item, listType) {
-    const canComplete = listType !== "inventory";
+    const isLink = listType === "links";
+    const canComplete = !isLink && listType !== "inventory";
     const parts = [];
-    if (listType !== "todo") parts.push(haListManagerPanelText("ui.count_value", {p0:(item.quantity)}, this._hass));
+    if (!isLink && listType !== "todo") parts.push(haListManagerPanelText("ui.count_value", {p0:(item.quantity)}, this._hass));
+    if (isLink && item.url) parts.push(globalThis.HaListManagerLinkTarget.search(item.url)?.template || item.url);
     if (item.category) parts.push(item.category);
     if (item.due_at) parts.push(haListManagerPanelText("ui.due_value", {p0:(this._formatDue(item.due_at))}, this._hass));
     const displayName = listType === "todo"
       ? String(item.name || "").replace(/\s*\{\{\d+[HDM]\}\}\s*$/i, "").trim()
       : item.name;
     return `<article class="item-row${item.completed ? " completed" : ""}">
-      <div class="item-check">${canComplete ? `<ha-checkbox data-toggle-item="${item.id}" title="${haListManagerPanelText("ui.completed", {}, this._hass)}"></ha-checkbox>` : `<ha-icon icon="mdi:package-variant"></ha-icon>`}</div>
+      <div class="item-check">${canComplete ? `<ha-checkbox data-toggle-item="${item.id}" title="${haListManagerPanelText("ui.completed", {}, this._hass)}"></ha-checkbox>` : `<ha-icon icon="${isLink ? this._escape(item.icon || "mdi:link-variant") : "mdi:package-variant"}"></ha-icon>`}</div>
       <button class="item-open" type="button" data-edit-item="${item.id}">
         <strong>${this._escape(displayName)}</strong>
         ${parts.length ? `<small>${this._escape(parts.join(" · "))}</small>` : ""}
@@ -2336,6 +2498,7 @@ class HaListManagerPanel extends HTMLElement {
       ["shopping", haListManagerPanelText("ui.shopping_list", {}, this._hass), (category) => category.scope === "list_type" && category.list_type === "shopping"],
       ["inventory", haListManagerPanelText("ui.inventory", {}, this._hass), (category) => category.scope === "list_type" && category.list_type === "inventory"],
       ["todo", haListManagerPanelText("ui.todo", {}, this._hass), (category) => category.scope === "list_type" && category.list_type === "todo"],
+      ["links", LIST_TYPES(this._hass).links.label, (category) => category.scope === "list_type" && category.list_type === "links"],
       ["specific", haListManagerPanelText("ui.specific", {}, this._hass), (category) => category.scope === "list"],
       ["dynamic", haListManagerPanelText("ui.dynamic", {}, this._hass), () => false],
     ];
@@ -2345,6 +2508,7 @@ class HaListManagerPanel extends HTMLElement {
       shopping: haListManagerPanelText("help.shopping_type_categories", {}, this._hass),
       inventory: haListManagerPanelText("help.inventory_type_categories", {}, this._hass),
       todo: haListManagerPanelText("help.todo_type_categories", {}, this._hass),
+      links: LIST_TYPES(this._hass).links.label,
       specific: haListManagerPanelText("help.manage_list_categories", {}, this._hass),
       dynamic: haListManagerPanelText("help.dynamic_categories", {}, this._hass),
     };
@@ -2444,7 +2608,7 @@ class HaListManagerPanel extends HTMLElement {
           ? haListManagerPanelText("help.custom_combined_order", {}, this._hass)
           : haListManagerPanelText("help.inherited_category_order", {}, this._hass);
     const listSelector = ["global", "list_type"].includes(mode) ? "" : `<label><span>${haListManagerPanelText("ui.list", {}, this._hass)}</span><select data-category-order-list ${this._categoryOrderDirty() ? "disabled" : ""}>${lists.map((list) => `<option value="${list.id}" ${list.id === this._categoryOrderListId ? "selected" : ""}>${this._escape(list.name)}</option>`).join("")}</select></label>`;
-    const typeSelector = mode === "list_type" ? `<label><span>${haListManagerPanelText("ui.list_type", {}, this._hass)}</span><select data-category-order-list-type ${this._categoryOrderDirty() ? "disabled" : ""}>${["shopping", "inventory", "todo"].map((type) => `<option value="${type}" ${type === this._categoryOrderListType ? "selected" : ""}>${this._escape(LIST_TYPES(this._hass)[type]?.label || type)}</option>`).join("")}</select></label>` : "";
+    const typeSelector = mode === "list_type" ? `<label><span>${haListManagerPanelText("ui.list_type", {}, this._hass)}</span><select data-category-order-list-type ${this._categoryOrderDirty() ? "disabled" : ""}>${["shopping", "inventory", "todo", "links"].map((type) => `<option value="${type}" ${type === this._categoryOrderListType ? "selected" : ""}>${this._escape(LIST_TYPES(this._hass)[type]?.label || type)}</option>`).join("")}</select></label>` : "";
     const customState = mode === "combined" ? `<span class="category-order-state ${this._categoryOrderCustom ? "custom" : "inherited"}"><ha-icon icon="${this._categoryOrderCustom ? "mdi:call-split" : "mdi:source-branch"}"></ha-icon>${this._categoryOrderCustom ? haListManagerPanelText("ui.custom_order_active", {}, this._hass) : haListManagerPanelText("categories.base_orders_active", {}, this._hass)}</span>` : "";
     return `<section class="content-header with-action"><div class="heading-wrap"><ha-icon icon="mdi:sort-variant"></ha-icon><div><h2>${haListManagerPanelText("ui.category_order", {}, this._hass)}</h2><p>${haListManagerPanelText("help.central_category_order", {}, this._hass)}</p></div></div><button class="ha-button" type="button" data-cancel-category-order><ha-icon icon="mdi:close"></ha-icon>${haListManagerPanelText("ui.close", {}, this._hass)}</button></section>
       <ha-card class="category-order-controls"><div class="category-order-selectors"><label><span>${haListManagerPanelText("ui.edit_sort_order", {}, this._hass)}</span><select data-category-order-mode ${this._categoryOrderDirty() ? "disabled" : ""}><option value="global" ${mode === "global" ? "selected" : ""}>${haListManagerPanelText("categories.global_base_order", {}, this._hass)}</option><option value="list_type" ${mode === "list_type" ? "selected" : ""}>${haListManagerPanelText("ui.categories_by_list_type", {}, this._hass)}</option><option value="list" ${mode === "list" ? "selected" : ""}>${haListManagerPanelText("ui.list_categories", {}, this._hass)}</option><option value="combined" ${mode === "combined" ? "selected" : ""}>${haListManagerPanelText("ui.combined_list_exception", {}, this._hass)}</option></select></label>${typeSelector}${listSelector}</div><p><ha-icon icon="mdi:information-outline"></ha-icon><span>${haListManagerPanelText("help.category_manual_order", {p0:(this._escape(modeHelp))}, this._hass)}</span></p>${customState}</ha-card>
@@ -2474,6 +2638,7 @@ class HaListManagerPanel extends HTMLElement {
       ["shopping", haListManagerPanelText("ui.shopping_list", {}, this._hass), (label) => label.scope === "list_type" && label.list_type === "shopping"],
       ["inventory", haListManagerPanelText("ui.inventory", {}, this._hass), (label) => label.scope === "list_type" && label.list_type === "inventory"],
       ["todo", haListManagerPanelText("ui.todo", {}, this._hass), (label) => label.scope === "list_type" && label.list_type === "todo"],
+      ["links", LIST_TYPES(this._hass).links.label, (label) => label.scope === "list_type" && label.list_type === "links"],
       ["watchlist", haListManagerPanelText("watchlist.title", {}, this._hass), (label) => label.scope === "watchlist"],
       ["specific", haListManagerPanelText("ui.specific", {}, this._hass), (label) => label.scope === "list"],
     ];
@@ -2483,6 +2648,7 @@ class HaListManagerPanel extends HTMLElement {
       shopping: haListManagerPanelText("help.shopping_type_labels", {}, this._hass),
       inventory: haListManagerPanelText("help.inventory_type_labels", {}, this._hass),
       todo: haListManagerPanelText("help.todo_type_labels", {}, this._hass),
+      links: LIST_TYPES(this._hass).links.label,
       specific: haListManagerPanelText("ui.select_list_manage_labels", {}, this._hass),
       watchlist: haListManagerPanelText("watchlist.label_scope", {}, this._hass),
     };
@@ -4122,13 +4288,18 @@ class HaListManagerPanel extends HTMLElement {
           ${feed.failed ? `<p class="field-help" role="status">${t("download_failed")}</p>` : ""}
           ${feed.checked_at ? `<p class="field-help">${t("checked_at", { date: format(new Date(feed.checked_at)) })}</p>` : ""}
           ${feed.start && feed.end ? `<p class="field-help">${t("range", { start: format(feed.start * 1000), end: format(feed.end * 1000) })}</p>` : ""}
+          <label class="field"><span>${t("station_name_choice")}</span>
+            <select data-tv-name-index disabled><option value="0">${t("station_name_default")}</option></select></label>
+          <p class="field-help">${t("station_name_fallback")}</p>
+          <p class="field-help" data-tv-name-status role="status" hidden></p>
+          <button type="button" class="ha-button" data-tv-names-retry hidden>${t("station_names_retry")}</button>
           ${feed.channels?.length ? `<div class="settings-inline-actions">
               <button type="button" class="ha-button" data-tv-detect ${this._busy ? "disabled" : ""}>${t("detect_stations")}</button>
             </div><label class="field"><span>${t("search_stations")}</span><input type="search" data-tv-search></label>
             <div class="tv-guide-stations">${feed.channels.map(channel => `<label class="tv-guide-channel" data-tv-name="${this._escape(channel.name.toLocaleLowerCase())}">
               <input type="checkbox" value="${this._escape(channel.id)}" ${marked.has(channel.id) ? "checked" : ""} ${this._busy ? "disabled" : ""}>
               ${channel.logo ? `<img src="${this._escape(channel.logo)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ""}
-              <span>${this._escape(channel.name)}${channel.has_guide ? "" : `<small>${t("no_programme")}</small>`}</span>
+              <span><span data-tv-station-display>${this._escape(channel.name)}</span>${channel.has_guide ? "" : `<small>${t("no_programme")}</small>`}</span>
             </label>`).join("")}</div>` : ""}
           ${feed.custom ? `<details class="tv-guide-custom-edit" data-tv-custom-section="${this._escape(feed.id)}" ${this._tvGuideCustomOpen?.has(feed.id) ? "open" : ""}>
             <summary>${t("custom_edit")}</summary>${customForm(feed)}</details>` : removeButton}</details>`;
@@ -4328,7 +4499,9 @@ class HaListManagerPanel extends HTMLElement {
     const data = this._tvGuide;
     return new Map(data.feeds.flatMap(feed => (feed.channels || []).map(channel => {
       const key = JSON.stringify([feed.id, channel.id]);
-      return [key, { key, feed: feed.id, station: channel.id, name: channel.name, logo: channel.logo,
+      const alternate = feed.name_index ? channel.display_names?.[feed.name_index] : "";
+      return [key, { key, feed: feed.id, station: channel.id, name: alternate || channel.name, logo: channel.logo,
+        ...(feed.name_index ? { displayNames: channel.display_names } : {}),
         source: feed.name || data.catalog?.find(item => item.id === feed.id)?.name || feed.id,
         active: !feed.hidden && feed.selected.includes(channel.id) }];
     })));
@@ -4373,8 +4546,8 @@ class HaListManagerPanel extends HTMLElement {
   _tvMappingEntries(rows) {
     return rows.flatMap(row => {
       const bound = row.entries.filter(entry => entry.feed);
-      return (bound.length ? bound : row.entries.slice(0, 1)).map(({ feed, station, source, name }) =>
-        ({ feed, station, source, name, value: row.value }));
+      return (bound.length ? bound : row.entries.slice(0, 1)).map(({ feed, station, source, name, displayNames }) =>
+        ({ feed, station, source, name, ...(displayNames ? { displayNames } : {}), value: row.value }));
     });
   }
 
@@ -4423,9 +4596,12 @@ class HaListManagerPanel extends HTMLElement {
       if (separator < 1 || !name || name.length > 160 || value.length > 512
           || (seen.has(selector) && seen.get(selector) !== value)) throw new Error(String(index + 1));
       seen.set(selector, value);
-      const named = rows.filter(row => this._tvMappingName(row.name) === key);
-      const exact = source.startsWith("@") && named.find(row => row.feed && this._tvMappingScope(row) === source);
-      const matches = exact ? [exact] : named.filter(row => !source || row.source === source || `${row.source} [${row.station}]` === source);
+      const scoped = rows.filter(row => !source || row.source === source || `${row.source} [${row.station}]` === source
+        || (row.feed && this._tvMappingScope(row) === source));
+      const named = scoped.filter(row => this._tvMappingName(row.name) === key);
+      const aliases = scoped.filter(row => row.displayNames?.some(label => label && this._tvMappingName(label) === key));
+      if (aliases.some(row => !named.includes(row)) && (named.length || aliases.length > 1)) throw new Error(String(index + 1));
+      const matches = named.length ? named : aliases;
       if (source && !matches.length) throw new Error(String(index + 1));
       if (source) overrides.push({ matches, value });
       else if (matches.length) {
@@ -5169,6 +5345,7 @@ class HaListManagerPanel extends HTMLElement {
   _applyTvGuide(data, preserveDraft = false) {
     const previous = this._tvGuideDraft;
     const hidden = this._tvGuideHidden;
+    const previousNameIndexes = this._tvGuideNameIndexes;
     const keep = preserveDraft && this._tvGuideDirty;
     const saved = new Map(this._tvGuide?.feeds.map(feed => [feed.id, feed]));
     const previousRefreshTime = this._tvGuide?.refresh_time || "20:30";
@@ -5187,11 +5364,18 @@ class HaListManagerPanel extends HTMLElement {
       const old = saved.get(feed.id);
       return keep && old && hidden.has(feed.id) !== Boolean(old.hidden) ? hidden.has(feed.id) : feed.hidden;
     }).map(feed => feed.id));
+    this._tvGuideNameIndexes = new Map(data.feeds.map(feed => {
+      const old = saved.get(feed.id);
+      const draft = previousNameIndexes?.get(feed.id) ?? 0;
+      return [feed.id, keep && old && draft !== (old.name_index || 0) ? draft : feed.name_index || 0];
+    }));
     const refreshTime = data.refresh_time || "20:30";
     if (!keep || this._tvGuideRefreshTime === previousRefreshTime) this._tvGuideRefreshTime = refreshTime;
     this._tvGuideOrder = data.station_order || [];
     this._tvGuideDirty = this._tvGuideRefreshTime !== refreshTime || data.feeds.some(feed =>
-      this._tvGuideHidden.has(feed.id) !== Boolean(feed.hidden) || changedSelection(feed, this._tvGuideDraft[feed.id]));
+      this._tvGuideHidden.has(feed.id) !== Boolean(feed.hidden)
+      || this._tvGuideNameIndexes.get(feed.id) !== (feed.name_index || 0)
+      || changedSelection(feed, this._tvGuideDraft[feed.id]));
   }
 
   _stopTvProgrammeUpdate() {
@@ -5315,8 +5499,9 @@ class HaListManagerPanel extends HTMLElement {
       const channels = new Map((feed.channels || []).map(channel => [channel.id, channel]));
       for (const id of feed.selected) {
         const pair = [feed.id, id];
+        const channel = channels.get(id);
         stations.set(JSON.stringify(pair), {
-          pair, name: channels.get(id)?.name || id, logo: channels.get(id)?.logo,
+          pair, name: channel?.display_names?.[feed.name_index || 0] || channel?.name || id, logo: channel?.logo,
           source: feed.name || sources.get(feed.id) || feed.id,
         });
       }
@@ -5389,9 +5574,81 @@ class HaListManagerPanel extends HTMLElement {
     });
   }
 
+  _paintTvStationNames(section, feed) {
+    const t = (key, values = {}) => haListManagerPanelText(`tv_guide.${key}`, values, this._hass);
+    const index = this._tvGuideNameIndexes.get(feed.id) || 0;
+    const select = section.querySelector("[data-tv-name-index]");
+    const status = section.querySelector("[data-tv-name-status]");
+    const retry = section.querySelector("[data-tv-names-retry]");
+    const state = this._tvGuideNameRequests?.get(feed.id);
+    const channels = new Map((feed.channels || []).map(row => [row.id, row]));
+    const positions = new Set();
+    for (const station of channels.values()) {
+      station.display_names?.forEach((name, position) => { if (position && name) positions.add(position); });
+    }
+    const missing = index && !positions.has(index);
+    if (index) positions.add(index);
+    select.replaceChildren(new Option(t("station_name_default"), "0"), ...[...positions].sort((a, b) => a - b)
+      .map(position => new Option(t("station_name_position", { number: position + 1 }), String(position))));
+    select.value = String(index);
+    select.disabled = Boolean(this._busy || !positions.size);
+    retry.hidden = state !== "failed" || feed.display_names_loaded;
+    status.textContent = !feed.display_names_loaded
+      ? state === "failed" ? t("station_names_failed")
+        : feed.programme_loading || channels.size ? t("station_names_loading") : ""
+      : !index && !positions.size ? t("station_names_none")
+      : missing ? t("station_names_missing") : "";
+    status.hidden = !status.textContent;
+    const query = section.querySelector("[data-tv-search]")?.value.trim().toLocaleLowerCase() || "";
+    for (const row of section.querySelectorAll("[data-tv-name]")) {
+      const station = channels.get(row.querySelector("input").value);
+      if (!station) continue;
+      const displayed = station.display_names?.[index] || station.name;
+      row.querySelector("[data-tv-station-display]").textContent = displayed;
+      row.dataset.tvName = [station.name, displayed].join(" ").toLocaleLowerCase();
+      row.hidden = !row.dataset.tvName.includes(query);
+    }
+  }
+
+  async _loadTvStationNames(id, retry = false) {
+    const feed = this._tvGuide?.feeds.find(item => item.id === id);
+    if (!feed?.channels?.length || feed.programme_loading || feed.display_names_loaded) return;
+    const requests = this._tvGuideNameRequests ??= new Map();
+    const previous = requests.get(id);
+    if (previous && !(previous === "failed" && retry)) return;
+    const request = {};
+    requests.set(id, request);
+    const updatePreview = () => {
+      const section = this.shadowRoot.querySelector(`[data-tv-section="${CSS.escape(id)}"]`);
+      const current = this._tvGuide?.feeds.find(item => item.id === id);
+      if (section && current) this._paintTvStationNames(section, current);
+    };
+    updatePreview();
+    try {
+      const result = await haListManagerPanelTextRequest(this._hass, { type: `${API}/tv_guide/display_names`, feed_id: id });
+      if (requests.get(id) !== request) return;
+      const current = this._tvGuide?.feeds.find(item => item.id === id);
+      if (result?.display_names_loaded && current && current.url === feed.url && !current.display_names_loaded) {
+        const variants = new Map(result.channels.map(row => [JSON.stringify([row.id, row.name]), row.display_names]));
+        current.channels = (current.channels || []).map(row => {
+          const display_names = variants.get(JSON.stringify([row.id, row.name]));
+          return display_names ? { ...row, display_names } : row;
+        });
+        current.display_names_loaded = true;
+      }
+    } catch {
+      if (requests.get(id) === request) requests.set(id, "failed");
+    } finally {
+      if (requests.get(id) === request) requests.delete(id);
+      updatePreview();
+    }
+  }
+
   _bindTvGuide(configureSelect) {
     if (!this._tvGuide) return;
     const root = this.shadowRoot;
+    const saveButton = root.querySelector("[data-tv-save]");
+    if (!saveButton) return;
     this._bindTvTargets();
     this._bindTvMappings();
     const tabs = [...root.querySelectorAll("[data-tv-tab]")];
@@ -5405,6 +5662,9 @@ class HaListManagerPanel extends HTMLElement {
         tab.tabIndex = tab === selected ? 0 : -1;
       }
       for (const panel of tabPanels) panel.hidden = panel.dataset.tvTabPanel !== this._tvGuideTab;
+      if (this._tvGuideTab === "sources") {
+        for (const section of root.querySelectorAll("[data-tv-section][open]")) void this._loadTvStationNames(section.dataset.tvSection);
+      }
     };
     tabs.forEach((tab, index) => {
       tab.addEventListener("click", () => selectTab(tab));
@@ -5420,7 +5680,6 @@ class HaListManagerPanel extends HTMLElement {
         target.focus();
       });
     });
-    const saveButton = root.querySelector("[data-tv-save]");
     const saveStatus = root.querySelector("[data-tv-save-status]");
     const playback = root.querySelector("[data-tv-playback]");
     const current = this._tvGuide.playback || { script: "", players: [] };
@@ -5432,12 +5691,12 @@ class HaListManagerPanel extends HTMLElement {
     };
     const script = configureSelect("[data-tv-playback-script]", haListManagerPanelText("watchlist.play_script", {}, this._hass),
       this._scriptOptions(draft.script), draft.script, value => { draft.script = value; changePlayback(); }, true);
-    script.disabled = this._busy;
-    playback.elements.namedItem("players").addEventListener("input", event => {
+    if (script) script.disabled = this._busy;
+    playback?.elements.namedItem("players")?.addEventListener("input", event => {
       draft.players = event.target.value;
       changePlayback();
     });
-    playback.addEventListener("submit", event => {
+    playback?.addEventListener("submit", event => {
       event.preventDefault();
       if (this._busy) return;
       changePlayback();
@@ -5467,6 +5726,7 @@ class HaListManagerPanel extends HTMLElement {
         const data = await haListManagerPanelTextRequest(this._hass, {
           type: `${API}/tv_guide/${action}`, ...(action === "save" ? {
             feeds: this._tvGuideDraft, hidden: [...this._tvGuideHidden], refresh_time: this._tvGuideRefreshTime,
+            name_indexes: Object.fromEntries(this._tvGuideNameIndexes),
           } : {}),
         });
         this._applyTvGuide(data);
@@ -5533,9 +5793,18 @@ class HaListManagerPanel extends HTMLElement {
     for (const section of root.querySelectorAll("[data-tv-section]")) {
       const id = section.dataset.tvSection;
       section.addEventListener("toggle", () => {
-        if (section.open) this._tvGuideOpen.add(id);
-        else this._tvGuideOpen.delete(id);
+        if (section.open) {
+          this._tvGuideOpen.add(id);
+          if (this._tvGuideTab === "sources") void this._loadTvStationNames(id);
+        } else this._tvGuideOpen.delete(id);
       });
+      const paintNames = () => this._paintTvStationNames(section, this._tvGuide.feeds.find(feed => feed.id === id));
+      section.querySelector("[data-tv-name-index]").addEventListener("change", ({ target }) => {
+        this._tvGuideNameIndexes.set(id, Number(target.value));
+        paintNames();
+        markDirty();
+      });
+      section.querySelector("[data-tv-names-retry]").addEventListener("click", () => void this._loadTvStationNames(id, true));
       section.querySelector("[data-tv-remove]").addEventListener("click", () => {
         if (this._busy) return;
         void this._openDeleteDialog("delete-tv-feed", { id, name: section.querySelector("summary strong").textContent });
@@ -5557,6 +5826,8 @@ class HaListManagerPanel extends HTMLElement {
         filter();
         search.addEventListener("input", () => { searches.set(id, search.value); filter(); });
       }
+      paintNames();
+      if (section.open && this._tvGuideTab === "sources") void this._loadTvStationNames(id);
       const selectStation = (station, checked) => {
         const selected = new Set(this._tvGuideDraft[id]);
         if (checked) selected.add(station);
@@ -5962,6 +6233,8 @@ class HaListManagerPanel extends HTMLElement {
 
   _renderDialog() {
     if (!this._dialog) return "";
+    if (this._dialog.kind === "link-sidebar") return this._renderLinkSidebarSettings();
+    if (this._dialog.kind === "link-certificates") return this._renderLinkCertificatesDialog();
     if (this._dialog.kind === "restore-chip") return this._renderRestoreChipDialog();
     if (this._dialog.kind === "tv-test-target") return this._renderTvTestTargetDialog(this._dialog);
     if (this._dialog.kind === "tv-extra-editor") return this._renderTvExtraEditor(this._dialog);
@@ -6290,7 +6563,7 @@ class HaListManagerPanel extends HTMLElement {
       ${isTodo ? `<ha-selector class="selector-field" data-chip-icon-selector></ha-selector>${todoFields}` : `<p class="field-help">${haListManagerPanelText("help.chip_name", {}, this._hass)}</p><label class="field"><span>${haListManagerPanelText("ui.product_link_optional", {}, this._hass)}</span><div class="chip-product-combo"><div class="chip-product-search"><ha-icon icon="mdi:magnify"></ha-icon><input type="text" data-chip-product-search autocomplete="off" placeholder="${haListManagerPanelText("products.search_placeholder", {}, this._hass)}"></div><div class="chip-product-options" data-chip-product-options hidden></div></div></label>${productSummary}<p class="field-help">${haListManagerPanelText("help.chip_product_link", {}, this._hass)}</p>`}
       <ha-select class="selector-field" data-chip-scope-select></ha-select>
       ${!isTodo && draft.scope === "list_type" ? `<ha-select class="selector-field" data-chip-list-type-select></ha-select>` : ""}
-      ${draft.scope === "list" ? `<label class="field"><span>${haListManagerPanelText("ui.target_list", {}, this._hass)}</span><div class="chip-template-combo"><input type="text" data-chip-list-combo role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off" value="${this._escape(targetList?.name || "")}" placeholder="${haListManagerPanelText("ui.search_lists", {}, this._hass)}"><div class="chip-template-options" data-chip-list-options hidden>${this._lists.filter((list) => isTodo ? list.list_type === "todo" : list.list_type !== "todo").map((list) => `<button type="button" data-chip-list-option="${this._escape(list.id)}"><ha-icon icon="${this._escape(list.icon || "mdi:format-list-bulleted")}"></ha-icon><span><strong>${this._escape(list.name)}</strong><small>${this._escape(LIST_TYPES(this._hass)[list.list_type]?.label || list.list_type)}</small></span></button>`).join("")}</div></div></label>` : ""}
+      ${draft.scope === "list" ? `<label class="field"><span>${haListManagerPanelText("ui.target_list", {}, this._hass)}</span><div class="chip-template-combo"><input type="text" data-chip-list-combo role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off" value="${this._escape(targetList?.name || "")}" placeholder="${haListManagerPanelText("ui.search_lists", {}, this._hass)}"><div class="chip-template-options" data-chip-list-options hidden>${this._lists.filter((list) => isTodo ? list.list_type === "todo" : !["todo", "links"].includes(list.list_type)).map((list) => `<button type="button" data-chip-list-option="${this._escape(list.id)}"><ha-icon icon="${this._escape(list.icon || "mdi:format-list-bulleted")}"></ha-icon><span><strong>${this._escape(list.name)}</strong><small>${this._escape(LIST_TYPES(this._hass)[list.list_type]?.label || list.list_type)}</small></span></button>`).join("")}</div></div></label>` : ""}
       <div class="color-field"><ha-input class="selector-field" type="color" data-chip-color-selector></ha-input><button class="ha-button" type="button" data-clear-chip-color ${draft.color ? "" : "disabled"}><ha-icon icon="mdi:palette-remove-outline"></ha-icon>${haListManagerPanelText("ui.use_default_color", {}, this._hass)}</button></div>
       <p class="field-help">${isTodo ? haListManagerPanelText("help.todo_template_separation", {}, this._hass) : haListManagerPanelText("help.item_chip_scopes", {}, this._hass)}</p>
       ${this._inlineChipEditor ? `<p class="field-help" data-inline-chip-scope>${this._escape(this._inlineChipScopeText(draft))}</p>` : ""}
@@ -6601,7 +6874,7 @@ class HaListManagerPanel extends HTMLElement {
       ${draft.list_type === "bring" ? `<ha-selector class="selector-field" data-list-external-entity-selector></ha-selector><p class="field-help">${haListManagerPanelText("help.bring_list_link", {}, this._hass)}</p>` : ""}
       <ha-selector class="selector-field" data-list-icon-selector></ha-selector>
       <p class="field-help">${haListManagerPanelText("help.default_list_icon", {}, this._hass)}</p>
-      ${draft.list_type !== "inventory" ? `<div class="setting-row compact-setting checkbox-only"><ha-checkbox data-list-capitalize-first-letter aria-label="${haListManagerPanelText("settings.capitalize_first_letter", {}, this._hass)}"></ha-checkbox><span><strong>${haListManagerPanelText("settings.capitalize_first_letter", {}, this._hass)}</strong><small>${haListManagerPanelText("help.capitalize_first_letter", {}, this._hass)}</small></span></div>` : ""}
+      ${!["inventory", "links"].includes(draft.list_type) ? `<div class="setting-row compact-setting checkbox-only"><ha-checkbox data-list-capitalize-first-letter aria-label="${haListManagerPanelText("settings.capitalize_first_letter", {}, this._hass)}"></ha-checkbox><span><strong>${haListManagerPanelText("settings.capitalize_first_letter", {}, this._hass)}</strong><small>${haListManagerPanelText("help.capitalize_first_letter", {}, this._hass)}</small></span></div>` : ""}
       <fieldset class="option-group"><legend>${haListManagerPanelText("categories.available", {}, this._hass)}</legend>
         <label class="setting-row compact-setting"><ha-checkbox data-list-use-global-categories></ha-checkbox><span><strong>${haListManagerPanelText("ui.global_categories", {}, this._hass)}</strong><small>${haListManagerPanelText("help.offer_global_categories", {}, this._hass)}</small></span></label>
         <label class="setting-row compact-setting"><ha-checkbox data-list-use-type-categories></ha-checkbox><span><strong>${haListManagerPanelText("ui.categories_this_list_type", {}, this._hass)}</strong><small>${haListManagerPanelText("help.include_list_type_definitions", {}, this._hass)}</small></span></label>
@@ -6613,11 +6886,16 @@ class HaListManagerPanel extends HTMLElement {
         <label class="setting-row compact-setting"><ha-checkbox data-list-use-type-labels></ha-checkbox><span><strong>${haListManagerPanelText("labels.for_list_type", {}, this._hass)}</strong><small>${haListManagerPanelText("ui.offer_named_in_list", {p0:(draft.list_type === "todo" ? haListManagerPanelText("ui.todo_labels", {}, this._hass) : draft.list_type === "inventory" ? haListManagerPanelText("ui.inventory_labels", {}, this._hass) : haListManagerPanelText("ui.shopping_list_labels", {}, this._hass))}, this._hass)}</small></span></label>
         <p class="field-help">${haListManagerPanelText("help.list_labels_precedence", {}, this._hass)}</p>
       </fieldset>
-      <fieldset class="option-group"><legend>${draft.list_type === "todo" ? haListManagerPanelText("ui.available_todo_templates", {}, this._hass) : haListManagerPanelText("ui.available_item_chips", {}, this._hass)}</legend>
+      ${draft.list_type === "links" ? `<label class="field"><span>${haListManagerPanelText("links.check_list", {}, this._hass)}</span>
+        <select data-list-link-check-policy>${["yes", "no", "disabled"].map(value =>
+          `<option value="${value}" ${value === draft.link_check_policy ? "selected" : ""}>${haListManagerPanelText(`links.check_list_${value}`, {}, this._hass)}</option>`).join("")}</select>
+        <small>${haListManagerPanelText("links.check_list_help", {}, this._hass)}</small></label>
+      <label class="setting-row compact-setting"><ha-checkbox data-list-link-sidebar-visible></ha-checkbox><span><strong>${haListManagerPanelText("links.sidebar_show_list", {}, this._hass)}</strong><small>${haListManagerPanelText("links.sidebar_show_list_help", {}, this._hass)}</small></span></label>` : ""}
+      ${draft.list_type === "links" ? "" : `<fieldset class="option-group"><legend>${draft.list_type === "todo" ? haListManagerPanelText("ui.available_todo_templates", {}, this._hass) : haListManagerPanelText("ui.available_item_chips", {}, this._hass)}</legend>
         ${draft.list_type === "todo" ? "" : `<label class="setting-row compact-setting"><ha-checkbox data-list-use-global-chips></ha-checkbox><span><strong>${haListManagerPanelText("chips.general_items", {}, this._hass)}</strong><small>${haListManagerPanelText("help.offer_shared_quick_actions", {}, this._hass)}</small></span></label>`}
         <label class="setting-row compact-setting"><ha-checkbox data-list-use-type-chips></ha-checkbox><span><strong>${draft.list_type === "todo" ? haListManagerPanelText("ui.templates_all_todo_lists", {}, this._hass) : haListManagerPanelText("chips.for_list_type", {}, this._hass)}</strong><small>${draft.list_type === "todo" ? haListManagerPanelText("help.include_shared_todo_templates", {}, this._hass) : haListManagerPanelText("help.list_type_quick_actions", {}, this._hass)}</small></span></label>
         <p class="field-help">${draft.list_type === "todo" ? haListManagerPanelText("help.todo_local_templates", {}, this._hass) : haListManagerPanelText("help.own_item_chips", {}, this._hass)}</p>
-      </fieldset>
+      </fieldset>`}
       ${draft.list_type === "shopping" && this._dialog.record?.provider !== "bring" ? `<fieldset class="option-group"><legend>${haListManagerPanelText("recipes.dishes", {}, this._hass)}</legend><label class="setting-row compact-setting"><ha-checkbox data-list-use-dishes></ha-checkbox><span><strong>${haListManagerPanelText("ui.use_dishes_in_list", {}, this._hass)}</strong><small>${haListManagerPanelText("recipes.central_dishes_help", {}, this._hass)}</small></span></label></fieldset>` : ""}
       ${draft.list_type === "shopping" && this._dialog.record?.provider !== "bring" ? `<fieldset class="option-group"><legend>${haListManagerPanelText("ui.tandoor_recipe_source", {}, this._hass)}</legend><label class="setting-row compact-setting"><ha-checkbox data-list-use-tandoor></ha-checkbox><span><strong>${haListManagerPanelText("ui.use_tandoor_in_list", {}, this._hass)}</strong><small>${haListManagerPanelText("help.recipe_search_settings", {}, this._hass)}</small></span></label><label class="setting-row compact-setting"><ha-checkbox data-list-tandoor-include-ingredients></ha-checkbox><span><strong>${haListManagerPanelText("ui.search_ingredients_default", {}, this._hass)}</strong><small>${haListManagerPanelText("help.recipe_ingredient_search_default", {}, this._hass)}</small></span></label><label class="field"><span>${haListManagerPanelText("ui.max_recipes_shown", {}, this._hass)}</span><select data-list-tandoor-result-limit>${[10, 25, 50, 100].map((value) => `<option value="${value}" ${Number(draft.tandoor_result_limit || 100) === value ? "selected" : ""}>${value}</option>`).join("")}</select><small>${haListManagerPanelText("help.recipe_search_limit", {}, this._hass)}</small></label><label class="setting-row compact-setting"><ha-checkbox data-list-tandoor-skip-small-units></ha-checkbox><span><strong>${haListManagerPanelText("ui.exclude_small_recipe_amounts", {}, this._hass)}</strong><small>${haListManagerPanelText("help.recipe_checkbox_default", {}, this._hass)}</small></span></label><label class="field"><span>${haListManagerPanelText("ui.additional_unselected_units", {}, this._hass)}</span><input type="text" data-list-tandoor-excluded-units value="${this._escape(draft.tandoor_excluded_units || "")}" placeholder="${haListManagerPanelText("recipes.unit_examples", {}, this._hass)}"><small>${haListManagerPanelText("help.additional_recipe_units", {}, this._hass)}</small></label></fieldset>` : ""}
       ${this._dialogError()}
@@ -6717,27 +6995,117 @@ class HaListManagerPanel extends HTMLElement {
     </section></div>`;
   }
 
+  _renderLinkCheckFields(list, draft) {
+    if (list.link_check_disabled === true) return "";
+    const check = globalThis.HaListManagerLinkCheck;
+    const text = (key, values = {}) => haListManagerPanelText(`links.${key}`, values, this._hass);
+    const allowed = check.enabled(draft.check_mode, list);
+    const original = this._items.find(entry => entry.id === this._dialog.record?.id);
+    const preview = this._dialog.linkCheck;
+    const url = draft.url.trim();
+    const result = preview?.url === url ? preview.response : original?.url === url ? original.check_result : null;
+    return `<label class="field"><span>${text("check_mode")}</span><select data-link-check-mode>
+      ${check.options(draft.check_mode, key => this._escape(text(key)), list)}</select></label>
+      <div data-link-check-actions ${allowed ? "" : "hidden"}>
+        <button class="ha-button" type="button" data-link-check-now><ha-icon icon="mdi:lan-connect"></ha-icon>${text("check_now")}</button>
+        <span data-link-check-result role="status">${allowed && result ? this._escape(check.resultLabel(result, text, haListManagerPanelTextLocale(this._hass))) : ""}</span>
+        <div data-link-check-certificate class="field-help" hidden></div>
+      </div>`;
+  }
+
+  _bindLinkCheckFields() {
+    const mode = this.shadowRoot.querySelector("[data-link-check-mode]");
+    if (!mode) return;
+    const dialog = this._dialog;
+    const list = this._findList(this._selectedListId);
+    const check = globalThis.HaListManagerLinkCheck;
+    const group = this.shadowRoot.querySelector("[data-link-check-actions]");
+    const button = group.querySelector("button");
+    const result = group.querySelector("[data-link-check-result]");
+    const urlField = this.shadowRoot.querySelector("[data-item-url]");
+    const text = (key, values = {}) => haListManagerPanelText(`links.${key}`, values, this._hass);
+    const targets = globalThis.HaListManagerLinkTarget;
+    const certificateBox = group.querySelector("[data-link-check-certificate]");
+    mode.addEventListener("change", () => {
+      dialog.draft.check_mode = mode.value;
+      delete dialog.linkCheck;
+      group.hidden = !check.enabled(mode.value, list);
+      result.textContent = "";
+      targets.showCertificateReview(certificateBox);
+    });
+    urlField.addEventListener("input", () => {
+      delete dialog.linkCheck;
+      result.textContent = "";
+      targets.showCertificateReview(certificateBox);
+    });
+    button.addEventListener("click", async () => {
+      const url = urlField.value.trim();
+      if (!url || !urlField.reportValidity()) {
+        result.textContent = text("invalid_url");
+        return;
+      }
+      button.disabled = true;
+      result.textContent = text("check_pending");
+      targets.showCertificateReview(certificateBox);
+      try {
+        const response = await haListManagerPanelTextRequest(this._hass, {
+          type:`${API}/links/check`, list_id:list.id, url, check_mode:mode.value,
+          ...(dialog.record ? {entry_id:dialog.record.id} : {}),
+        });
+        if (this._dialog === dialog && dialog.draft.url.trim() === url) {
+          dialog.linkCheck = {url, response};
+          const output = this.shadowRoot.querySelector("[data-link-check-result]");
+          if (output) output.textContent = check.resultLabel(response, text, haListManagerPanelTextLocale(this._hass));
+          if (response.status === "certificate") {
+            targets.showCertificateReview(this.shadowRoot.querySelector("[data-link-check-certificate]"), {
+              hass:this._hass, t:text, url,
+              current:() => this._dialog === dialog && dialog.draft.url.trim() === url,
+              retry:() => {
+                void dialog.linkDestination?.refreshCertificateTrust();
+                this.shadowRoot.querySelector("[data-link-check-now]")?.click();
+              },
+            });
+          }
+        }
+      } catch (error) {
+        if (button.isConnected && urlField.value.trim() === url) result.textContent = this._formatError(error);
+      } finally {
+        if (button.isConnected) button.disabled = false;
+      }
+    });
+  }
+
   _renderItemDialog() {
     const list = this._findList(this._selectedListId);
     const draft = this._dialog.draft;
-    const hasStockFields = list.list_type !== "todo";
+    const isLink = list.list_type === "links";
+    const confirmingDuplicate = isLink && this._dialog.duplicate_url === draft.url.trim();
+    const hasStockFields = !isLink && list.list_type !== "todo";
     const hasDue = list.list_type === "todo";
     const isBring = list.list_type === "bring";
     const hasDescription = !isBring;
     const canSaveDynamicCategory = this._canSaveDynamicCategory(draft.dynamic_category, this._selectedListId);
-    const categoryFields = `${this._itemCategoryPickerMarkup(this._selectedListId, draft.category_id)}<div class="dynamic-category-field"><label class="field"><span>${haListManagerPanelText("ui.dynamic_category_optional", {}, this._hass)}</span><input type="text" maxlength="100" data-item-dynamic-category value="${this._escape(draft.dynamic_category)}" placeholder="${haListManagerPanelText("ui.dynamic_category_fallback", {}, this._hass)}"></label><button class="ha-button" type="button" data-save-dynamic-category ${canSaveDynamicCategory ? "" : "disabled"}><ha-icon icon="mdi:content-save-plus-outline"></ha-icon>${haListManagerPanelText("ui.save_permanently", {}, this._hass)}</button></div>`;
+    const categoryPicker = this._itemCategoryPickerMarkup(this._selectedListId, draft.category_id, isLink);
+    const categoryFields = `${categoryPicker}<div class="dynamic-category-field"><label class="field"><span>${haListManagerPanelText("ui.dynamic_category_optional", {}, this._hass)}</span><input type="text" maxlength="100" data-item-dynamic-category value="${this._escape(draft.dynamic_category)}" placeholder="${haListManagerPanelText("ui.dynamic_category_fallback", {}, this._hass)}"></label><button class="ha-button" type="button" data-save-dynamic-category ${canSaveDynamicCategory ? "" : "disabled"}><ha-icon icon="mdi:content-save-plus-outline"></ha-icon>${haListManagerPanelText("ui.save_permanently", {}, this._hass)}</button></div>`;
     return `<div class="dialog-backdrop" data-close-dialog><section class="dialog" role="dialog" aria-modal="true" data-dialog-panel>
       ${this._dialogHeader(this._dialog.record ? haListManagerPanelText("ui.edit_entry", {}, this._hass) : haListManagerPanelText("ui.create_entry", {}, this._hass))}
-      <label class="field"><span>${haListManagerPanelText("ui.name", {}, this._hass)}</span><input type="text" maxlength="200" data-item-name value="${this._escape(draft.name)}" autocomplete="off"></label>
+      <label class="field"><span>${haListManagerPanelText(isLink ? "links.entry_title" : "ui.name", {}, this._hass)}</span><input type="text" maxlength="200" data-item-name value="${this._escape(draft.name)}" autocomplete="off"></label>
       ${["shopping", "bring"].includes(list.list_type) ? `<label class="setting-row"><input type="checkbox" data-item-offer-only ${draft.offer_only ? "checked" : ""}><span>${haListManagerPanelText("ui.buy_on_offer_only", {}, this._hass)}</span></label>` : ""}
-      ${hasDescription ? `<label class="field"><span>${haListManagerPanelText("ui.description_optional", {}, this._hass)}</span><textarea maxlength="2000" data-item-description rows="3">${this._escape(draft.description)}</textarea></label>` : ""}
+      ${hasDescription ? `<label class="field"><span>${haListManagerPanelText(isLink ? "links.note" : "ui.description_optional", {}, this._hass)}</span><textarea maxlength="2000" data-item-description rows="3">${this._escape(draft.description)}</textarea></label>` : ""}
+      ${isLink ? globalThis.HaListManagerLinkTarget.markup(key => haListManagerPanelText(`links.${key}`, {}, this._hass),
+        draft.url || "", "data-item-url") : hasDue ? `<label class="field"><span>${haListManagerPanelText("todo.url_optional", {}, this._hass)}</span><input type="url" inputmode="url" maxlength="2048" placeholder="https://" data-item-url value="${this._escape(draft.url || "")}"></label>` : ""}
       ${hasStockFields ? `${isBring ? `<div class="field-grid bring-detail-fields"><label class="field quantity-field"><span>${haListManagerPanelText("ui.count", {}, this._hass)}</span><input type="number" min="1" max="1000000" step="1" data-item-quantity value="${draft.quantity}"></label><label class="field"><span>${haListManagerPanelText("ui.quantity_description_optional", {}, this._hass)}</span><input type="text" maxlength="2000" data-item-description value="${this._escape(draft.description)}" placeholder="${haListManagerPanelText("ui.package_description_example", {}, this._hass)}"></label></div><p class="field-help bring-format-help">${haListManagerPanelText("help.bring_quantity_parsing", {}, this._hass)}</p><div class="bring-live-preview"><span>${haListManagerPanelText("bring.preview", {}, this._hass)}</span><strong data-bring-preview-name>${this._escape(draft.name.trim() || haListManagerPanelText("ui.item_name", {}, this._hass))}</strong><small data-bring-preview-value ${this._bringPreviewValue(draft.quantity, draft.description) ? "" : "hidden"}>${this._escape(this._bringPreviewValue(draft.quantity, draft.description))}</small></div>` : `<label class="field quantity-field"><span>${haListManagerPanelText("ui.count", {}, this._hass)}</span><input type="number" min="0" max="1000000" step="1" data-item-quantity value="${draft.quantity}"></label>`}` : ""}
+      ${isLink ? `<div data-link-web-check>${this._renderLinkCheckFields(list, draft)}</div><ha-selector class="selector-field" data-link-item-icon></ha-selector>
+        <div class="link-color-row"><label class="field"><span>${haListManagerPanelText("links.icon_color", {}, this._hass)}</span>
+        <input type="color" data-link-item-color value="${this._escape(draft.color || "#000000")}"></label>
+        <button class="ha-button" type="button" data-link-reset-color ${draft.color ? "" : "disabled"}>${haListManagerPanelText("links.reset_color", {}, this._hass)}</button></div>` : ""}
       ${categoryFields}
       ${hasDue ? `<div class="field-grid todo-due-fields"><label class="field"><span>${haListManagerPanelText("ui.due_on_optional", {}, this._hass)}</span><input type="date" data-item-due-date value="${this._escape(draft.due_date)}"></label><label class="field"><span>${haListManagerPanelText("ui.time_optional", {}, this._hass)}</span><input type="time" data-item-due-time value="${this._escape(draft.due_time)}" ${draft.due_date ? "" : "disabled"}></label></div><div class="field-grid todo-recurrence-fields"><label class="field"><span>${haListManagerPanelText("ui.repeat_every_optional", {}, this._hass)}</span><input type="number" min="1" max="1000000" step="1" data-item-recurrence-interval value="${this._escape(draft.recurrence_interval)}" placeholder="${haListManagerPanelText("todo.no_interval", {}, this._hass)}"></label><label class="field"><span>${haListManagerPanelText("ui.unit", {}, this._hass)}</span><select data-item-recurrence-unit><option value="H" ${draft.recurrence_unit === "H" ? "selected" : ""}>${haListManagerPanelText("ui.hours", {}, this._hass)}</option><option value="D" ${draft.recurrence_unit === "D" ? "selected" : ""}>${haListManagerPanelText("ui.days", {}, this._hass)}</option><option value="M" ${draft.recurrence_unit === "M" ? "selected" : ""}>${haListManagerPanelText("ui.months", {}, this._hass)}</option></select></label></div>` : ""}
       ${hasDue ? `<div class="setting-row"><input type="checkbox" data-item-paused ${draft.monitoring_paused ? "checked" : ""}><span>${haListManagerPanelText("todo.pause_monitoring", {}, this._hass)}</span></div><p class="field-help">${haListManagerPanelText("todo.pause_help", {}, this._hass)}</p><p class="field-help">${haListManagerPanelText("todo.last_checked", {}, this._hass)}: ${this._dialog.record?.last_checked_at ? this._escape(this._formatDue(this._dialog.record.last_checked_at)) : haListManagerPanelText("todo.no_check", {}, this._hass)}</p>` : ""}
       ${this._renderLabelSelector(draft.label_ids)}
       ${this._dialogError()}
-      <div class="dialog-actions"><button class="ha-button primary" data-save-item ${this._busy ? "disabled" : ""}>${this._busy ? haListManagerPanelText("ui.save_pending", {}, this._hass) : haListManagerPanelText("ui.save", {}, this._hass)}</button><button class="ha-button" data-cancel-dialog>${haListManagerPanelText("ui.cancel", {}, this._hass)}</button></div>
+      ${confirmingDuplicate ? `<div class="inline-error dialog-error" data-duplicate-reason role="status"><ha-icon icon="mdi:alert-circle-outline"></ha-icon>${this._escape(this._dialog.duplicate_message)}</div>` : ""}
+      <div class="dialog-actions"><button class="ha-button primary" data-save-item ${this._busy ? "disabled" : ""}>${this._busy ? haListManagerPanelText("ui.save_pending", {}, this._hass) : haListManagerPanelText(confirmingDuplicate ? "links.save_duplicate" : "ui.save", {}, this._hass)}</button><button class="ha-button" data-cancel-dialog>${haListManagerPanelText("ui.cancel", {}, this._hass)}</button></div>
     </section></div>`;
   }
 
@@ -6776,6 +7144,7 @@ class HaListManagerPanel extends HTMLElement {
   }
 
   _bindEvents() {
+    this._bindLinkSidebarSettings();
     this._bindTvTestTargetDialog();
     this.shadowRoot.querySelector("[data-sidebar-menu]")?.addEventListener("click", () => {
       this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true }));
@@ -6932,6 +7301,14 @@ class HaListManagerPanel extends HTMLElement {
       dialog.before_id = dialog.cursors.pop() || null; dialog.scroll_top = 0;
       this._loadEntitySamples(dialog);
     });
+    this.shadowRoot.querySelectorAll("[data-list-overview-tab]").forEach((button) => button.addEventListener("click", () => {
+      const tab = button.dataset.listOverviewTab;
+      if (tab === this._listOverviewTab) return;
+      this._listOverviewTab = tab;
+      this._error = "";
+      this._render();
+      this.shadowRoot.querySelector(`[data-list-overview-tab="${tab}"]`)?.focus({preventScroll:true});
+    }));
     this.shadowRoot.querySelectorAll("[data-add-list]").forEach((button) => button.addEventListener("click", () => this._openListDialog(null)));
     this.shadowRoot.querySelectorAll("[data-open-list]").forEach((button) => button.addEventListener("click", () => {
       this._selectedListId = button.dataset.openList;
@@ -6987,6 +7364,17 @@ class HaListManagerPanel extends HTMLElement {
     });
     this.shadowRoot.querySelector("[data-refresh-dashboard-usages]")?.addEventListener("click", () => { this._dashboardUsagesLoaded = false; this._loadDashboardUsages(true); });
     this.shadowRoot.querySelectorAll("[data-delete-list]").forEach((button) => button.addEventListener("click", () => this._openDeleteDialog("delete-list", this._findList(button.dataset.deleteList))));
+    this.shadowRoot.querySelector("[data-link-certificates]")?.addEventListener("click", () => void this._openLinkCertificates());
+    this.shadowRoot.querySelectorAll("[data-link-certificate-remove]").forEach(button => button.addEventListener("click", () => {
+      this._error = "";
+      this._dialog.revoke = this._dialog.certificates.find(certificate => certificate.authority === button.dataset.linkCertificateRemove);
+      this._render();
+    }));
+    this.shadowRoot.querySelector("[data-link-certificate-cancel]")?.addEventListener("click", () => {
+      this._dialog.revoke = null;
+      this._render();
+    });
+    this.shadowRoot.querySelector("[data-link-certificate-confirm]")?.addEventListener("click", () => void this._revokeLinkCertificate());
     this.shadowRoot.querySelector("[data-add-notification]")?.addEventListener("click", () => this._openNotificationDialog(null));
     this.shadowRoot.querySelectorAll("[data-edit-notification]").forEach((button) => button.addEventListener("click", () => this._openNotificationDialog(this._notificationProfiles.find((profile) => profile.id === button.dataset.editNotification))));
     this.shadowRoot.querySelectorAll("[data-delete-notification]").forEach((button) => button.addEventListener("click", () => this._openDeleteDialog("delete-notification", this._notificationProfiles.find((profile) => profile.id === button.dataset.deleteNotification))));
@@ -7062,7 +7450,7 @@ class HaListManagerPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-add-category]").forEach((button) => button.addEventListener("click", () => this._openCategoryDialog(null, { scope: button.dataset.categoryScope, list_type: button.dataset.categoryListType, list_id: button.dataset.categoryListId })));
     this.shadowRoot.querySelector("[data-edit-category-order]")?.addEventListener("click", () => {
       const specific = this._categoryTab === "specific";
-      const listType = ["shopping", "inventory", "todo"].includes(this._categoryTab) ? this._categoryTab : "";
+      const listType = ["shopping", "inventory", "todo", "links"].includes(this._categoryTab) ? this._categoryTab : "";
       const mode = specific ? "list" : listType ? "list_type" : "global";
       const preferred = specific
         ? this._findList(this._categorySpecificListId)
@@ -7131,7 +7519,14 @@ class HaListManagerPanel extends HTMLElement {
         if (draggedId) this._moveCategoryOrder(draggedId, target);
       });
     });
-    this.shadowRoot.querySelectorAll("[data-manage-category-detail]").forEach((button) => button.addEventListener("click", () => this._openCategoryProductsPage(this._findCategory(button.dataset.manageCategoryDetail), button.dataset.categoryDetailTarget)));
+    this.shadowRoot.querySelectorAll("[data-manage-category-detail]").forEach((button) => button.addEventListener("click", () => {
+      const category = this._findCategory(button.dataset.manageCategoryDetail);
+      if (category?.list_type === "links" || this._findList(category?.list_id)?.list_type === "links") {
+        this._openCategoryDialog(category);
+      } else {
+        this._openCategoryProductsPage(category, button.dataset.categoryDetailTarget);
+      }
+    }));
     this.shadowRoot.querySelectorAll("[data-category-detail-tab]").forEach((button) => button.addEventListener("click", () => {
       this._categoryDetailTab = button.dataset.categoryDetailTab;
       this._error = "";
@@ -7522,6 +7917,44 @@ class HaListManagerPanel extends HTMLElement {
     for (const [selector, key] of [["[data-item-name]", "name"], ["[data-item-description]", "description"]]) {
       this.shadowRoot.querySelector(selector)?.addEventListener("input", (event) => { this._dialog.draft[key] = event.target.value; this._updateBringPreview(); });
     }
+    this._bindLinkCheckFields();
+    const linkTarget = this.shadowRoot.querySelector("[data-link-target-editor]");
+    if (linkTarget) {
+      this._dialog.linkDestination = globalThis.HaListManagerLinkTarget.bind(linkTarget, {
+        hass:this._hass, t:(key, values = {}) => haListManagerPanelText(`links.${key}`, values, this._hass),
+        url:this._dialog.draft.url || "", titleField:this.shadowRoot.querySelector("[data-item-name]"),
+        listId:this._selectedListId, entryId:this._dialog.record?.id,
+        duplicateMessage:this._dialog.duplicate_url === this._dialog.draft.url?.trim() ? this._dialog.duplicate_message : "",
+        suggestWebTitle:!this._dialog.record, webTitleState:this._dialog.webTitleState ??= {},
+        searchState:this._dialog.searchState ??= {},
+        suggestions:this._dialog.record?.search_suggestions,
+        onChange:(url, isWeb) => {
+          this._dialog.draft.url = url;
+          this.shadowRoot.querySelector("[data-link-web-check]").hidden = !isWeb;
+          if (this._dialog.duplicate_url && this._dialog.duplicate_url !== url.trim()) {
+            this._dialog.duplicate_url = null;
+            this._dialog.duplicate_message = "";
+            this.shadowRoot.querySelector("[data-duplicate-reason]")?.remove();
+            if (!this._busy) {
+              this.shadowRoot.querySelector("[data-save-item]").textContent = haListManagerPanelText("ui.save", {}, this._hass);
+            }
+          }
+        },
+      });
+    }
+    const linkIcon = this.shadowRoot.querySelector("[data-link-item-icon]");
+    if (linkIcon) {
+      linkIcon.hass = this._hass;
+      linkIcon.selector = {icon: {}};
+      linkIcon.label = haListManagerPanelText("links.icon", {}, this._hass);
+      linkIcon.value = this._dialog.draft.icon;
+      linkIcon.addEventListener("value-changed", event => { this._dialog.draft.icon = event.detail.value || ""; });
+      const reset = this.shadowRoot.querySelector("[data-link-reset-color]");
+      const color = this.shadowRoot.querySelector("[data-link-item-color]");
+      color.addEventListener("input", () => { this._dialog.draft.color = color.value; reset.disabled = false; });
+      reset.addEventListener("click", () => { this._dialog.draft.color = ""; color.value = "#000000"; reset.disabled = true; });
+    }
+    this.shadowRoot.querySelector("[data-item-url]")?.addEventListener("input", (event) => { this._dialog.draft.url = event.target.value; });
     this.shadowRoot.querySelector("[data-item-offer-only]")?.addEventListener("change", (event) => { this._dialog.draft.offer_only = event.target.checked; });
     this.shadowRoot.querySelector("[data-item-paused]")?.addEventListener("change", (event) => { this._dialog.draft.monitoring_paused = event.target.checked; });
     const itemDueTime = this.shadowRoot.querySelector("[data-item-due-time]");
@@ -7699,6 +8132,9 @@ class HaListManagerPanel extends HTMLElement {
           }
         });
       }
+      this.shadowRoot.querySelector("[data-list-link-check-policy]")?.addEventListener("change", (event) => {
+        this._dialog.draft.link_check_policy = event.target.value;
+      });
       for (const [selector, key] of [
         ["[data-list-capitalize-first-letter]", "capitalize_first_letter"],
         ["[data-list-auto-delete-completed]", "auto_delete_completed"],
@@ -7708,6 +8144,7 @@ class HaListManagerPanel extends HTMLElement {
         ["[data-list-use-global-labels]", "use_global_labels"],
         ["[data-list-use-type-labels]", "use_type_labels"],
         ["[data-list-use-global-chips]", "use_global_chips"],
+        ["[data-list-link-sidebar-visible]", "link_sidebar_visible"],
         ["[data-list-use-type-chips]", "use_type_chips"],
         ["[data-list-use-dishes]", "use_dishes"],
         ["[data-list-use-tandoor]", "use_tandoor"],
@@ -7883,6 +8320,7 @@ class HaListManagerPanel extends HTMLElement {
           { value: "shopping", label: haListManagerPanelText("ui.shopping_including_bring", {}, this._hass) },
           { value: "inventory", label: haListManagerPanelText("ui.inventory", {}, this._hass) },
           { value: "todo", label: haListManagerPanelText("ui.todo", {}, this._hass) },
+          { value: "links", label: LIST_TYPES(this._hass).links.label },
         ], draft.list_type, (value) => {
           draft.list_type = value || "shopping";
           if (this._inlineChipEditor) this._render();
@@ -7967,7 +8405,7 @@ class HaListManagerPanel extends HTMLElement {
       else if (!draft.list_id) draft.list_id = this._lists[0]?.id || "";
       this._render();
     }, true);
-    configure(this.shadowRoot.querySelector("[data-category-list-type-selector]"), haListManagerPanelText("ui.list_type", {}, this._hass), { select: { mode: "dropdown", options: ["shopping", "inventory", "todo"].map((value) => ({ value, label: LIST_TYPES(this._hass)[value]?.label || value })) } }, draft.list_type, (event) => { draft.list_type = event.detail.value; }, true);
+    configure(this.shadowRoot.querySelector("[data-category-list-type-selector]"), haListManagerPanelText("ui.list_type", {}, this._hass), { select: { mode: "dropdown", options: ["shopping", "inventory", "todo", "links"].map((value) => ({ value, label: LIST_TYPES(this._hass)[value]?.label || value })) } }, draft.list_type, (event) => { draft.list_type = event.detail.value; }, true);
     configure(this.shadowRoot.querySelector("[data-category-list-selector]"), haListManagerPanelText("ui.list", {}, this._hass), { select: { mode: "dropdown", options: this._lists.map((list) => ({ value: list.id, label: list.name })) } }, draft.list_id, (event) => { draft.list_id = event.detail.value; }, true);
     configure(this.shadowRoot.querySelector("[data-category-icon-selector]"), haListManagerPanelText("ui.symbol_optional", {}, this._hass), { icon: {} }, draft.icon || undefined, (event) => { draft.icon = event.detail.value || ""; });
     const colorSelector = this.shadowRoot.querySelector("[data-category-color-selector]");
@@ -8029,12 +8467,14 @@ class HaListManagerPanel extends HTMLElement {
   _openListDialog(record) {
     this._error = "";
     this._dialog = { kind: "list-editor", record, draft: {
-      name: record?.name || "", list_type: record?.list_type || "shopping",
+      name: record?.name || "", list_type: record?.list_type || (this._listOverviewTab === "all" ? "shopping" : this._listOverviewTab),
       external_entity_id: record?.external_entity_id || "", icon: record?.icon || "",
       capitalize_first_letter: record?.capitalize_first_letter === true,
       auto_delete_completed: record?.auto_delete_completed === true,
       auto_delete_delay_minutes: record?.auto_delete_delay_minutes || 0,
       auto_delete_confirm: record?.auto_delete_confirm === true,
+      link_check_policy: record?.link_check_disabled === true ? "disabled" : record?.link_check_enabled === false ? "no" : "yes",
+      link_sidebar_visible: record?.link_sidebar_visible !== false,
       use_global_categories: record?.use_global_categories !== false,
       use_type_categories: record?.use_type_categories !== false,
       use_global_labels: record?.use_global_labels !== false,
@@ -8098,7 +8538,8 @@ class HaListManagerPanel extends HTMLElement {
     this._error = "";
     this._dialog = { kind: "item-editor", record, draft: {
       name: record?.name || "",
-      description: record?.description || "", offer_only: record?.offer_only === true,
+      check_mode: record?.check_mode || "default",
+      description: record?.description || "", url: record?.url || "", icon: record?.icon || "", color: record?.color || "", offer_only: record?.offer_only === true,
       quantity: record?.quantity ?? (list.list_type === "inventory" ? 0 : 1),
       category_id: categoryId,
       dynamic_category: categoryId ? "" : (record?.category || ""),
@@ -10112,6 +10553,11 @@ class HaListManagerPanel extends HTMLElement {
       payload.tandoor_include_ingredients = Boolean(draft.tandoor_include_ingredients);
       payload.tandoor_excluded_units = String(draft.tandoor_excluded_units || "").trim();
       payload.tandoor_result_limit = Number(draft.tandoor_result_limit || 100);
+      if (draft.list_type === "links") {
+        payload.link_check_disabled = draft.link_check_policy === "disabled";
+        if (!payload.link_check_disabled) payload.link_check_enabled = draft.link_check_policy === "yes";
+        payload.link_sidebar_visible = draft.link_sidebar_visible;
+      }
       if (!record) payload.list_type = draft.list_type;
       if (draft.list_type === "bring") payload.external_entity_id = draft.external_entity_id;
       if (record) payload.list_id = record.id;
@@ -10136,6 +10582,7 @@ class HaListManagerPanel extends HTMLElement {
       }
       if (record) payload.confirm_scope_changes = scopeConfirmed;
       await haListManagerPanelTextRequest(this._hass, payload);
+      if (!record && this._listOverviewTab !== "all") this._listOverviewTab = draft.list_type;
       this._dialog = null;
       this._loaded = false;
       await this._loadData();
@@ -10162,6 +10609,39 @@ class HaListManagerPanel extends HTMLElement {
     if (this._busy) return;
     const { record, draft } = this._dialog;
     draft.name = draft.name.trim();
+    if (this._findList(this._selectedListId)?.list_type === "links") {
+      const currentDialog = this._dialog;
+      const listId = this._selectedListId;
+      const url = draft.url.trim();
+      if (!url && currentDialog.linkDestination?.search) {
+        return this._showDialogError(haListManagerPanelText("links.search_template_required", {}, this._hass));
+      }
+      return this._runDialogAction(async () => {
+        await currentDialog.linkDestination?.resolveWebTitle();
+        if (this._dialog !== currentDialog || this._selectedListId !== listId || draft.url.trim() !== url) return;
+        const payload = {
+          type: `${API}/links/save_entry`,
+          list_id: listId,
+          ...(record ? {entry_id: record.id} : {}),
+          allow_duplicate: currentDialog.duplicate_url === url,
+          entry: {title: draft.name, note: draft.description, url,
+            ...(currentDialog.linkDestination?.search ? {search_suggestions:currentDialog.linkDestination.suggestions} : {}),
+            icon: draft.icon, color: draft.color, check_mode: draft.check_mode, category_id: draft.category_id || null, category: draft.dynamic_category.trim(), label_ids: draft.label_ids},
+        };
+        try {
+          await haListManagerPanelTextRequest(this._hass, payload);
+        } catch (error) {
+          if (error.code !== "duplicate_link") throw error;
+          if (this._dialog === currentDialog && draft.url.trim() === url) {
+            currentDialog.duplicate_url = url;
+            currentDialog.duplicate_message = this._formatError(error);
+          }
+          return;
+        }
+        this._dialog = null;
+        await this._loadItems();
+      });
+    }
     const quantity = Number(draft.quantity);
     const recurrenceInterval = String(draft.recurrence_interval ?? "").trim() === "" ? null : Number(draft.recurrence_interval);
     const dueAt = draft.due_date ? `${draft.due_date}${draft.due_time ? `T${draft.due_time}:00` : ""}` : null;
@@ -10183,7 +10663,10 @@ class HaListManagerPanel extends HTMLElement {
         label_ids: draft.label_ids || [],
         product_id: draft.product_id || null,
       };
-      if (this._findList(this._selectedListId)?.list_type === "todo") payload.monitoring_paused = Boolean(draft.monitoring_paused);
+      if (this._findList(this._selectedListId)?.list_type === "todo") {
+        payload.monitoring_paused = Boolean(draft.monitoring_paused);
+        payload.url = String(draft.url || "").trim() || null;
+      }
       if (record) { payload.item_id = record.id; payload.completed = Boolean(draft.completed); }
       else payload.list_id = this._selectedListId;
       await haListManagerPanelTextRequest(this._hass, payload);
@@ -10995,6 +11478,7 @@ class HaListManagerPanel extends HTMLElement {
         });
         this._applyTvGuide(data, true);
         this._tvGuideOpen.delete(record.id);
+        this._tvGuideNameRequests?.delete(record.id);
         this._tvGuideCustomDrafts.delete(record.id);
         this._tvGuideSearches?.delete(record.id);
         this._tvGuideCustomOpen.delete(record.id);
@@ -11091,7 +11575,7 @@ class HaListManagerPanel extends HTMLElement {
   _labelScopeText(label) {
     if (label.scope === "watchlist") return haListManagerPanelText("watchlist.title", {}, this._hass);
     if (label.scope === "list") return haListManagerPanelText("ui.list_named", {p0:(this._findList(label.list_id)?.name || haListManagerPanelText("ui.no_longer_exists", {}, this._hass))}, this._hass);
-    if (label.scope === "list_type") return ({ shopping: haListManagerPanelText("ui.shopping_lists", {}, this._hass), inventory: haListManagerPanelText("ui.inventory", {}, this._hass), todo: haListManagerPanelText("ui.todo", {}, this._hass) })[label.list_type] || haListManagerPanelText("ui.list_type", {}, this._hass);
+    if (label.scope === "list_type") return ({ shopping: haListManagerPanelText("ui.shopping_lists", {}, this._hass), inventory: haListManagerPanelText("ui.inventory", {}, this._hass), todo: haListManagerPanelText("ui.todo", {}, this._hass), links: LIST_TYPES(this._hass).links.label })[label.list_type] || haListManagerPanelText("ui.list_type", {}, this._hass);
     return haListManagerPanelText("ui.global", {}, this._hass);
   }
   _labelsForList(listId) {
@@ -11507,10 +11991,17 @@ class HaListManagerPanel extends HTMLElement {
       this._render();
     }));
   }
-  _itemCategoryPickerMarkup(listId, selectedId) {
+  _itemCategoryPickerMarkup(listId, selectedId, isLink) {
     const selected = this._findCategory(selectedId);
-    const option = (category) => `<button type="button" data-item-category-option="${this._escape(category?.id || "")}" data-category-name="${this._escape(category?.name || haListManagerPanelText("ui.general", {}, this._hass))}" style="${category?.color ? `--category-color:${this._escape(category.color)}` : ""}"><span class="label-option-icon"><ha-icon icon="${this._escape(category?.icon || (category?.scope === "global" ? "mdi:earth" : category ? "mdi:format-list-bulleted" : "mdi:shape-outline"))}"></ha-icon></span><span><strong>${this._escape(category?.name || haListManagerPanelText("ui.general", {}, this._hass))}</strong><small>${category ? (category.scope === "global" ? haListManagerPanelText("ui.global", {}, this._hass) : haListManagerPanelText("ui.this_list", {}, this._hass)) : haListManagerPanelText("ui.no_category", {}, this._hass)}</small></span></button>`;
-    return `<label class="field"><span>${haListManagerPanelText("ui.saved_category_optional", {}, this._hass)}</span><div class="category-combo"><input type="text" value="${this._escape(selected?.name || "")}" placeholder="${haListManagerPanelText("ui.search_category", {}, this._hass)}" autocomplete="off" data-item-category-search><div class="category-picker-options" data-item-category-options hidden>${option(null)}${this._categoriesForList(listId).map(option).join("")}</div></div></label>`;
+    const t = key => haListManagerPanelText(key, {}, this._hass);
+    const general = {id:"", name:t("ui.general"), icon:"mdi:shape-outline"};
+    const options = [general, ...this._categoriesForList(listId)].map(category =>
+      globalThis.HaListManagerDialogSections.pickerOption(category, {
+        kind:"category",
+        attributes:`data-item-category-option="${this._escape(category.id)}" data-category-name="${this._escape(category.name)}"`,
+        scope:!category.id ? t("ui.no_category") : category.scope === "global" ? t("ui.global") : t("ui.this_list"),
+      })).join("");
+    return `<label class="field"><span>${t("ui.saved_category_optional")}</span><div class="category-combo"><input type="${isLink ? "search" : "text"}" value="${this._escape(selected?.name || "")}" placeholder="${t("ui.search_category")}" autocomplete="off" data-item-category-search><div class="category-picker-options" data-item-category-options hidden>${options}</div></div></label>`;
   }
   _configureItemCategoryPicker() {
     const input = this.shadowRoot.querySelector("[data-item-category-search]");
@@ -11672,6 +12163,11 @@ class HaListManagerPanel extends HTMLElement {
     .page-brand{display:flex;align-items:center;min-width:0}
     .page-brand .sidebar-menu{display:none;flex:none;margin-inline-end:8px}
     :host(:is([narrow],[data-sidebar-hidden]):not([data-sidebar-managed])) .sidebar-menu{display:grid}
+    .link-color-row{display:flex;align-items:flex-end;flex-wrap:wrap;gap:10px}
+    .link-color-row input[type=color]{width:64px;height:42px;min-height:42px;padding:5px}
+    .link-color-row [data-link-reset-color]{min-height:42px}
+    [data-item-category-search][type=search]::-webkit-search-cancel-button{appearance:none}
+    ${globalThis.HaListManagerDialogSections.categoryPickerStyles(".category-picker-options[data-item-category-options]")}
     .picker-trigger-host.picker-paired input{padding-right:86px!important}.picker-paired>[data-picker-list-trigger]{right:44px}.picker-paired>.picker-popup-trigger{right:4px}.picker-list-trigger:disabled{opacity:.4;cursor:default}.field-selection-backdrop{z-index:150}.field-selection-dialog{width:min(680px,calc(100vw - 32px));max-height:calc(100dvh - 32px);display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box}.field-selection-dialog>.field{margin:0 0 16px}.field-selection-options{display:flex;flex-wrap:wrap;align-content:flex-start;gap:9px;overflow:auto;min-height:60px;overscroll-behavior:contain;padding:2px}.field-selection-chip{display:inline-flex;align-items:center;gap:7px;max-width:100%;min-height:44px;padding:7px 12px;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 55%,var(--divider-color));border-radius:22px;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 14%,var(--card-background-color));cursor:pointer;text-align:left}.field-selection-chip ha-icon{flex-shrink:0;--mdc-icon-size:21px;padding:3px;box-sizing:content-box;border-radius:50%;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 24%,var(--card-background-color))}.field-selection-chip>span{display:flex;flex-direction:column;min-width:0;overflow-wrap:anywhere}.field-selection-chip small{color:var(--secondary-text-color);font-size:12px}.field-selection-chip.selected{border-color:var(--primary-color);box-shadow:inset 0 0 0 1px var(--primary-color);background:color-mix(in srgb,var(--primary-color) 18%,var(--card-background-color))}.field-selection-chip:focus-visible{outline:2px solid var(--primary-color);outline-offset:1px}.field-selection-dialog .dialog-actions{flex-shrink:0}
     .legacy-import-warning-group{margin-top:10px;padding-top:10px;border-top:1px solid var(--divider-color)}.legacy-import-warning-reason{margin-top:10px}.legacy-import-warning-reason p{margin:0}.legacy-import-warning-reason ul{margin-top:6px}.legacy-import-warning-reason code{font-size:12px;overflow-wrap:anywhere;white-space:normal}.legacy-import-type-field{margin-bottom:14px}[data-legacy-inventory-help][hidden]{display:none}
     [data-legacy-input-block][hidden],[data-legacy-source-wrapper][hidden],[data-legacy-ean-section][hidden],[data-legacy-ean-source-wrapper][hidden]{display:none}.legacy-import-ean-conflicts{margin:14px 0;padding:12px;border-left:3px solid var(--warning-color,#ffa600);border-radius:6px;background:color-mix(in srgb,var(--warning-color,#ffa600) 8%,transparent)}[data-legacy-import-view] [data-legacy-source-fields][data-no-source="true"]{grid-template-columns:minmax(0,1fr)}[data-legacy-source-wrapper]{min-width:0}[data-legacy-import-view]>.content-header{padding-right:54px}[data-legacy-import-view] .settings-card{margin-top:16px}[data-legacy-import-view] p{line-height:1.5}[data-legacy-import-view] h4{margin:0 0 10px;font-size:16px}[data-legacy-import-view] h4 small{display:block;margin-top:4px;color:var(--secondary-text-color);font-weight:400}[data-legacy-import-view] .field-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:end}[data-legacy-import-view] .field-grid>.field{margin-top:0}[data-legacy-import-view] ha-selector{min-width:0}[data-legacy-import-view] .setting-row{align-items:center;border-bottom:0}[data-legacy-import-view] .setting-row input{flex:0 0 auto;width:20px;height:20px;accent-color:var(--primary-color)}.legacy-import-yaml{font-family:var(--code-font-family,monospace)!important;font-size:13px!important;line-height:1.5;tab-size:2;white-space:pre;overflow-wrap:normal;overflow:auto}.legacy-import-source,.legacy-import-preview-list{margin-top:18px;padding:14px;border:1px solid var(--divider-color);border-radius:10px;overflow-wrap:anywhere}.legacy-import-notes{margin-top:14px;padding:10px 12px;border-left:3px solid var(--warning-color,#ffa600);border-radius:6px;background:color-mix(in srgb,var(--warning-color,#ffa600) 8%,transparent)}.legacy-import-notes summary{color:var(--warning-color,#ffa600)}.legacy-import-notes ul{padding-left:20px;margin-bottom:0}.legacy-import-notes li+li{margin-top:7px}.legacy-import-preview-list>details{margin-top:12px;padding-top:10px;border-top:1px solid var(--divider-color)}[data-legacy-import-view] summary{cursor:pointer}.legacy-import-definitions,.legacy-import-item-list{display:grid;gap:9px;margin-top:12px}.legacy-import-category{display:flex;align-items:center;gap:10px}.legacy-import-color{display:grid;place-items:center;flex:0 0 auto;width:34px;height:34px;border-radius:8px;color:var(--import-color,var(--primary-color));background:color-mix(in srgb,var(--import-color,var(--primary-color)) 16%,transparent)}.legacy-import-category>span:last-child,.legacy-import-item-list>div{display:flex;min-width:0;flex-direction:column;gap:4px}.legacy-import-category small,.legacy-import-item-list small{color:var(--secondary-text-color);line-height:1.4}.legacy-import-chip-list{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}.legacy-import-chip-list>span{padding:5px 9px;border:1px solid var(--divider-color);border-radius:999px;background:var(--secondary-background-color)}.legacy-import-chip-list>.field-help{flex-basis:100%}.legacy-import-file,.legacy-import-results>div{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px;padding:8px 10px;border:1px solid var(--divider-color);border-radius:8px;overflow-wrap:anywhere}.legacy-import-results>div{flex-wrap:wrap}.legacy-import-file>span{min-width:0}.legacy-import-file .icon-button{flex-shrink:0}[data-legacy-feedback]:empty{display:none}[data-legacy-feedback]{margin-top:12px}@media(max-width:600px){[data-legacy-import-view] .field-grid{grid-template-columns:minmax(0,1fr)}.legacy-import-source,.legacy-import-preview-list{padding:11px}[data-legacy-import-view] .settings-inline-actions>.ha-button{max-width:100%;white-space:normal}}
@@ -11694,7 +12190,7 @@ class HaListManagerPanel extends HTMLElement {
     .entity-history-row[hidden],.entity-history-list[hidden],[data-entity-history-empty][hidden]{display:none}.entity-sample-visibility{display:flex;align-items:center;gap:8px;margin:14px 0}.entity-sample-visibility input{width:18px;height:18px}.entity-sample-hidden{display:inline-flex;align-items:center;gap:5px;color:var(--warning-color,#ffb300);font-size:12px}.entity-sample-hidden ha-icon{--mdc-icon-size:17px}.sample-hidden{border-left:3px solid var(--warning-color,#ffb300);padding-left:9px}.entity-history-intro{margin-bottom:14px;border-left:4px solid var(--primary-color)}.entity-history-intro p{margin-top:5px;color:var(--secondary-text-color);line-height:1.5}.entity-history-recording-option{display:flex;align-items:flex-start;gap:10px;margin-top:14px;line-height:1.45}.entity-history-recording-option input{width:18px;height:18px;flex:0 0 18px;margin-top:2px}.entity-history-recording-option span{min-width:0}.entity-history-recording-option small{display:block;margin-top:4px;color:var(--secondary-text-color)}.entity-history-add>.entity-history-recording-option{grid-column:1/-1;margin-top:0}.entity-history-add{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:12px;margin-bottom:14px}.entity-import-id{overflow-wrap:anywhere}.entity-import-status{margin:14px 0;padding:10px 12px;border-left:4px solid var(--primary-color);background:color-mix(in srgb,var(--primary-color) 10%,transparent);line-height:1.5}.entity-history-import-sources{display:flex;flex-wrap:wrap;gap:10px 22px;margin:14px 0}.entity-history-import-sources label{display:flex;align-items:center;gap:8px}.entity-history-import-sources input{width:18px;height:18px}.entity-history-list{padding:0;overflow:hidden}.dialog.entity-samples-dialog{display:flex;flex-direction:column;width:min(850px,calc(100vw - 40px))}.entity-samples-dialog>*{flex-shrink:0}.entity-samples-dialog .field-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.entity-sample-filters{margin:12px 0}.entity-sample-filters summary{cursor:pointer;color:var(--primary-color)}.entity-sample-filters[open] summary{margin-bottom:12px}@media(max-width:600px){.entity-samples-dialog .field-grid{grid-template-columns:1fr}.entity-samples-dialog .dialog-actions .ha-button{flex:1 1 auto;min-height:44px;height:auto;padding:10px 14px}}.entity-samples-list{flex:1 1 auto;min-height:0;max-height:45vh;overflow:auto;overscroll-behavior:contain;margin:16px 0}.entity-sample-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 4px;border-bottom:1px solid var(--divider-color)}.entity-sample-row>div{display:flex;min-width:0;flex-direction:column;gap:4px}.entity-sample-row strong{overflow-wrap:anywhere}.entity-sample-row small{color:var(--secondary-text-color)}.entity-sample-status{padding:12px;color:var(--success-color,#43a047)}.entity-sample-attributes{margin:14px 0}.entity-sample-attributes summary{cursor:pointer;color:var(--primary-color)}.entity-sample-attributes pre{white-space:pre-wrap;overflow-wrap:anywhere}.entity-sample-attributes textarea{width:100%;box-sizing:border-box;font:inherit}.entity-history-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:13px;min-height:86px;padding:10px 16px;border-bottom:1px solid var(--divider-color)}.entity-history-row:last-child{border-bottom:0}.entity-history-icon{display:grid;place-items:center;width:44px;height:44px;border-radius:50%;color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 13%,transparent)}.entity-history-details{display:flex;min-width:0;flex-direction:column;gap:3px}.entity-history-details code,.entity-history-details small{overflow:hidden;color:var(--secondary-text-color);text-overflow:ellipsis;white-space:nowrap}.entity-history-actions{display:flex;align-items:center;gap:4px}
     .bring-sync-card{margin-bottom:16px;padding:16px 18px}.bring-sync-card.error{border-left:4px solid var(--error-color)}.bring-sync-card.syncing{border-left:4px solid var(--primary-color)}.bring-sync-header,.bring-sync-header>div{display:flex;align-items:center;gap:12px}.bring-sync-header{justify-content:space-between}.bring-sync-header>div>ha-icon{--mdc-icon-size:28px;color:var(--success-color,#43a047)}.bring-sync-card.error .bring-sync-header>div>ha-icon{color:var(--error-color)}.bring-sync-card.syncing .bring-sync-header>div>ha-icon,.bring-sync-card.never .bring-sync-header>div>ha-icon{color:var(--primary-color)}.bring-sync-header span{display:flex;flex-direction:column;gap:3px}.bring-sync-header small,.bring-sync-details small{color:var(--secondary-text-color);font-size:13px}.bring-sync-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px 24px;margin-top:16px;padding-top:15px;border-top:1px solid var(--divider-color)}.bring-sync-details>span{display:flex;flex-direction:column;gap:4px;min-width:0}.bring-sync-details strong{overflow-wrap:anywhere;font-size:14px}.bring-sync-error{display:flex;align-items:flex-start;gap:8px;margin-top:14px;padding:11px 12px;border-radius:8px;color:var(--error-color);background:color-mix(in srgb,var(--error-color) 10%,transparent);line-height:1.4}.bring-sync-error ha-icon{flex:0 0 auto;--mdc-icon-size:20px}
     @media(max-width:760px){.inventory-detail-stats{grid-template-columns:repeat(2,minmax(100px,1fr))}.inventory-detail-grid,.list-scope-grid{grid-template-columns:1fr}.simulation-grid{grid-template-columns:1fr 1fr}.page{padding:16px}.page-header{align-items:flex-start}h1{font-size:23px}.layout{display:block}nav{flex-direction:row;overflow-x:auto;margin-bottom:20px;padding:6px}nav::after{content:"";flex:0 0 calc(50vw - 48px)}.nav-item{width:auto;flex:0 0 auto;padding:0 12px}.overview-grid{grid-template-columns:1fr}.bring-sync-header{align-items:flex-start;flex-direction:column}.bring-sync-details{grid-template-columns:1fr}.release-stage{font-size:12px}.content-header.with-action{align-items:flex-start}.category-order-controls{grid-template-columns:1fr}}
-    .lookup-status{display:block;margin-top:7px;font-size:13px;line-height:1.3}.lookup-status.success{color:var(--success-color,#43a047)}.lookup-status.warning{color:var(--warning-color,#f0a000)}.lookup-status.error{color:var(--error-color)}.product-dialog-top{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:18px;align-items:start}.product-preview{position:relative;display:grid;place-items:center;width:130px;height:150px;margin-top:16px;overflow:hidden;border:1px solid var(--divider-color);border-radius:10px;color:var(--secondary-text-color);background:var(--secondary-background-color)}.product-preview img,.contained-product-image{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain;object-position:center}.product-preview ha-icon{--mdc-icon-size:42px}.ha-button.compact{min-height:34px;padding:0 12px;font-size:14px}.ha-button.compact.active{color:var(--primary-color);border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,transparent)}.field input[readonly]{color:var(--secondary-text-color)}.field input.invalid{border-color:var(--error-color)}.field-error{color:var(--error-color);font-size:13px}.product-category-assignments{display:grid;gap:10px;margin-top:18px;padding:14px;border:1px solid var(--divider-color);border-radius:10px}.product-category-assignments h4{margin:0;font-size:17px}.product-category-assignments>.field-help{margin:0}.product-category-combo-field{min-width:0;margin-top:10px}.product-category-combo-field input{width:100%}.product-category-overrides{border-top:1px solid var(--divider-color);padding-top:9px}.product-category-overrides summary{cursor:pointer;color:var(--primary-text-color);font-weight:500}.product-type-categories{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin-top:4px}.product-list-exceptions{display:grid;gap:9px;margin-top:14px}.product-list-exception{display:grid;grid-template-columns:minmax(0,1fr) 42px;align-items:center;gap:0 8px;padding:10px;border:1px solid var(--divider-color);border-radius:8px}.product-list-exception .product-category-combo-field{grid-column:1/2}.product-list-exception .icon-button{grid-column:2;grid-row:1/3;align-self:center}.watchlist-run-progress{width:100%;accent-color:var(--primary-color)}.watchlist-log-run{margin:10px 0}.watchlist-log-run summary{cursor:pointer}.watchlist-log-run li{margin-top:5px}.settings-card{max-width:760px}form[data-watchlist-management]{margin-top:16px}.settings-card+.settings-card{margin-top:16px}.settings-inline-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px}.settings-inline-actions .ha-button{text-decoration:none}.settings-test-status{flex-basis:100%;margin-top:2px}.settings-card>h3{margin-bottom:6px}.setting-row{display:flex;align-items:flex-start;gap:12px;padding:16px 0;border-bottom:1px solid var(--divider-color);cursor:pointer}.setting-row>span{display:flex;flex-direction:column;gap:4px}.setting-row.checkbox-only{cursor:default}.setting-row.checkbox-only ha-checkbox{cursor:pointer}.setting-row small{color:var(--secondary-text-color);line-height:1.4}.settings-actions{margin-top:18px}.frontend-refresh-card{display:block;margin-top:24px!important}.frontend-refresh-card .field-help{margin:12px 0 18px}.product-filters{display:grid;grid-template-columns:minmax(0,1fr) minmax(190px,280px);gap:12px;align-items:start;margin-bottom:16px}.product-filters .search-field{margin-bottom:0}.picker-trigger-host{position:relative}.picker-trigger-host input{padding-right:44px!important}.picker-list-trigger{position:absolute!important;z-index:4;right:5px;top:50%;display:grid!important;place-items:center;width:34px!important;height:34px!important;min-width:34px!important;min-height:34px!important;padding:0!important;transform:translateY(-50%);border:0!important;border-radius:50%!important;color:var(--primary-color)!important;background:transparent!important;cursor:pointer}.picker-list-trigger:hover,.picker-list-trigger:focus-visible,.picker-list-trigger.active{outline:0;background:color-mix(in srgb,var(--primary-color) 16%,transparent)!important}.picker-list-trigger ha-icon{--mdc-icon-size:21px}.picker-current{box-shadow:inset 3px 0 0 var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))!important}.category-combo{position:relative}.category-combo>input{width:100%}.category-picker-options{position:absolute;z-index:20;top:calc(100% + 4px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35);overscroll-behavior:contain}.category-picker-options button{display:grid;grid-template-columns:28px minmax(0,1fr);align-items:center;gap:8px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.category-picker-options button:hover{background:var(--secondary-background-color)}.category-picker-options button>span{display:flex;flex-direction:column;min-width:0}.category-picker-options small{color:var(--secondary-text-color)}.category-picker-options .picker-empty{padding:12px}.label-selector{display:grid;gap:8px;margin:18px 0 0;padding:0;border:0;color:var(--secondary-text-color)}.label-selector>div{display:block}.selected-labels{display:flex!important;flex-wrap:wrap;gap:7px!important}.selected-label{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:3px 8px;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 58%,var(--divider-color));border-radius:18px;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 24%,var(--card-background-color));cursor:pointer}.selected-label ha-icon{--mdc-icon-size:18px;color:var(--label-color,var(--primary-color))}.selected-label .remove-label{--mdc-icon-size:17px;color:var(--secondary-text-color)}.label-combo{position:relative}.label-search{display:grid!important;grid-template-columns:26px minmax(0,1fr);align-items:center;min-height:45px;padding:0 10px;border:1px solid var(--divider-color);border-radius:7px;background:var(--secondary-background-color)}.label-search ha-icon{--mdc-icon-size:21px}.label-search input{width:100%;min-height:42px!important;padding:0!important;border:0!important;outline:0;background:transparent!important;color:var(--primary-text-color)}.label-picker-options{position:absolute;z-index:21;top:calc(100% + 4px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35);overscroll-behavior:contain}.label-picker-options button{display:grid;grid-template-columns:32px minmax(0,1fr);align-items:center;gap:8px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.label-picker-options button>span:last-child{display:flex;min-width:0;flex-direction:column;gap:2px}.label-picker-options button small{display:block;color:var(--secondary-text-color)}.label-picker-options button:hover{background:var(--secondary-background-color)}.label-option-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;color:var(--label-color,var(--primary-color));background:color-mix(in srgb,var(--label-color,var(--primary-color)) 20%,transparent)}.label-option-icon ha-icon{--mdc-icon-size:19px}.label-empty{margin:0;padding:13px;color:var(--secondary-text-color)}.label-chips{display:flex!important;flex-wrap:wrap;gap:5px;margin-top:3px}.label-chip{display:inline-flex!important;align-items:center;gap:4px;width:auto;padding:3px 7px;border-radius:999px;color:var(--primary-text-color)!important;background:color-mix(in srgb,var(--label-color,var(--primary-color)) 18%,transparent);font-size:12px!important}.label-chip ha-icon{--mdc-icon-size:15px;color:var(--label-color,var(--primary-color))}
+    .lookup-status{display:block;margin-top:7px;font-size:13px;line-height:1.3}.lookup-status.success{color:var(--success-color,#43a047)}.lookup-status.warning{color:var(--warning-color,#f0a000)}.lookup-status.error{color:var(--error-color)}.product-dialog-top{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:18px;align-items:start}.product-preview{position:relative;display:grid;place-items:center;width:130px;height:150px;margin-top:16px;overflow:hidden;border:1px solid var(--divider-color);border-radius:10px;color:var(--secondary-text-color);background:var(--secondary-background-color)}.product-preview img,.contained-product-image{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain;object-position:center}.product-preview ha-icon{--mdc-icon-size:42px}.ha-button.compact{min-height:34px;padding:0 12px;font-size:14px}.ha-button.compact.active{color:var(--primary-color);border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,transparent)}.field input[readonly]{color:var(--secondary-text-color)}.field input.invalid{border-color:var(--error-color)}.field-error{color:var(--error-color);font-size:13px}.product-category-assignments{display:grid;gap:10px;margin-top:18px;padding:14px;border:1px solid var(--divider-color);border-radius:10px}.product-category-assignments h4{margin:0;font-size:17px}.product-category-assignments>.field-help{margin:0}.product-category-combo-field{min-width:0;margin-top:10px}.product-category-combo-field input{width:100%}.product-category-overrides{border-top:1px solid var(--divider-color);padding-top:9px}.product-category-overrides summary{cursor:pointer;color:var(--primary-text-color);font-weight:500}.product-type-categories{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin-top:4px}.product-list-exceptions{display:grid;gap:9px;margin-top:14px}.product-list-exception{display:grid;grid-template-columns:minmax(0,1fr) 42px;align-items:center;gap:0 8px;padding:10px;border:1px solid var(--divider-color);border-radius:8px}.product-list-exception .product-category-combo-field{grid-column:1/2}.product-list-exception .icon-button{grid-column:2;grid-row:1/3;align-self:center}.watchlist-run-progress{width:100%;accent-color:var(--primary-color)}.watchlist-log-run{margin:10px 0}.watchlist-log-run summary{cursor:pointer}.watchlist-log-run li{margin-top:5px}.settings-card{max-width:760px}form[data-watchlist-management]{margin-top:16px}.settings-card+.settings-card{margin-top:16px}.settings-inline-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px}.settings-inline-actions .ha-button{text-decoration:none}.settings-test-status{flex-basis:100%;margin-top:2px}.settings-card>h3{margin-bottom:6px}.setting-row{display:flex;align-items:flex-start;gap:12px;padding:16px 0;border-bottom:1px solid var(--divider-color);cursor:pointer}.setting-row>span{display:flex;flex-direction:column;gap:4px}.setting-row.checkbox-only{cursor:default}.setting-row.checkbox-only ha-checkbox{cursor:pointer}.setting-row small{color:var(--secondary-text-color);line-height:1.4}.settings-actions{margin-top:18px}.frontend-refresh-card{display:block;margin-top:24px!important}.frontend-refresh-card .field-help{margin:12px 0 18px}.product-filters{display:grid;grid-template-columns:minmax(0,1fr) minmax(190px,280px);gap:12px;align-items:start;margin-bottom:16px}.product-filters .search-field{margin-bottom:0}.picker-trigger-host{position:relative}.picker-trigger-host input{padding-right:44px!important}.picker-list-trigger{position:absolute!important;z-index:4;right:5px;top:50%;display:grid!important;place-items:center;width:34px!important;height:34px!important;min-width:34px!important;min-height:34px!important;padding:0!important;transform:translateY(-50%);border:0!important;border-radius:50%!important;color:var(--primary-color)!important;background:transparent!important;cursor:pointer}.picker-list-trigger:hover,.picker-list-trigger:focus-visible,.picker-list-trigger.active{outline:0;background:color-mix(in srgb,var(--primary-color) 16%,transparent)!important}.picker-list-trigger ha-icon{--mdc-icon-size:21px}.picker-current{box-shadow:inset 3px 0 0 var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))!important}.category-combo{position:relative}.category-combo>input{width:100%}.category-picker-options{position:absolute;z-index:20;top:calc(100% + 4px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35);overscroll-behavior:contain}.category-picker-options button{display:grid;grid-template-columns:28px minmax(0,1fr);align-items:center;gap:8px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.category-picker-options button:hover{background:var(--secondary-background-color)}.category-picker-options button>span:not(.category-option-icon){display:flex;flex-direction:column;min-width:0}.category-picker-options small{color:var(--secondary-text-color)}.category-picker-options .picker-empty{padding:12px}.label-selector{display:grid;gap:8px;margin:18px 0 0;padding:0;border:0;color:var(--secondary-text-color)}.label-selector>div{display:block}.selected-labels{display:flex!important;flex-wrap:wrap;gap:7px!important}.selected-label{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:3px 8px;border:1px solid color-mix(in srgb,var(--label-color,var(--primary-color)) 58%,var(--divider-color));border-radius:18px;color:var(--primary-text-color);background:color-mix(in srgb,var(--label-color,var(--primary-color)) 24%,var(--card-background-color));cursor:pointer}.selected-label ha-icon{--mdc-icon-size:18px;color:var(--label-color,var(--primary-color))}.selected-label .remove-label{--mdc-icon-size:17px;color:var(--secondary-text-color)}.label-combo{position:relative}.label-search{display:grid!important;grid-template-columns:26px minmax(0,1fr);align-items:center;min-height:45px;padding:0 10px;border:1px solid var(--divider-color);border-radius:7px;background:var(--secondary-background-color)}.label-search ha-icon{--mdc-icon-size:21px}.label-search input{width:100%;min-height:42px!important;padding:0!important;border:0!important;outline:0;background:transparent!important;color:var(--primary-text-color)}.label-picker-options{position:absolute;z-index:21;top:calc(100% + 4px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color);box-shadow:0 8px 25px rgba(0,0,0,.35);overscroll-behavior:contain}.label-picker-options button{display:grid;grid-template-columns:32px minmax(0,1fr);align-items:center;gap:8px;width:100%;padding:9px 11px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.label-picker-options button>span:last-child{display:flex;min-width:0;flex-direction:column;gap:2px}.label-picker-options button small{display:block;color:var(--secondary-text-color)}.label-picker-options button:hover{background:var(--secondary-background-color)}.label-option-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;color:var(--label-color,var(--primary-color));background:color-mix(in srgb,var(--label-color,var(--primary-color)) 20%,transparent)}.label-option-icon ha-icon{--mdc-icon-size:19px}.label-empty{margin:0;padding:13px;color:var(--secondary-text-color)}.label-chips{display:flex!important;flex-wrap:wrap;gap:5px;margin-top:3px}.label-chip{display:inline-flex!important;align-items:center;gap:4px;width:auto;padding:3px 7px;border-radius:999px;color:var(--primary-text-color)!important;background:color-mix(in srgb,var(--label-color,var(--primary-color)) 18%,transparent);font-size:12px!important}.label-chip ha-icon{--mdc-icon-size:15px;color:var(--label-color,var(--primary-color))}
     .notification-section{margin-top:24px}.notification-section>h3{margin-bottom:4px}.notification-section>p{margin:0 0 12px;color:var(--secondary-text-color)}.notification-profile-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;min-height:84px}.notification-profile-row.disabled{opacity:.62}.notification-profile-icon{display:grid;place-items:center;width:48px;height:48px;margin-left:14px;border-radius:50%;color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 13%,transparent)}.notification-profile-main{display:flex;flex-direction:column;gap:3px;padding:12px 14px}.notification-profile-main small,.notification-profile-main span{color:var(--secondary-text-color)}.notification-list-card{margin-bottom:12px;padding:15px}.notification-assignment-grid{display:grid;grid-template-columns:1fr;gap:8px;margin-top:13px}.notification-assignment-choice{padding:10px 12px;border:1px solid var(--divider-color);border-radius:8px;background:var(--secondary-background-color)}.notification-assignment-choice.disabled{opacity:.55}.notification-assignment-choice input{width:19px;height:19px}.notification-assignment-heading{display:flex;align-items:center;gap:10px;cursor:pointer}.notification-assignment-heading>span,.notification-inline-toggle>span{display:flex;flex-direction:column;min-width:0}.notification-assignment-choice small{color:var(--secondary-text-color)}.notification-assignment-settings{display:grid;gap:12px;margin:12px 0 2px 29px;padding-top:12px;border-top:1px solid var(--divider-color)}.notification-assignment-settings[hidden]{display:none}.notification-inline-toggle{display:flex;align-items:flex-start;gap:10px;cursor:pointer}.notification-automatic-grid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(220px,280px);gap:12px}.notification-automatic-grid .field{margin-top:0}.notification-delay>div{display:grid;grid-template-columns:minmax(110px,140px) auto;justify-content:start;align-items:center;gap:10px}.notification-assignment-choice .notification-delay input{width:100%;height:48px;min-width:110px}.notification-delay>div>span{color:var(--secondary-text-color)}.notification-events{display:flex;flex-wrap:wrap;gap:8px 18px;margin:0;padding:11px 12px;border:1px solid var(--divider-color);border-radius:8px}.notification-events legend{padding:0 5px;color:var(--secondary-text-color)}.notification-events label{display:flex;align-items:center;gap:7px}.notification-events:disabled{opacity:.55}.notification-delay-help{line-height:1.4}.notification-status{display:flex;align-items:center;gap:9px;margin:12px 0;padding:11px 13px;border-left:4px solid var(--success-color,#43a047);border-radius:6px;background:color-mix(in srgb,var(--success-color,#43a047) 10%,transparent)}.notification-status ha-icon{color:var(--success-color,#43a047)}.notification-dialog{width:min(650px,100%)}.notification-dialog [data-notification-click-field][hidden],.notification-dialog [data-notification-format-help][hidden]{display:none}.notification-target-field{display:flex;flex-direction:column;gap:4px;margin-top:14px}.notification-target-field>small{min-height:18px;color:var(--secondary-text-color);font-size:12px;overflow-wrap:anywhere}.notification-message-fields{grid-template-columns:minmax(0,1fr) minmax(150px,210px)}.field select{box-sizing:border-box;width:100%;min-height:48px;padding:0 12px;border:1px solid var(--divider-color);border-radius:7px;color:var(--primary-text-color);background:var(--secondary-background-color);font:inherit}.field small{color:var(--secondary-text-color);line-height:1.4}
     .alexa-tabs{flex-wrap:nowrap;overflow-x:auto}.alexa-tabs button{flex:0 0 auto;white-space:nowrap}@media(max-width:600px){.alexa-tabs button{padding:11px 8px;gap:6px}}
     .alexa-outbound-jobs{margin-top:16px}.alexa-outbound-jobs>summary{cursor:pointer}.alexa-outbound-job{padding:14px 0;border-bottom:1px solid var(--divider-color);overflow-wrap:anywhere}.alexa-outbound-job>.ha-button{margin:6px 8px 6px 0}.alexa-outbound-job select{width:100%;min-width:0}.alexa-outbound-job>.field{min-width:0}
@@ -11714,6 +12210,10 @@ class HaListManagerPanel extends HTMLElement {
     .tv-extra-label{display:grid;gap:4px;overflow-wrap:anywhere}
     .tv-extra-label small{color:var(--secondary-text-color)}
     .tv-extra-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:14px}
+    .dialog [data-link-target-picker]>ha-selector{display:block;margin-top:14px}
+    .link-certificate-dialog{border:0}.link-certificate-dialog::backdrop{background:#0008}
+    .link-certificate-dialog dd{margin:0 0 8px;overflow-wrap:anywhere}
+    .certificate-exception-row{gap:12px;padding:12px}.certificate-exception-row strong{white-space:normal;overflow-wrap:anywhere}
     .tv-extra-fields .selector-field{margin-top:0;min-width:0}
     .tv-extra-fields input{min-height:56px}
     @media (max-width:520px){.tv-extra-fields{grid-template-columns:minmax(0,1fr);gap:0}}

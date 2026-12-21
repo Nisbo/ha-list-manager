@@ -168,11 +168,22 @@ def station_resolver(settings, target):
         exact[row["feed"], row["station"]] = row["value"]
         names.setdefault(station_key(row["name"]), set()).add(row["value"])
     shared = {key: next(iter(values)) for key, values in names.items() if len(values) == 1}
-    return lambda feed, station, name: exact.get((feed, station)) or shared.get(station_key(name), "")
+
+    def resolve(feed, station, name, alternatives=()):
+        key = station_key(name)
+        value = exact.get((feed, station)) or shared.get(key)
+        if value:
+            return value
+        if key in names:
+            return ""
+        values = set().union(*(names.get(station_key(alias), ()) for alias in alternatives if alias))
+        return next(iter(values)) if len(values) == 1 else ""
+
+    return resolve
 
 
-def station_value(settings, target, feed, station, name):
-    return station_resolver(settings, target)(feed, station, name)
+def station_value(settings, target, feed, station, name, alternatives=()):
+    return station_resolver(settings, target)(feed, station, name, alternatives)
 
 
 def service_request(target, value, variables):

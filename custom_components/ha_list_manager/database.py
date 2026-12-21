@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from . import watchlist
+from . import links, watchlist
 from .localization import async_use_language, text as localized_text
 from .const import (
     DATABASE_SCHEMA_VERSION,
@@ -427,6 +427,8 @@ class HaListManagerDatabase:
         auto_delete_completed: bool = False,
         auto_delete_delay_minutes: int = 0,
         auto_delete_confirm: bool = False,
+        link_check_enabled: bool = True,
+        link_check_disabled: bool = False,
     ) -> ListRecord:
         """Create and return a list."""
         return await self._async_run(
@@ -440,6 +442,7 @@ class HaListManagerDatabase:
             tandoor_result_limit,
             capitalize_first_letter,
             auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm,
+            link_check_enabled, link_check_disabled,
         )
 
     async def async_get_list(self, list_id: str) -> ListRecord:
@@ -473,6 +476,8 @@ class HaListManagerDatabase:
         auto_delete_completed: bool | None = None,
         auto_delete_delay_minutes: int | None = None,
         auto_delete_confirm: bool | None = None,
+        link_check_enabled: bool | None = None,
+        link_check_disabled: bool | None = None,
     ) -> ListRecord:
         """Update and return a list."""
         return await self._async_run(
@@ -499,6 +504,7 @@ class HaListManagerDatabase:
             tandoor_result_limit,
             capitalize_first_letter,
             auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm,
+            link_check_enabled, link_check_disabled,
         )
 
     async def async_preview_list_scope_changes(
@@ -527,6 +533,15 @@ class HaListManagerDatabase:
     async def async_delete_list(self, list_id: str) -> None:
         """Delete a list."""
         await self._async_run(self._delete_list, list_id)
+
+    async def async_link_operation(self, operation, *args):
+        return await self._async_run(self._link_operation, operation, args)
+
+    def _link_operation(self, operation, args):
+        with self._connect() as connection:
+            if operation not in (links.library, links.preview_duplicate, links.check_target, links.check_batch_entries):
+                connection.execute("BEGIN IMMEDIATE")
+            return operation(connection, self, *args)
 
     async def async_list_items(self, list_id: str) -> list[ListItemRecord]:
         """Return all entries of one list."""
@@ -677,6 +692,7 @@ class HaListManagerDatabase:
         remember_product_category: bool = False,
         remember_product_labels: bool = False,
         monitoring_paused: bool = False,
+        *, url: str | None = None,
     ) -> ListItemRecord:
         """Create and return a list item."""
         record = await self._async_run(
@@ -697,6 +713,7 @@ class HaListManagerDatabase:
             remember_product_category,
             remember_product_labels,
             monitoring_paused,
+            url,
         )
         self._fire_item_mutated(None, record)
         return record
@@ -1080,6 +1097,7 @@ class HaListManagerDatabase:
         remember_product_labels: bool = False,
         monitoring_paused: bool | object = _UNSET,
         mark_checked: bool = False,
+        url: str | None | object = _UNSET,
     ) -> ListItemRecord:
         """Update and return a list item."""
         before = await self._async_run(self._get_item, item_id)
@@ -1103,6 +1121,7 @@ class HaListManagerDatabase:
             remember_product_labels,
             monitoring_paused,
             mark_checked,
+            url,
         )
         self._fire_item_mutated(before, record)
         return record
@@ -2354,6 +2373,9 @@ class HaListManagerDatabase:
             elif version < DATABASE_SCHEMA_VERSION:
                 # Additive upgrades preserve existing records and IDs. All DDL
                 # and the version marker commit together or roll back together.
+                # Changing the list-type constraints requires rebuilding their tables.
+                connection.execute("PRAGMA foreign_keys = OFF")
+                connection.execute("PRAGMA legacy_alter_table = ON")
                 connection.execute("BEGIN IMMEDIATE")
                 if version == 1:
                     self._create_alexa_schema(connection)
@@ -2401,10 +2423,22 @@ class HaListManagerDatabase:
                     self._upgrade_important_chip_targets(connection)
                 if version < 19:
                     self._create_hidden_chip_schema(connection)
+                if version < 20:
+                    connection.execute("ALTER TABLE list_items ADD COLUMN url TEXT")
+                if version < 22:
+                    links.migrate(connection, "link_lists" in tables)
+                links.upgrade_check_fields(connection)
+                links.upgrade_search_suggestions(connection)
+                links.upgrade_check_policy(connection)
+                violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise sqlite3.IntegrityError("Database migration produced invalid foreign keys")
                 connection.execute(
                     "UPDATE schema_metadata SET value = ? WHERE key = 'schema_version'",
                     (str(DATABASE_SCHEMA_VERSION),),
                 )
+                connection.commit()
+                connection.execute("PRAGMA foreign_keys = ON")
             self._prune_alexa_tombstones_in(connection, self._now())
 
     @staticmethod
@@ -2551,7 +2585,7 @@ CREATE TABLE lists (
                 capitalize_first_letter INTEGER NOT NULL DEFAULT 0
                     CHECK (capitalize_first_letter IN (0, 1)),
                 list_type TEXT NOT NULL CHECK (
-                    list_type IN ('shopping', 'todo', 'inventory')
+                    list_type IN ('shopping', 'todo', 'inventory', 'links')
                 ),
                 icon TEXT,
                 enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
@@ -2617,6 +2651,7 @@ CREATE TABLE list_items (
                 inventory_source_id TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
+                url TEXT,
                 FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
             );
 
@@ -2639,7 +2674,7 @@ CREATE TABLE categories (
                 name TEXT NOT NULL COLLATE NOCASE,
                 scope TEXT NOT NULL CHECK (scope IN ('global', 'list_type', 'list')),
                 list_type TEXT CHECK (
-                    list_type IS NULL OR list_type IN ('shopping', 'todo', 'inventory')
+                    list_type IS NULL OR list_type IN ('shopping', 'todo', 'inventory', 'links')
                 ),
                 list_id TEXT,
                 icon TEXT,
@@ -2683,7 +2718,7 @@ CREATE TABLE labels (
                 scope TEXT NOT NULL DEFAULT 'global'
                     CHECK (scope IN ('global', 'list_type', 'list')),
                 list_type TEXT CHECK (
-                    list_type IS NULL OR list_type IN ('shopping', 'todo', 'inventory')
+                    list_type IS NULL OR list_type IN ('shopping', 'todo', 'inventory', 'links')
                 ),
                 list_id TEXT REFERENCES lists(id) ON DELETE CASCADE,
                 created_at TEXT NOT NULL,
@@ -3055,6 +3090,10 @@ CREATE UNIQUE INDEX chips_list_name_unique ON chips(list_id, priority_name) WHER
         self._create_alexa_schema(connection)
         self._create_important_chip_schema(connection)
         self._create_hidden_chip_schema(connection)
+        links.create_entry_metadata(connection)
+        links.upgrade_check_fields(connection)
+        links.upgrade_search_suggestions(connection)
+        links.upgrade_check_policy(connection)
         self._create_alexa_outbox_schema(connection)
         self._create_label_filters_schema(connection)
         self._create_completed_cleanup_schema(connection)
@@ -4095,11 +4134,11 @@ WHERE registry_entry_id IS NOT NULL;
                 "lists_inventory": count(
                     "SELECT COUNT(*) FROM lists WHERE list_type = 'inventory'"
                 ),
-                "items_total": count("SELECT COUNT(*) FROM list_items"),
-                "items_open": count("SELECT COUNT(*) FROM list_items WHERE completed = 0"),
-                "items_completed": count(
-                    "SELECT COUNT(*) FROM list_items WHERE completed = 1"
-                ),
+                "lists_links": count("SELECT COUNT(*) FROM lists WHERE list_type = 'links'"),
+                "items_links": count("SELECT COUNT(*) FROM link_item_details"),
+                "items_total": count("SELECT COUNT(*) FROM list_items WHERE id NOT IN (SELECT item_id FROM link_item_details)"),
+                "items_open": count("SELECT COUNT(*) FROM list_items WHERE completed = 0 AND id NOT IN (SELECT item_id FROM link_item_details)"),
+                "items_completed": count("SELECT COUNT(*) FROM list_items WHERE completed = 1"),
                 "items_shopping": count(
                     """
                     SELECT COUNT(*) FROM list_items
@@ -4195,7 +4234,7 @@ WHERE registry_entry_id IS NOT NULL;
                        use_tandoor, tandoor_skip_small_units,
                        tandoor_include_ingredients, tandoor_excluded_units,
                        tandoor_result_limit, capitalize_first_letter,
-                       auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm,
+                       auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm, link_check_enabled, link_check_disabled,
                        enabled, created_at, updated_at
                 FROM lists
                 ORDER BY name COLLATE NOCASE
@@ -4443,6 +4482,8 @@ WHERE registry_entry_id IS NOT NULL;
         auto_delete_completed: bool = False,
         auto_delete_delay_minutes: int = 0,
         auto_delete_confirm: bool = False,
+        link_check_enabled: bool = True,
+        link_check_disabled: bool = False,
     ) -> ListRecord:
         self._validate_list_type(list_type)
         self._validate_list_provider(list_type, provider, external_entity_id)
@@ -4479,6 +4520,8 @@ WHERE registry_entry_id IS NOT NULL;
             auto_delete_completed=auto_delete_completed,
             auto_delete_delay_minutes=auto_delete_delay_minutes,
             auto_delete_confirm=auto_delete_confirm,
+            link_check_enabled=link_check_enabled if list_type == "links" else True,
+            link_check_disabled=list_type == "links" and link_check_disabled,
         )
         try:
             with self._connect() as connection:
@@ -4525,6 +4568,10 @@ WHERE registry_entry_id IS NOT NULL;
                 )
                 connection.execute("UPDATE lists SET auto_delete_completed=?,auto_delete_delay_minutes=?,auto_delete_confirm=? WHERE id=?",
                                    (int(auto_delete_completed),auto_delete_delay_minutes,int(auto_delete_confirm),record.id))
+                if list_type == "links" and not link_check_enabled:
+                    links.set_list_check_enabled(connection, record.id, False)
+                if record.link_check_disabled:
+                    connection.execute("UPDATE lists SET link_check_disabled=1 WHERE id=?", (record.id,))
         except sqlite3.IntegrityError as error:
             if "lists.name" in str(error) or "lists_name_unique" in str(error):
                 raise DuplicateListNameError(name) from error
@@ -4559,6 +4606,8 @@ WHERE registry_entry_id IS NOT NULL;
         auto_delete_completed: bool | None = None,
         auto_delete_delay_minutes: int | None = None,
         auto_delete_confirm: bool | None = None,
+        link_check_enabled: bool | None = None,
+        link_check_disabled: bool | None = None,
     ) -> ListRecord:
         with self._connect() as connection:
             existing = connection.execute(
@@ -4732,6 +4781,10 @@ WHERE registry_entry_id IS NOT NULL;
                 raise
 
             connection.execute("UPDATE lists SET auto_delete_completed=?,auto_delete_delay_minutes=?,auto_delete_confirm=? WHERE id=?", (*cleanup,list_id))
+            if existing["list_type"] == "links" and link_check_enabled is not None:
+                links.set_list_check_enabled(connection, list_id, link_check_enabled)
+            if existing["list_type"] == "links" and link_check_disabled is not None:
+                connection.execute("UPDATE lists SET link_check_disabled=? WHERE id=?", (int(link_check_disabled), list_id))
             row = connection.execute(
                 "SELECT * FROM lists WHERE id = ?", (list_id,)
             ).fetchone()
@@ -4763,7 +4816,7 @@ WHERE registry_entry_id IS NOT NULL;
                 SELECT id, list_id, product_id, external_uid, name, description, quantity, category_id, category,
                        due_at, recurrence_interval, recurrence_unit, completed, position,
                        inventory_source_type, inventory_source_id, created_at, updated_at, offer_only, completed_delete_at,
-                       last_checked_at, monitoring_paused
+                       last_checked_at, monitoring_paused, url
                 FROM list_items
                 WHERE list_id = ?
                 ORDER BY completed, position, created_at
@@ -5318,6 +5371,19 @@ WHERE registry_entry_id IS NOT NULL;
         row = connection.execute("SELECT provider,capitalize_first_letter FROM lists WHERE id=?", (list_id,)).fetchone()
         return name[:1].upper() + name[1:] if row and row["provider"] == "local" and row["capitalize_first_letter"] else name
 
+    @staticmethod
+    def _todo_url(value: str | None, list_type: str) -> str | None:
+        if list_type != "todo":
+            raise ValueError(localized_text("backend.todo_url_only"))
+        url = (value or "").strip()
+        if not url:
+            return None
+        try:
+            links.url_parts(url)
+        except ValueError:
+            raise ValueError(localized_text("backend.todo_url_invalid")) from None
+        return url
+
     def _create_item(
         self,
         list_id: str,
@@ -5336,6 +5402,7 @@ WHERE registry_entry_id IS NOT NULL;
         remember_product_category: bool = False,
         remember_product_labels: bool = False,
         monitoring_paused: bool = False,
+        url: str | None = None,
         *,
         connection: sqlite3.Connection | None = None,
         item_id: str | None = None,
@@ -5349,8 +5416,10 @@ WHERE registry_entry_id IS NOT NULL;
             if owns_connection and (remember_product_category or remember_product_labels):
                 connection.execute("BEGIN IMMEDIATE")
             self._require_list(connection, list_id)
+            links.reject_item_write(connection, list_id)
             name = self._format_list_item_name(connection, list_id, name, product_id, external_uid)
             kind = connection.execute("SELECT list_type FROM lists WHERE id = ?", (list_id,)).fetchone()[0]
+            url = self._todo_url(url, kind) if url is not None else None
             if monitoring_paused and kind != "todo":
                 raise ValueError(localized_text("backend.todo_monitoring_only"))
             if offer_only and kind != "shopping":
@@ -5427,7 +5496,7 @@ WHERE registry_entry_id IS NOT NULL;
                     record.updated_at,
                 ),
             )
-            connection.execute("UPDATE list_items SET offer_only = ?, monitoring_paused = ? WHERE id = ?", (int(bool(offer_only)), int(monitoring_paused), record.id))
+            connection.execute("UPDATE list_items SET offer_only = ?, monitoring_paused = ?, url = ? WHERE id = ?", (int(bool(offer_only)), int(monitoring_paused), url, record.id))
             self._replace_labels(
                 connection, "list_item_labels", "item_id", record.id, label_ids
             )
@@ -5444,6 +5513,7 @@ WHERE registry_entry_id IS NOT NULL;
                 "external_uid": record.external_uid,
                 "name": record.name,
                 "description": record.description,
+                "url": url,
                 "quantity": record.quantity,
                 "category_id": record.category_id,
                 "category": record.category,
@@ -5480,6 +5550,7 @@ WHERE registry_entry_id IS NOT NULL;
         remember_product_labels: bool = False,
         monitoring_paused: bool | object = _UNSET,
         mark_checked: bool = False,
+        url: str | None | object = _UNSET,
         *,
         connection: sqlite3.Connection | None = None,
     ) -> ListItemRecord:
@@ -5495,7 +5566,10 @@ WHERE registry_entry_id IS NOT NULL;
             ).fetchone()
             if existing is None:
                 raise ListItemNotFoundError(item_id)
+            links.reject_item_write(connection, existing["list_id"])
             kind = connection.execute("SELECT list_type FROM lists WHERE id = ?", (existing["list_id"],)).fetchone()[0]
+            update_url = url is not _UNSET
+            next_url = self._todo_url(url, kind) if update_url else None
             if (monitoring_paused is not _UNSET or mark_checked) and kind != "todo":
                 raise ValueError(localized_text("backend.todo_monitoring_only"))
             paused = bool(existing["monitoring_paused"]) if monitoring_paused is _UNSET else monitoring_paused
@@ -5525,7 +5599,8 @@ WHERE registry_entry_id IS NOT NULL;
                 """
                 UPDATE list_items
                 SET product_id = ?, external_uid = ?, name = ?, description = ?, quantity = ?, category_id = ?, category = ?,
-                    due_at = ?, recurrence_interval = ?, recurrence_unit = ?, completed = ?, updated_at = ?, last_checked_at = ?, monitoring_paused = ?
+                    due_at = ?, recurrence_interval = ?, recurrence_unit = ?, completed = ?, updated_at = ?, last_checked_at = ?, monitoring_paused = ?,
+                    url = CASE WHEN ? THEN ? ELSE url END
                 WHERE id = ?
                 """,
                 (
@@ -5543,6 +5618,8 @@ WHERE registry_entry_id IS NOT NULL;
                     self._now(),
                     checked_at,
                     int(paused),
+                    update_url,
+                    next_url,
                     item_id,
                 ),
             )
@@ -5563,6 +5640,10 @@ WHERE registry_entry_id IS NOT NULL;
         self, item_id: str, completed: bool
     ) -> ListItemRecord:
         with self._connect() as connection:
+            item = connection.execute("SELECT list_id FROM list_items WHERE id = ?", (item_id,)).fetchone()
+            if item is None:
+                raise ListItemNotFoundError(item_id)
+            links.reject_item_write(connection, item["list_id"])
             cursor = connection.execute(
                 """UPDATE list_items SET
                 last_checked_at = CASE WHEN ? = 1 AND completed = 0 AND
@@ -6651,32 +6732,35 @@ WHERE registry_entry_id IS NOT NULL;
 
     def _list_categories(self, list_id: str | None = None) -> list[CategoryRecord]:
         with self._connect() as connection:
-            parameters: tuple[Any, ...] = ()
-            where = ""
-            if list_id is not None:
-                self._require_list(connection, list_id)
-                list_row = connection.execute(
-                    "SELECT list_type, use_global_categories, use_type_categories "
-                    "FROM lists WHERE id = ?", (list_id,)
-                ).fetchone()
-                clauses = ["(scope = 'list' AND list_id = ?)"]
-                values: list[Any] = [list_id]
-                if list_row["use_type_categories"]:
-                    clauses.append("(scope = 'list_type' AND list_type = ?)")
-                    values.append(list_row["list_type"])
-                if list_row["use_global_categories"]:
-                    clauses.append("scope = 'global'")
-                where = "WHERE " + " OR ".join(clauses)
-                parameters = tuple(values)
-            rows = connection.execute(
-                f"""
-                SELECT * FROM categories
-                {where}
-                ORDER BY name COLLATE NOCASE,
-                         CASE scope WHEN 'list' THEN 0 WHEN 'list_type' THEN 1 ELSE 2 END,
-                         position
-                """, parameters
-            ).fetchall()
+            return self._category_records(connection, list_id)
+
+    def _category_records(self, connection, list_id):
+        parameters: tuple[Any, ...] = ()
+        where = ""
+        if list_id is not None:
+            self._require_list(connection, list_id)
+            list_row = connection.execute(
+                "SELECT list_type, use_global_categories, use_type_categories "
+                "FROM lists WHERE id = ?", (list_id,)
+            ).fetchone()
+            clauses = ["(scope = 'list' AND list_id = ?)"]
+            values: list[Any] = [list_id]
+            if list_row["use_type_categories"]:
+                clauses.append("(scope = 'list_type' AND list_type = ?)")
+                values.append(list_row["list_type"])
+            if list_row["use_global_categories"]:
+                clauses.append("scope = 'global'")
+            where = "WHERE " + " OR ".join(clauses)
+            parameters = tuple(values)
+        rows = connection.execute(
+            f"""
+            SELECT * FROM categories
+            {where}
+            ORDER BY name COLLATE NOCASE,
+                     CASE scope WHEN 'list' THEN 0 WHEN 'list_type' THEN 1 ELSE 2 END,
+                     position
+            """, parameters
+        ).fetchall()
         records = [self._category_record_from_row(row) for row in rows]
         if list_id is None:
             return records
@@ -7263,40 +7347,43 @@ WHERE registry_entry_id IS NOT NULL;
 
     def _get_category_order(self, list_id: str) -> list[CategoryRecord]:
         with self._connect() as connection:
-            self._require_list(connection, list_id)
-            list_row = connection.execute(
-                "SELECT list_type, use_global_categories, use_type_categories "
-                "FROM lists WHERE id = ?", (list_id,)
-            ).fetchone()
-            rows = connection.execute(
-                """
-                SELECT * FROM categories
-                WHERE (scope = 'list' AND list_id = ?)
-                   OR (scope = 'list_type' AND list_type = ? AND ?)
-                   OR (scope = 'global' AND ?)
-                ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'list_type' THEN 1 ELSE 2 END,
-                         position, name COLLATE NOCASE
-                """,
-                (list_id, list_row["list_type"], list_row["use_type_categories"],
-                 list_row["use_global_categories"]),
+            return self._category_order_records(connection, list_id)
+
+    def _category_order_records(self, connection, list_id):
+        self._require_list(connection, list_id)
+        list_row = connection.execute(
+            "SELECT list_type, use_global_categories, use_type_categories "
+            "FROM lists WHERE id = ?", (list_id,)
+        ).fetchone()
+        rows = connection.execute(
+            """
+            SELECT * FROM categories
+            WHERE (scope = 'list' AND list_id = ?)
+               OR (scope = 'list_type' AND list_type = ? AND ?)
+               OR (scope = 'global' AND ?)
+            ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'list_type' THEN 1 ELSE 2 END,
+                     position, name COLLATE NOCASE
+            """,
+            (list_id, list_row["list_type"], list_row["use_type_categories"],
+             list_row["use_global_categories"]),
+        ).fetchall()
+        records = self._resolve_scoped_records(
+            [self._category_record_from_row(row) for row in rows]
+        )
+        positions = {
+            row["category_id"]: int(row["position"])
+            for row in connection.execute(
+                "SELECT category_id, position FROM list_category_order WHERE list_id = ?",
+                (list_id,),
             ).fetchall()
-            records = self._resolve_scoped_records(
-                [self._category_record_from_row(row) for row in rows]
-            )
-            positions = {
-                row["category_id"]: int(row["position"])
-                for row in connection.execute(
-                    "SELECT category_id, position FROM list_category_order WHERE list_id = ?",
-                    (list_id,),
-                ).fetchall()
-            }
-            if records and all(record.id in positions for record in records):
-                records.sort(key=lambda record: positions[record.id])
-            else:
-                scope_order = {"global": 0, "list_type": 1, "list": 2}
-                records.sort(key=lambda record: (
-                    scope_order[record.scope], record.position, record.name.casefold()
-                ))
+        }
+        if records and all(record.id in positions for record in records):
+            records.sort(key=lambda record: positions[record.id])
+        else:
+            scope_order = {"global": 0, "list_type": 1, "list": 2}
+            records.sort(key=lambda record: (
+                scope_order[record.scope], record.position, record.name.casefold()
+            ))
         return records
 
     def _has_custom_category_order(self, list_id: str) -> bool:
@@ -8366,7 +8453,7 @@ WHERE registry_entry_id IS NOT NULL;
                        use_tandoor, tandoor_skip_small_units,
                        tandoor_include_ingredients, tandoor_excluded_units,
                        tandoor_result_limit, capitalize_first_letter,
-                       auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm,
+                       auto_delete_completed, auto_delete_delay_minutes, auto_delete_confirm, link_check_enabled, link_check_disabled,
                        enabled,
                        created_at, updated_at
                 FROM lists
@@ -10452,6 +10539,8 @@ WHERE registry_entry_id IS NOT NULL;
             auto_delete_completed=bool(row["auto_delete_completed"]),
             auto_delete_delay_minutes=int(row["auto_delete_delay_minutes"]),
             auto_delete_confirm=bool(row["auto_delete_confirm"]),
+            link_check_enabled=bool(row["link_check_enabled"]) if "link_check_enabled" in row.keys() else True,
+            link_check_disabled=bool(row["link_check_disabled"]) if "link_check_disabled" in row.keys() else False,
         )
 
     @staticmethod
@@ -10553,7 +10642,7 @@ WHERE registry_entry_id IS NOT NULL;
         if scope not in {"global", "list_type", "list"}:
             raise ValueError(localized_text("backend.category_scope_invalid"))
         if scope == "list_type":
-            if list_type not in {"shopping", "inventory", "todo"}:
+            if list_type not in LIST_TYPES:
                 raise ValueError(localized_text("backend.select_valid_list_type"))
             return scope, list_type, None
         if scope == "list":
@@ -10588,6 +10677,7 @@ WHERE registry_entry_id IS NOT NULL;
             external_uid=row["external_uid"],
             name=row["name"],
             description=row["description"],
+            url=row["url"] if "url" in keys else None,
             quantity=int(row["quantity"]),
             category_id=row["category_id"],
             category=row["category"],
@@ -10696,7 +10786,7 @@ WHERE registry_entry_id IS NOT NULL;
         if scope not in {"global", "list_type", "list"}:
             raise ValueError(localized_text("backend.invalid_label_scope"))
         if scope == "list_type":
-            if list_type not in {"shopping", "inventory", "todo"}:
+            if list_type not in LIST_TYPES:
                 raise ValueError(localized_text("backend.select_valid_list_type"))
             return scope, list_type, None
         if scope == "list":

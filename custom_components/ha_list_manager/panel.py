@@ -18,21 +18,60 @@ from .frontend_assets import (
 
 from .const import (
     DATA_STATIC_PATH_REGISTERED,
+    DOMAIN,
     PANEL_ELEMENT_NAME,
     PANEL_ICON,
     PANEL_STATIC_URL,
     PANEL_TITLE,
     PANEL_URL_PATH,
 )
+from .localization import system_text, text
 
 _LOGGER = logging.getLogger(__name__)
 FRONTEND_DIRECTORY = Path(__file__).parent / "frontend"
+LINK_SIDEBAR_OPTION = "link_sidebar"
+LINK_SIDEBAR_PATH = "ha-list-manager-linklists"
+LINK_SIDEBAR_ELEMENT = "ha-list-manager-links-panel"
+LINK_SIDEBAR_REGISTERED = f"{DOMAIN}_link_sidebar_registered"
+_LINK_SIDEBAR_DEFAULTS = {
+    "enabled": False, "start_mode": "overview", "start_list_id": None,
+    "layout": "list", "show_notes": True, "show_link_address": True,
+}
 CARD_FILES = (
     "ha-list-manager-inventory-card.js", "ha-list-manager-shopping-card.js",
     "ha-list-manager-todo-card.js", "ha-list-manager-history-card.js",
     "ha-list-manager-tandoor-card.js", "ha-list-manager-watchlist-card.js",
     "ha-list-manager-tv-guide-card.js", "ha-list-manager-tv-remote-card.js",
+    "ha-list-manager-link-card.js",
 )
+
+
+def link_sidebar_settings(options):
+    """Return display and startup settings for the independent sidebar view."""
+    stored = options.get(LINK_SIDEBAR_OPTION, {})
+    return {key: stored.get(key, default) for key, default in _LINK_SIDEBAR_DEFAULTS.items()}
+
+
+def update_link_sidebar(hass: HomeAssistant, settings: dict) -> None:
+    """Publish or remove the single link-list panel while HA is running."""
+    registered = hass.data.get(LINK_SIDEBAR_REGISTERED, False)
+    if not settings["enabled"]:
+        if registered and async_panel_exists(hass, LINK_SIDEBAR_PATH):
+            frontend.async_remove_panel(hass, LINK_SIDEBAR_PATH)
+        hass.data.pop(LINK_SIDEBAR_REGISTERED, None)
+        return
+    if not registered and async_panel_exists(hass, LINK_SIDEBAR_PATH):
+        raise ValueError(text("links.sidebar_path_in_use"))
+    frontend.async_register_built_in_panel(
+        hass, component_name="custom", frontend_url_path=LINK_SIDEBAR_PATH,
+        sidebar_title=system_text("links.sidebar_title"), sidebar_icon="mdi:link-variant",
+        require_admin=False, update=True,
+        config={LINK_SIDEBAR_OPTION: settings, "_panel_custom": {
+            "name": LINK_SIDEBAR_ELEMENT, "embed_iframe": False, "trust_external": False,
+            "module_url": assets_for(hass).url(f"{LINK_SIDEBAR_ELEMENT}.js"),
+        }},
+    )
+    hass.data[LINK_SIDEBAR_REGISTERED] = True
 
 
 def _resource_filename(url: str) -> str | None:
@@ -110,10 +149,17 @@ async def async_register_panel(hass: HomeAssistant, *, renew: bool = False) -> N
                 module_url=module_url, sidebar_title=PANEL_TITLE, sidebar_icon=PANEL_ICON,
                 embed_iframe=False, require_admin=True, handle_safe_area=True,
             )
+        runtime = hass.data.get(DOMAIN)
+        if runtime is not None:
+            try:
+                update_link_sidebar(hass, link_sidebar_settings(runtime.config_entry.options))
+            except ValueError as error:
+                _LOGGER.warning("Could not register the link lists sidebar: %s", error)
         hass.bus.async_fire(EVENT_FRONTEND_CHANGED, assets.info())
 
 
 def async_unregister_panel(hass: HomeAssistant) -> None:
     """Remove the sidebar panel when the config entry is unloaded."""
+    update_link_sidebar(hass, {"enabled": False})
     if async_panel_exists(hass, PANEL_URL_PATH):
         frontend.async_remove_panel(hass, PANEL_URL_PATH)
