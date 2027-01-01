@@ -180,7 +180,7 @@ class WatchlistSync:
                     break
                 run["current_title"] = title["title"]
                 try:
-                    locale = (title.get("metadata_language") or language).split("-")[0]
+                    locale = self.options.get("watchlist_metadata_language") or (title.get("metadata_language") or language).split("-")[0]
                     if locale not in clients:
                         clients[locale] = Tmdb(self.hass, token, locale)
                     details = await self._sync_one(clients[locale], title, region, now, previous)

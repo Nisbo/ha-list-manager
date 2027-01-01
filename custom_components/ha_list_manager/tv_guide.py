@@ -24,7 +24,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, EVENT_TV_GUIDE_CHANGED
-from .tv_playback import clean_controls, clean_mapping, clean_target
+from .tv_playback import MAX_APP_LOGOS, clean_app_logo, clean_controls, clean_mapping, clean_target
 
 _CATALOG_URL = "https://www.open-epg.com/app/epgfetch.php"
 _FEED_URL = "https://www.open-epg.com/files/"
@@ -394,11 +394,47 @@ class TvGuide:
         return {"script": "", "players": [], **self.records.get("playback", {}),
                 "targets": self.playback_config["targets"], "mappings": self.playback_config["mappings"]}
 
+    def app_logo_library(self):
+        used = {}
+        for target in self.playback_config["targets"].values():
+            for app in target.get("apps", []):
+                if key := app.get("custom_logo"):
+                    used.setdefault(key, set()).add(target["name"])
+        return [{"id": key, **logo, "used_by": sorted(used.get(key, ()))}
+                for key, logo in self.playback_config.get("app_logos", {}).items()]
+
+    async def change_app_logo(self, identifier, record):
+        async with self.playback_lock:
+            if self.stopped or self.hass.data.get(f"{DOMAIN}_restore_in_progress"):
+                raise ValueError("app_logo")
+            logos = dict(self.playback_config.get("app_logos", {}))
+            if record is None:
+                if identifier not in logos:
+                    raise ValueError("app_logo")
+                if any(logo["id"] == identifier and logo["used_by"] for logo in self.app_logo_library()):
+                    raise ValueError("app_logo_used")
+                del logos[identifier]
+            else:
+                logo = await self.hass.async_add_executor_job(clean_app_logo, record)
+                existing = next((key for key, item in logos.items() if item["data"] == logo["data"]), None)
+                if existing:
+                    return {"id": existing, "logos": self.app_logo_library()}
+                if len(logos) >= MAX_APP_LOGOS:
+                    raise ValueError("app_logo_limit")
+                identifier = uuid4().hex
+                logos[identifier] = logo
+            playback = {**self.playback_config, "app_logos": logos}
+            await self.playback_store.async_save(playback)
+            self.playback_config = playback
+            return {"id": identifier, "logos": self.app_logo_library()}
+
     def remote_last_requested(self, identifier):
         return self.playback_config.get("last_requested", {}).get(identifier)
 
     async def record_remote_tune(self, identifier, entity, feed, station, sequence):
         async with self.playback_lock:
+            if self.stopped or self.hass.data.get(f"{DOMAIN}_restore_in_progress"):
+                return
             target = self.playback_config["targets"].get(identifier)
             if not target or target["entity"] != entity or sequence <= self.remote_tune_sequences.get(identifier, 0):
                 return
@@ -419,6 +455,8 @@ class TvGuide:
 
     async def change_playback(self, kind, identifier, record):
         async with self.playback_lock:
+            if self.stopped or self.hass.data.get(f"{DOMAIN}_restore_in_progress"):
+                raise ValueError("id")
             playback = dict(self.playback_config)
             collection = dict(playback[kind])
             if identifier and identifier not in collection:
@@ -438,7 +476,12 @@ class TvGuide:
                     previous = collection.get(identifier, {})
                     # A dashboard with a cached editor can still save the older target fields.
                     controls = {key: previous[key] for key in ("power", "actions") if key in previous}
+                    if previous.get("entity") == record.get("entity") and "apps" in previous:
+                        controls["apps"] = previous["apps"]
                     clean = clean_target({**controls, **record}, playback["mappings"])
+                    if any(app.get("custom_logo") and app["custom_logo"] not in playback.get("app_logos", {})
+                           for app in clean.get("apps", [])):
+                        raise ValueError("apps")
                 else:
                     clean = clean_mapping(record)
                 if any(key != identifier and item["name"].casefold() == clean["name"].casefold()
@@ -466,6 +509,8 @@ class TvGuide:
 
     async def change_remote_action(self, target_id, action_id, record):
         async with self.playback_lock:
+            if self.stopped or self.hass.data.get(f"{DOMAIN}_restore_in_progress"):
+                raise ValueError("target")
             targets = self.playback_config["targets"]
             if target_id not in targets:
                 raise ValueError("target")
@@ -1112,7 +1157,8 @@ class TvGuide:
                 last = max(last, datetime.fromtimestamp(snapshot["end"] - 1, zone).date())
         return first, last
 
-    def search(self, query, include_descriptions, offset=None, include_past=False, as_of=None, before=None, user_id=None):
+    def search(self, query, include_descriptions, offset=None, include_past=False, as_of=None, before=None,
+               user_id=None, live_only=False):
         """Search a single local snapshot without contacting the feed provider."""
         terms = query.casefold().split()
         if as_of is None:
@@ -1122,7 +1168,12 @@ class TvGuide:
 
         def matches():
             for programme, feed, channel in self._selected_programmes(records):
-                if not include_past and programme["end"] <= as_of:
+                if live_only and not programme["start"] <= as_of < programme["end"]:
+                    continue
+                if not live_only and not include_past and programme["end"] <= as_of:
+                    continue
+                if not terms:
+                    yield programme, feed, channel
                     continue
                 fields = [programme["title"], programme.get("subtitle", "")]
                 if include_descriptions:

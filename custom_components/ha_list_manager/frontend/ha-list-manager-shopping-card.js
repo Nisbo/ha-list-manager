@@ -3,7 +3,8 @@ import "./ha-list-manager-frontend-refresh.js";
 import "./ha-list-manager-shopping-scanner.js?v=1.1.0b3-toolbar2";
 import "./ha-list-manager-filters.js";
 import "./ha-list-manager-product-editor.js";
-import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
+import "./ha-list-manager-dialog-sections.js?v=1.2.0b4-action-menu";
+import "./ha-list-manager-shopping-debug.js?v=1.2.0b4-debug-history";
 
 // Text is loaded and formatted by Home Assistant from translations/*.json.
 function haListManagerShoppingCardTextLocale(hass = null) {
@@ -92,7 +93,7 @@ function haListManagerShoppingCardTextRequest(hass, message) {
 const HA_LM_API = "ha_list_manager";
 const HA_LM_ITEMS_EVENT = "ha_list_manager_items_changed";
 const HA_LM_LISTS_EVENT = "ha_list_manager_lists_changed";
-const CARD_VERSION = "1.2.0b3";
+const CARD_VERSION = "1.2.0b4";
 
 const esc = (value) => String(value ?? "").replace(/[&<>'"]/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;",
@@ -107,6 +108,7 @@ const largeImageUrl = (value) => {
 const categoryTextColor = globalThis.HaListManagerDialogSections.categoryTextColor;
 
 class HaListManagerShoppingCard extends HTMLElement {
+  static debugVersion = CARD_VERSION;
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
@@ -143,8 +145,6 @@ class HaListManagerShoppingCard extends HTMLElement {
     this._loadRequestId = 0;
     this._busy = false;
     this._error = "";
-    this._unsubscribe = null;
-    this._subscribePromise = null;
     this._renderListeners = [];
     this._searchTimer = null;
     this._chipsExpanded = false;
@@ -170,6 +170,9 @@ class HaListManagerShoppingCard extends HTMLElement {
     this._expandedScrollAnchor = null;
     this._onExpandedViewResize = () => this._scheduleExpandedViewBounds();
     this._onExpandedViewKeydown = (event) => {
+      if (event.key === "Escape" && this._config.allow_debugging === true && globalThis.HaListManagerShoppingDebug.close(this)) {
+        event.preventDefault(); event.stopPropagation(); return;
+      }
       if (event.key === "Escape" && this._labelFilterDialog) {
         event.preventDefault(); event.stopPropagation(); this._cancelFilterView(); return;
       }
@@ -222,6 +225,8 @@ class HaListManagerShoppingCard extends HTMLElement {
       show_plus_minus: haListManagerShoppingCardText("ui.show_plus_minus_buttons", {}, hass), show_item_dividers: haListManagerShoppingCardText("ui.show_dividers", {}, hass), item_divider_before_spacing: haListManagerShoppingCardText("ui.divider_top_spacing", {}, hass), item_divider_after_spacing: haListManagerShoppingCardText("ui.divider_bottom_spacing", {}, hass), item_font_size: haListManagerShoppingCardText("ui.entry_text_size", {}, hass), category_font_scale: haListManagerShoppingCardText("categories.name_size", {}, hass), acknowledged: haListManagerShoppingCardText("shopping.completed_items", {}, hass),
       show_quantity_one: haListManagerShoppingCardText("shopping.show_quantity_one", {}, hass), allow_filter: haListManagerShoppingCardText("ui.filter_items_typing", {}, hass), auto_expand_search: haListManagerShoppingCardText("ui.auto_expand_search", {}, hass),
       allow_suggestions: haListManagerShoppingCardText("shopping.show_suggestions", {}, hass), show_done_hidden_items_in_search: haListManagerShoppingCardText("ui.show_completed_search_results", {}, hass),
+      debug_frontend_resources: haListManagerShoppingCardText("shopping_debug.resources_option", {}, hass),
+      allow_debugging: haListManagerShoppingCardText("shopping_debug.allow", {}, hass),
       show_images: haListManagerShoppingCardText("ui.show_product_images", {}, hass), show_brand: haListManagerShoppingCardText("ui.append_brand_to_name", {}, hass),
       show_quantity: haListManagerShoppingCardText("products.append_package_quantity", {}, hass), show_category_count: haListManagerShoppingCardText("ui.show_category_item_counts", {}, hass),
       show_labels: haListManagerShoppingCardText("ui.show_labels", {}, hass), show_share_button: haListManagerShoppingCardText("ui.show_share_button", {}, hass), show_pdf_export_button: haListManagerShoppingCardText("ui.show_pdf_export", {}, hass),
@@ -231,6 +236,7 @@ class HaListManagerShoppingCard extends HTMLElement {
       show_chips: haListManagerShoppingCardText("chips.show", {}, hass), listed_chip_display: haListManagerShoppingCardText("chips.listed_display", {}, hass), chip_font_size: haListManagerShoppingCardText("chips.font_size", {}, hass), filter_chips: haListManagerShoppingCardText("ui.filter_chips_typing", {}, hass),
       category_chip_layout: haListManagerShoppingCardText("chips.category_appearance", {}, hass),
       show_category_rule_chips: haListManagerShoppingCardText("chips.show_category_rule_chips", {}, hass),
+      quick_chip_on_hold: haListManagerShoppingCardText("chips.quick_chip_on_hold", {}, hass),
       category_chip_colors: haListManagerShoppingCardText("ui.grouped_chips_category_color", {}, hass),
       show_important_chips: haListManagerShoppingCardText("chips.show_important", {}, hass),
       show_chip_popup_button: haListManagerShoppingCardText("ui.show_chip_input_button", {}, hass),
@@ -352,6 +358,7 @@ class HaListManagerShoppingCard extends HTMLElement {
             { value: "compact", label: haListManagerShoppingCardText("ui.side_by_side_compact", {}, hass) },
           ] } }, default: "none" },
           { name: "show_category_rule_chips", selector: { boolean: {} }, default: false },
+          { name: "quick_chip_on_hold", selector: { boolean: {} }, default: true },
           { name: "category_chip_colors", selector: { boolean: {} }, default: true },
           { name: "show_important_chips", selector: { boolean: {} }, default: true },
           { name: "chips_limit", selector: { number: { min: 0, max: 50, step: 1, mode: "box" } }, default: 8 },
@@ -375,6 +382,10 @@ class HaListManagerShoppingCard extends HTMLElement {
         { type: "expandable", label: haListManagerShoppingCardText("recipes.dishes", {}, hass), icon: "mdi:food-variant", schema: [
           { name: "dishes_confirm_add", selector: { boolean: {} }, default: true },
           { name: "dish_color_rgb", selector: { color_rgb: {} } },
+        ] },
+        { type: "expandable", label: haListManagerShoppingCardText("shopping_debug.title", {}, hass), icon: "mdi:bug-outline", schema: [
+          { name: "allow_debugging", selector: { boolean: {} }, default: false },
+          { name: "debug_frontend_resources", selector: { boolean: {} }, default: false },
         ] },
       ],
       computeLabel: (schema, localize) => {
@@ -400,6 +411,8 @@ class HaListManagerShoppingCard extends HTMLElement {
         if (schema.name === "allow_filter") return haListManagerShoppingCardText("help.filter_while_typing_item", {}, hass);
         if (schema.name === "auto_expand_search") return haListManagerShoppingCardText("help.auto_expand_search", {}, hass);
         if (schema.name === "allow_suggestions") return haListManagerShoppingCardText("help.shopping_product_search", {}, hass);
+        if (schema.name === "debug_frontend_resources") return haListManagerShoppingCardText("shopping_debug.resources_help", {}, hass);
+        if (schema.name === "allow_debugging") return haListManagerShoppingCardText("shopping_debug.help", {}, hass);
         if (schema.name === "show_share_button") return haListManagerShoppingCardText("help.share_button_visibility", {}, hass);
         if (schema.name === "show_pdf_export_button") return haListManagerShoppingCardText("help.shopping_pdf_button", {}, hass);
         if (schema.name === "add_dialog_behavior") return haListManagerShoppingCardText("help.shopping_add_dialog_behavior", {}, hass);
@@ -437,6 +450,7 @@ class HaListManagerShoppingCard extends HTMLElement {
         if (schema.name === "filter_chips") return haListManagerShoppingCardText("help.chips_filter_as_typing", {}, hass);
         if (schema.name === "category_chip_layout") return haListManagerShoppingCardText("help.category_chip_layout", {}, hass);
         if (schema.name === "show_category_rule_chips") return haListManagerShoppingCardText("help.shopping_category_rule_chips", {}, hass);
+        if (schema.name === "quick_chip_on_hold") return haListManagerShoppingCardText("chips.quick_chip_on_hold_help", {}, hass);
         if (schema.name === "category_chip_colors") return haListManagerShoppingCardText("help.shopping_category_chip_color", {}, hass);
         if (schema.name === "show_important_chips") return haListManagerShoppingCardText("help.shopping_important_chips", {}, hass);
         if (schema.name === "listed_chip_display") return haListManagerShoppingCardText("chips.listed_help", {}, hass);
@@ -462,9 +476,11 @@ class HaListManagerShoppingCard extends HTMLElement {
       quantity_position: "beginning", show_quantity_box: true, show_submit_button: true,
       show_plus_minus: true, show_item_dividers: true, item_divider_before_spacing: 10, item_divider_after_spacing: 10, item_font_size: 16, category_font_scale: 110, acknowledged: "show", show_quantity_one: false,
       allow_filter: true, auto_expand_search: true, allow_suggestions: true, show_done_hidden_items_in_search: true,
+      allow_debugging: false,
+      debug_frontend_resources: false,
       show_share_button: true, show_pdf_export_button: false, show_clear_completed_button: true, sort_mode: "alpha", show_edit_shortcuts: true, save_dialog_on_enter: false, focus_dialog_input: false, refocus_after_add: false,
       show_images: false, show_brand: false, show_quantity: false, show_category_count: true, show_labels: true, category_sort: "alphabetical",
-      show_chips: true, show_chip_popup_button: true, show_browser_chips: true, browser_chips_for_products: false, allow_save_browser_chips: true,
+      show_chips: true, show_chip_popup_button: true, show_browser_chips: true, browser_chips_for_products: false, allow_save_browser_chips: true, quick_chip_on_hold: true,
       filter_chips: true, category_chip_layout: "none", show_category_rule_chips: false, category_chip_colors: true, show_important_chips: true, chips_limit: 8, chips_position: "auto", chip_color_mode: "scope_fallback",
       chip_color_global_rgb: [96, 125, 139], chip_color_list_type_rgb: [3, 169, 244], chip_color_list_rgb: [67, 160, 71], chip_color_browser_rgb: [121, 85, 72],
       important_chip_color_rgb: [244, 67, 54],
@@ -476,6 +492,7 @@ class HaListManagerShoppingCard extends HTMLElement {
     const previousFilterScope = this._filterOwnerKey();
     const previousListId = this._listId();
     this._config = { ...HaListManagerShoppingCard.getStubConfig(this._hass), ...config };
+    globalThis.HaListManagerShoppingDebug?.syncScope(this);
     if (previousFilterScope !== this._filterOwnerKey()) this._resetLabelFilterScope();
     if (!["alpha", "manual"].includes(this._config.sort_mode)) this._config.sort_mode = "alpha";
     const normalizeAppearanceNumber = (value, fallback, min, max) => {
@@ -505,25 +522,31 @@ class HaListManagerShoppingCard extends HTMLElement {
     this._config.chips_limit = Number.isFinite(configuredChipLimit) ? Math.max(0, Math.min(50, configuredChipLimit)) : 8;
     if (this._expandedView && this._config.content_display === "card_only") this._setExpandedView(false);
     this._render();
-    this._load(previousListId !== this._listId());
+    if (this.isConnected) this._load(previousListId !== this._listId(), false, "configuration");
   }
 
   set hass(value) {
     const previousId = this._listId();
     const previousUser = this._hass?.user?.id;
+    const previousConnection = this._hass?.connection;
     this._hass = value;
+    const closedDebug = globalThis.HaListManagerShoppingDebug?.syncScope(this);
     globalThis.HaListManagerFrontendRefresh.attach(this);
-    if (previousUser && previousUser !== value?.user?.id) {
-      this._resetLabelFilterScope(); this._load(true);
-    }
     if (this.isConnected) this._watchConnection();
     const translationsChanged = haListManagerShoppingCardTextUpdateTranslations(this, this._hass);
-    if (previousId !== this._listId()) { this._resetLabelFilterScope(); globalThis.HaListManagerShoppingScanner?.stop(this); }
-    if (!this._list || previousId !== this._listId()) this._load(true);
+    const listChanged = previousId !== this._listId();
+    const userChanged = previousUser && previousUser !== value?.user?.id;
+    const connectionChanged = previousConnection && previousConnection !== value?.connection;
+    if (listChanged || userChanged) this._resetLabelFilterScope();
+    if (listChanged) globalThis.HaListManagerShoppingScanner?.stop(this);
     this._subscribe();
-    if (this.isConnected) globalThis.HaListManagerShoppingScanner?.for(this).start().catch(() => {});
+    if (this.isConnected) {
+      if (connectionChanged) this._load(true, false, "reconnect");
+      else if (!this._list || listChanged || userChanged) this._load(true, false, listChanged || userChanged ? "ha_update" : "open");
+      globalThis.HaListManagerShoppingScanner?.for(this).start().catch(() => {});
+    }
 
-    if (translationsChanged) this._render();
+    if (translationsChanged || closedDebug) this._render();
   }
 
   connectedCallback() {
@@ -531,16 +554,17 @@ class HaListManagerShoppingCard extends HTMLElement {
     this._watchConnection();
     this._render();
     this._subscribe();
-    this._load(true);
+    this._load(true, false, "open");
     globalThis.HaListManagerShoppingScanner?.for(this).start().catch(() => {});
     if (!this._bringRefreshTimer) {
       this._bringRefreshTimer = setInterval(() => {
         const editing = Boolean(this._labelFilterDialog || this._dialog || this._productPicker || this._confirmation || this.shadowRoot?.activeElement?.matches?.("input, textarea"));
-        if (document.visibilityState === "visible" && this._list?.list_type === "bring" && !this._loading && !editing) this._load();
+        if (document.visibilityState === "visible" && this._list?.list_type === "bring" && !this._loading && !editing) this._load(false, false, "bring_refresh");
       }, 15000);
     }
   }
   disconnectedCallback() {
+    if (this._config.allow_debugging === true) globalThis.HaListManagerShoppingDebug.detach(this);
     globalThis.HaListManagerItemSort.detach(this);
     globalThis.HaListManagerFrontendRefresh.detach(this);
     globalThis.HaListManagerScannerUi.cancel(this);
@@ -553,12 +577,9 @@ class HaListManagerShoppingCard extends HTMLElement {
     this._pageActionAnchor = null;
     this._watchConnection(null);
     this._setExpandedView(false);
-    if (this._unsubscribe) this._unsubscribe();
-    this._unsubscribe = null;
     this._invalidateSavedLabelFilters();
     this._labelFilterDialog = null;
-    this._loadRequestId += 1;
-    this._loading = false;
+    this._discardLoad();
     clearTimeout(this._searchTimer);
     // A detached view must not open a menu from a pending long press.
     clearTimeout(this._filterPressTimer); this._filterPressTimer = null;
@@ -665,7 +686,7 @@ class HaListManagerShoppingCard extends HTMLElement {
     return chips.map((chip) => ({ ...chip, listed: chip.product_id ? products.has(chip.product_id) : names.has(normalize(chip.name)) }))
       .filter((chip) => mode !== "hide" || !chip.listed);
   }
-  _displayChips() {
+  _displayChips({ includeHidden = false } = {}) {
     const grouped = this._categoryChipsEnabled();
     const rules = grouped && this._config.show_category_rule_chips === true ? this._ruleEntries() : [];
     const ruleNames = new Set(rules.map((entry) => this._normalizedChipName(entry.name)));
@@ -682,6 +703,7 @@ class HaListManagerShoppingCard extends HTMLElement {
         chips.push({ ...entry, categoryRule: true, scope: entry.category.scope });
       }
     }
+    if (includeHidden) return chips;
     const visible = chips.filter((chip) => {
       const target = this._importantChipTarget(chip);
       return !target || !this._hiddenChipKeys.has(`${target.target_type}:${target.target_id}`);
@@ -1094,67 +1116,101 @@ class HaListManagerShoppingCard extends HTMLElement {
     this._watchedConnection?.removeEventListener?.("ready", this._onConnectionReady);
     this._watchedConnection = connection;
     this._onConnectionReady ||= () => {
-      if (this.isConnected) { this._invalidateSavedLabelFilters(); this._load(true); }
+      if (this.isConnected) {
+        this._invalidateSavedLabelFilters();
+        this._subscribe();
+        this._load(true, false, "reconnect");
+        globalThis.HaListManagerShoppingScanner?.for(this).sync(true).catch(() => {});
+      }
     };
     connection?.addEventListener?.("ready", this._onConnectionReady);
   }
 
-  async _subscribe() {
-    if (!this._hass || this._unsubscribe || this._subscribePromise) return;
-    const subscriptions = [];
-    this._subscribePromise = (async () => {
-      try {
-        subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-          if (this.isConnected && event.data?.list_id === this._listId()) this._load(true);
-        }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_ITEMS_EVENT }));
-        subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-          if (!this.isConnected || (event.data?.list_id && event.data.list_id !== this._listId())) return;
-          if (event.data?.label_filters) {
-            if (event.data.user_id === this._hass?.user?.id) this._loadSavedLabelFilters().catch((error) => {
-              if (this._labelFilterDialog) { this._labelFilterDialog.status = error?.message || String(error); this._refreshMetadataUi(); }
-            });
-          } else this._load(true, true);
-        }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_LISTS_EVENT }));
-        return () => subscriptions.forEach((unsubscribe) => unsubscribe());
-      } catch (error) {
-        subscriptions.forEach((unsubscribe) => unsubscribe());
-        throw error;
-      }
-    })();
-    try {
-      const unsubscribe = await this._subscribePromise;
-      if (this.isConnected) this._unsubscribe = unsubscribe;
-      else unsubscribe();
-    } finally {
-      this._subscribePromise = null;
-    }
+  _subscribe() {
+    return globalThis.HaListManagerFrontendRefresh.subscribeListEvents(this, {
+      [HA_LM_ITEMS_EVENT]: data => {
+        if (data.list_id === this._listId()) this._load(true, false, "items_changed");
+      },
+      [HA_LM_LISTS_EVENT]: data => {
+        if (data.list_id && data.list_id !== this._listId()) return;
+        if (data.label_filters) {
+          if (data.user_id === this._hass?.user?.id) this._loadSavedLabelFilters().catch((error) => {
+            if (this._labelFilterDialog) { this._labelFilterDialog.status = error?.message || String(error); this._refreshMetadataUi(); }
+          });
+        } else this._load(true, true, "list_changed");
+      },
+    });
   }
 
-  async _load(force = false, metadata = false) {
+  _discardLoad() {
+    this._activeLoad?.refresh?.resolve();
+    this._activeLoad = null;
+    this._loadRequestId += 1;
+    this._loading = false;
+  }
+
+  async _load(force = false, metadata = false, reason = "card_action") {
     const listId = this._listId();
-    if (!this._hass || !listId || this._hass.connection?.connected === false || (this._loading && !force)) return;
+    const userId = this._hass?.user?.id;
+    const connection = this._hass?.connection;
+    const active = this._activeLoad;
+    const sameScope = active && active.listId === listId && active.userId === userId && active.connection === connection;
+    if (!this._hass || !listId || connection?.connected === false) {
+      if (active && !sameScope) this._discardLoad();
+      return;
+    }
+    if (sameScope && reason !== "reconnect") {
+      // HA can set hass repeatedly before the first list arrives. The connection
+      // callback can also request that first read. Neither signals a data change.
+      if (!force || reason === "open") return;
+      if (!active.refresh) {
+        const refresh = { metadata, reason };
+        refresh.done = new Promise((resolve, reject) => {
+          refresh.resolve = resolve;
+          refresh.reject = reject;
+        });
+        active.refresh = refresh;
+      }
+      active.refresh.metadata ||= metadata;
+      if (metadata) active.refresh.reason = reason;
+      return active.refresh.done;
+    }
+
+    // A new list/user replaces the pending read. A reconnect also replaces it
+    // because requests on the interrupted connection may never finish.
+    const load = { listId, userId, connection };
+    this._activeLoad = load;
+    const superseded = active?.refresh;
+    const debug = this._config.allow_debugging === true ? globalThis.HaListManagerShoppingDebug : null;
+    const attempt = debug?.begin(this, reason);
+    const read = message => {
+      const result = haListManagerShoppingCardTextRequest(this._hass, message);
+      return attempt ? debug.track(this, attempt, message.type, result) : result;
+    };
     this._loadBrowserChips(listId);
     const requestId = ++this._loadRequestId;
     this._loading = true;
     this._error = "";
-    let quantityOnly = false;
+    let quantityOnly = false, loaded = false, interrupted = false;
+    const listLoad = globalThis.HaListManagerFrontendRefresh?.beginListLoad?.(this, attempt?.load.peers);
     try {
       const includeRuleEntries = this._config.allow_suggestions
         || (this._categoryChipsEnabled() && this._config.show_category_rule_chips === true);
       const [lists, items, categories, labels, chips, dishes, products, notifications, importantChips] = await Promise.all([
-        haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/lists/list` }),
-        haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/items/list`, list_id: listId }),
-        haListManagerShoppingCardTextRequest(this._hass, {
+        read({ type: `${HA_LM_API}/lists/list` }),
+        read({ type: `${HA_LM_API}/items/list`, list_id: listId, ...(attempt ? { debug: true } : {}) }),
+        read({
           type: `${HA_LM_API}/categories/order/get`, list_id: listId,
           ...(includeRuleEntries ? { include_rule_entries: true } : {}),
         }),
-        haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/labels/list`, list_id: listId }),
-        haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/chips/list`, list_id: listId }),
-        haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/dishes/list`, list_id: listId }),
-        haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/products/list` }),
-        haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/notifications/assignments/list`, list_id: listId }),
-        haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/chips/important/list`, list_id: listId }),
+        read({ type: `${HA_LM_API}/labels/list`, list_id: listId }),
+        read({ type: `${HA_LM_API}/chips/list`, list_id: listId }),
+        read({ type: `${HA_LM_API}/dishes/list`, list_id: listId }),
+        read({ type: `${HA_LM_API}/products/list` }),
+        read({ type: `${HA_LM_API}/notifications/assignments/list`, list_id: listId }),
+        read({ type: `${HA_LM_API}/chips/important/list`, list_id: listId }),
       ]);
+      if (attempt) debug.parallelDone(attempt);
       if (requestId !== this._loadRequestId) return;
       const nextList = lists.lists.find((entry) => entry.id === listId) || null;
       if (nextList && !["shopping", "bring"].includes(nextList.list_type)) throw new Error(haListManagerShoppingCardText("errors.shopping_card_list_type", {}, this._hass));
@@ -1196,23 +1252,38 @@ class HaListManagerShoppingCard extends HTMLElement {
       this._notificationAssignments = nextNotifications;
       try { await this._loadChipCategories(requestId); }
       catch (_error) { if (requestId === this._loadRequestId) this._chipCategories = new Map(); }
+      if (requestId !== this._loadRequestId) return;
       if (this._categoryChipsEnabled()) quantityOnly = false;
       if (importantChipsChanged || hiddenChipsChanged) quantityOnly = false;
       if (quantityOnly) this._patchQuantityItems(nextItems);
       else this._items = nextItems;
+      loaded = Boolean(nextList);
     } catch (error) {
       // Interrupted reads are refreshed by HA's next ready event.
-      if (requestId === this._loadRequestId && error !== 3 && error?.error?.code !== 3) {
+      interrupted = error === 3 || error?.error?.code === 3 || connection?.connected === false;
+      if (requestId === this._loadRequestId && !interrupted) {
         this._error = error?.message || error?.error?.message || (typeof error === "string" ? error : haListManagerShoppingCardText("errors.list_load_failed", {}, this._hass));
       }
     } finally {
+      globalThis.HaListManagerFrontendRefresh?.endListLoad?.(this, listLoad);
       if (requestId === this._loadRequestId) {
+        this._activeLoad = null;
         this._loading = false;
-        if (!quantityOnly) {
-          if (metadata) this._refreshMetadataUi();
-          else this._render();
+        try {
+          if (attempt) {
+            debug.settle(this, loaded, loaded && attempt.load.token ? debug.counts(this) : null, interrupted);
+            debug.updateIndicator(this);
+          }
+          if (!quantityOnly) {
+            if (metadata) this._refreshMetadataUi();
+            else this._render();
+          } else debug?.rendered(this);
+        } finally {
+          const refresh = load.refresh;
+          if (refresh) this._load(true, refresh.metadata, refresh.reason).then(refresh.resolve, refresh.reject);
         }
       }
+      superseded?.resolve();
     }
   }
 
@@ -1244,7 +1315,11 @@ class HaListManagerShoppingCard extends HTMLElement {
         input.value = previous.value;
         const menu = input.closest?.(".label-combo,.category-combo,.category-picker")?.querySelector(".label-picker-options,.category-picker-options");
         if (menu && previous.menuHidden !== undefined) {
-          if (!previous.menuHidden) input.dispatchEvent?.(new Event("input"));
+          if (!previous.menuHidden) {
+            // Reopen the quick-chip suggestions without clearing the selected category.
+            const eventType = input.getAttribute?.("data-saved-categories-only") != null ? "focus" : "input";
+            input.dispatchEvent?.(new Event(eventType));
+          }
           menu.hidden = previous.menuHidden;
         }
       });
@@ -2632,7 +2707,7 @@ class HaListManagerShoppingCard extends HTMLElement {
       popup.labelNames[entry.id] = entry.name.toLocaleLowerCase();
       popup.labelDefinitions[entry.id] = entry;
     });
-    const values = popup.context === "chip-product" ? [
+    const values = popup.parent.mode === "quick-chip" ? this._quickChipCategories() : popup.context === "chip-product" ? [
       { id: "", name: haListManagerShoppingCardText("chips.use_inherited_category", {}, this._hass), icon: "mdi:layers-triple-outline" },
       ...this._chipProductCategories(popup.parent),
     ] : popup.kind === "labels" ? this._labels : [
@@ -2933,14 +3008,17 @@ class HaListManagerShoppingCard extends HTMLElement {
     this._refreshEditorNotices();
   }
 
-  _renderCategorySelector(productMode = false, externalNotice = false) {
+  _renderCategorySelector(productMode = false, externalNotice = false, { savedOnly = false } = {}) {
     const draft = this._dialog;
-    const placeholder = productMode ? haListManagerShoppingCardText("ui.search_saved_category", {}, this._hass) : haListManagerShoppingCardText("ui.category_search_or_create", {}, this._hass);
+    const placeholder = productMode || savedOnly ? haListManagerShoppingCardText("ui.search_saved_category", {}, this._hass) : haListManagerShoppingCardText("ui.category_search_or_create", {}, this._hass);
+    const savedAttributes = savedOnly ? ` data-saved-categories-only aria-label="${esc(haListManagerShoppingCardText("chips.quick_chip_category_optional", {}, this._hass))}" aria-describedby="quick-chip-category-example quick-chip-category-hint" aria-invalid="${Boolean(draft.category_name.trim() && !draft.category_id)}"` : "";
+    const picker = `<div class="category-combo picker-popup-host"><input value="${esc(draft.category_name)}" placeholder="${placeholder}" autocomplete="off" data-d-category data-product-category="${productMode ? "1" : "0"}"${savedAttributes} ${savedOnly && this._busy ? "disabled" : ""}>${this._selectionButton("categories")}<div class="category-picker-options" data-category-options hidden></div></div>`;
+    if (savedOnly) return picker;
     const help = productMode
       ? haListManagerShoppingCardText("help.product_category_scope", {}, this._hass)
       : haListManagerShoppingCardText("help.choose_saved_dynamic_category", {}, this._hass);
     const categoryStatus = productMode ? this._productCategoryInputStatus(draft.category_name, draft.category_id) : "";
-    return `<div class="category-combo picker-popup-host"><input value="${esc(draft.category_name)}" placeholder="${placeholder}" autocomplete="off" data-d-category data-product-category="${productMode ? "1" : "0"}">${this._selectionButton("categories")}<div class="category-picker-options" data-category-options hidden></div></div>${productMode && !externalNotice ? `<p class="field-help product-category-input-status" data-product-category-input-status ${categoryStatus ? "" : "hidden"}>${esc(categoryStatus)}</p>` : ""}<p class="field-help">${help}</p>${productMode ? "" : this._renderCategoryPreference()}`;
+    return `${picker}${productMode && !externalNotice ? `<p class="field-help product-category-input-status" data-product-category-input-status ${categoryStatus ? "" : "hidden"}>${esc(categoryStatus)}</p>` : ""}<p class="field-help">${help}</p>${productMode ? "" : this._renderCategoryPreference()}`;
   }
 
   _categoryPreferenceState(draft = this._dialog) {
@@ -3216,6 +3294,7 @@ class HaListManagerShoppingCard extends HTMLElement {
   _renderDialog() {
     const draft = this._dialog;
     if (!draft) return "";
+    if (draft.mode === "quick-chip") return this._renderQuickChipDialog(draft);
     if (this._itemAction?.parent === draft) return this._renderItemActionDialog();
     if (draft.mode === "product-duplicates") {
       return `<div class="backdrop" data-close-dialog><section class="dialog product-choice-dialog" role="dialog" aria-modal="true" aria-label="${haListManagerShoppingCardText("ui.select_existing_product", {}, this._hass)}" data-dialog>
@@ -3337,6 +3416,119 @@ class HaListManagerShoppingCard extends HTMLElement {
     return `<div class="backdrop image-backdrop" data-close-image><section class="dialog image-dialog"><header><h2>${esc(this._imageDialog.name)}</h2><button class="icon-button" data-close-image title="${haListManagerShoppingCardText("ui.close", {}, this._hass)}"><ha-icon icon="mdi:close"></ha-icon></button></header><img src="${esc(this._imageDialog.url)}" alt="${esc(this._imageDialog.name)}"></section></div>`;
   }
 
+  _quickChipEnabled() {
+    return this._config.show_chips !== false && this._config.quick_chip_on_hold !== false
+      && this._hass?.user?.is_admin && this._list?.list_type === "shopping" && this._list.provider === "local";
+  }
+
+  _quickChipCategories() {
+    return this._categories.filter(category => category.id && !category.dynamic
+      && !category.uncategorized && !String(category.id).startsWith("dynamic:"));
+  }
+
+  _openQuickChip(categoryId = "") {
+    if (!this._quickChipEnabled() || this._dialog || this._busy) return;
+    const category = this._quickChipCategories().find(item => item.id === categoryId);
+    if (categoryId && !category) return;
+    this._chipDialog = false;
+    this._dialog = { mode: "quick-chip", list_id: this._listId(), category_id: category?.id || "",
+      category_name: category?.name || "", name: "", status: "" };
+    this._lockScroll();
+    this._render();
+    this.shadowRoot.querySelector("[data-quick-chip-name]")?.focus({ preventScroll: true });
+  }
+
+  _renderQuickChipDialog(draft) {
+    const t = key => esc(haListManagerShoppingCardText(key, {}, this._hass));
+    const disabled = this._busy ? "disabled" : "";
+    const categoryUnselected = draft.category_name.trim() && !draft.category_id;
+    return `<div class="backdrop" data-close-dialog><section class="dialog" role="dialog" aria-modal="true" aria-label="${t("chips.quick_chip_add")}" data-dialog>
+      <header><h2>${t("chips.quick_chip_add")}</h2><button class="icon-button" data-close-dialog aria-label="${t("ui.close")}" ${disabled}><ha-icon icon="mdi:close"></ha-icon></button></header>
+      <p class="field-help">${t("chips.quick_chip_description")}</p>
+      <label><span>${t("ui.name")}</span><input type="text" maxlength="100" data-quick-chip-name value="${esc(draft.name)}" ${disabled}></label>
+      <div class="dialog-field quick-chip-category-field">${this._selectionHeading(t("chips.quick_chip_category_optional"))}
+        <p class="field-help" id="quick-chip-category-example">${t("chips.quick_chip_category_example")}</p>
+        ${this._renderCategorySelector(false, false, { savedOnly: true })}
+        <p class="field-help dialog-status${categoryUnselected ? " warning" : ""}" id="quick-chip-category-hint" data-quick-chip-category-hint>${t("chips.quick_chip_category_hint")}</p></div>
+      ${this._notice(draft.status, "dialog", "dialog-status error")}
+      <footer><button type="button" class="primary" data-save-quick-chip ${this._busy || !draft.name.trim() || categoryUnselected ? "disabled" : ""}>${t("ui.save")}</button></footer>
+    </section></div>`;
+  }
+
+  async _saveQuickChip() {
+    const draft = this._dialog;
+    if (draft?.mode !== "quick-chip" || this._busy || draft.list_id !== this._listId() || !this._quickChipEnabled()) return;
+    const name = draft.name.trim();
+    if (!name || (draft.category_id
+      ? !this._quickChipCategories().some(category => category.id === draft.category_id)
+      : draft.category_name.trim())) return;
+    const normalize = value => this._normalizedChipName(value).replace(/\s+/gu, " ");
+    const key = normalize(name);
+    if (this._displayChips({ includeHidden: true }).some(chip =>
+      normalize(chip.name) === key || (chip.categoryProduct && normalize(chip.product_name) === key))) {
+      draft.status = haListManagerShoppingCardText("ui.chip_name_exists_in_scope", {}, this._hass);
+      this._refreshMetadataUi();
+      return;
+    }
+    this._busy = true;
+    draft.status = "";
+    this._refreshMetadataUi();
+    try {
+      await haListManagerShoppingCardTextRequest(this._hass, { type: `${HA_LM_API}/item_actions/chip`,
+        list_id: draft.list_id, name, create_only: true, ...(draft.category_id ? { category_id: draft.category_id } : {}) });
+      this._busy = false;
+      if (this._dialog === draft) this._discardDialog();
+      await this._load(true, true);
+    } catch (error) {
+      if (this._dialog === draft) draft.status = error?.message || haListManagerShoppingCardText("quick_actions.error", {}, this._hass);
+    } finally {
+      this._busy = false;
+      if (this._dialog === draft) this._refreshMetadataUi();
+    }
+  }
+
+  _quickChipHeading() {
+    const title = haListManagerShoppingCardText("ui.quick_entries", {}, this._hass);
+    if (!this._quickChipEnabled()) return esc(title);
+    const help = haListManagerShoppingCardText("chips.quick_chip_add", {}, this._hass);
+    return `<span class="quick-chip-heading" data-quick-chip-heading role="button" tabindex="0" title="${esc(help)}"
+      aria-label="${esc(`${title} · ${help}`)}">${esc(title)}</span>`;
+  }
+
+  _bindQuickChipHold(button, categoryId = "", heading = false) {
+    if (!button || !this._quickChipEnabled() || (categoryId && !this._quickChipCategories().some(category => category.id === categoryId))) return;
+    let start, held = false;
+    const cancel = () => { clearTimeout(this._chipLongPressTimer); this._chipLongPressTimer = null; start = null; };
+    const open = () => {
+      cancel();
+      if (!button.isConnected) return;
+      held = true;
+      this._openQuickChip(categoryId);
+    };
+    this._listen(button, "pointerdown", event => {
+      if (event.button !== 0 || event.isPrimary === false || event.target.closest("button") && event.target.closest("button") !== button) return;
+      cancel();
+      held = false;
+      start = [event.clientX, event.clientY];
+      this._chipLongPressTimer = setTimeout(open, 650);
+    });
+    this._listen(button, "pointermove", event => {
+      if (start && Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 10) cancel();
+    });
+    ["pointerup", "pointercancel", "pointerleave"].forEach(type => this._listen(button, type, cancel));
+    this._listen(button, "contextmenu", event => event.preventDefault());
+    this._listen(button, "click", event => {
+      if (held) { event.stopImmediatePropagation(); event.preventDefault(); held = false; }
+    }, { capture: true });
+    this._listen(button, "keydown", event => {
+      if ((heading && ["Enter", " "].includes(event.key)) || event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        event.stopPropagation();
+        open();
+      }
+    });
+  }
+
   _renderChipDialog() {
     if (!this._chipDialog) return "";
     const chips = this._displayChips();
@@ -3345,7 +3537,9 @@ class HaListManagerShoppingCard extends HTMLElement {
     const content = this._categoryChipsEnabled()
       ? this._renderChipCategoryGroups(chips, true, dishes)
       : `${chips.length ? `<section class="dialog-chip-section">${heading(haListManagerShoppingCardText("ui.chips", {}, this._hass), chips.length)}<div class="dialog-chip-grid">${chips.map((chip) => this._renderChipButton(chip, true)).join("")}</div></section>` : ""}${dishes.length ? `<section class="dialog-dishes dialog-chip-section">${heading(haListManagerShoppingCardText("recipes.dishes", {}, this._hass), dishes.length)}<div class="dialog-chip-grid">${dishes.map((dish) => this._renderDishButton(dish, true)).join("")}</div></section>` : ""}`;
-    return `<div class="backdrop chip-dialog-backdrop" data-close-chip-dialog><section class="dialog chip-dialog" role="dialog" aria-modal="true" aria-label="${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)}" data-dialog><header><div><h2>${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)}</h2></div>${this._config.show_label_filter_button !== false ? `<button type="button" class="filter-header-button" data-open-label-filter><ha-icon icon="mdi:filter-variant"></ha-icon><span>${esc(this._filterText("open_button"))}</span></button>` : ""}<button class="icon-button" data-close-chip-dialog title="${haListManagerShoppingCardText("ui.close", {}, this._hass)}"><ha-icon icon="mdi:close"></ha-icon></button></header>${this._renderLabelFilterControls()}${content}</section></div>`;
+    const addLabel = esc(haListManagerShoppingCardText("chips.quick_chip_add", {}, this._hass));
+    const add = this._quickChipEnabled() ? `<button type="button" class="icon-button" data-open-quick-chip aria-label="${addLabel}" title="${addLabel}"><ha-icon icon="mdi:plus"></ha-icon></button>` : "";
+    return `<div class="backdrop chip-dialog-backdrop" data-close-chip-dialog><section class="dialog chip-dialog" role="dialog" aria-modal="true" aria-label="${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)}" data-dialog><header><div class="chip-dialog-title"><h2>${this._quickChipHeading()}</h2>${add}</div>${this._config.show_label_filter_button !== false ? `<button type="button" class="filter-header-button" data-open-label-filter><ha-icon icon="mdi:filter-variant"></ha-icon><span>${esc(this._filterText("open_button"))}</span></button>` : ""}<button class="icon-button" data-close-chip-dialog title="${haListManagerShoppingCardText("ui.close", {}, this._hass)}"><ha-icon icon="mdi:close"></ha-icon></button></header>${this._renderLabelFilterControls()}${content}</section></div>`;
   }
 
   _renderDishDialog() {
@@ -4102,7 +4296,7 @@ class HaListManagerShoppingCard extends HTMLElement {
 
   _renderInputRow() {
     const suggestions = this._suggestionsHtml();
-    const showChipButton = this._config.show_chip_popup_button !== false && (this._config.show_label_filter_button !== false || this._displayChips().length || this._dishes.length);
+    const showChipButton = this._config.show_chip_popup_button !== false && (this._quickChipEnabled() || this._config.show_label_filter_button !== false || this._displayChips().length || this._dishes.length);
     const showCamera = this._config.show_camera_scan_button !== false && this._list?.provider === "local" && this._list?.list_type === "shopping";
     const cameraButton = showCamera ? `<button type="button" class="camera-scan-trigger" data-shopping-camera aria-label="${haListManagerShoppingCardText("scan.camera", {}, this._hass)}" title="${haListManagerShoppingCardText("scan.camera", {}, this._hass)}"><ha-icon icon="mdi:camera"></ha-icon></button>` : "";
     const inputActions = `<button type="button" class="clear-input ${showChipButton ? "with-chip-trigger" : ""}" data-clear-input aria-label="${haListManagerShoppingCardText("ui.clear_input", {}, this._hass)}" title="${haListManagerShoppingCardText("ui.clear_input", {}, this._hass)}" ${this._inputValue ? "" : "hidden"}><ha-icon icon="mdi:close-circle"></ha-icon></button>${showChipButton ? `<button type="button" class="chip-popup-trigger" data-open-chip-dialog aria-label="${haListManagerShoppingCardText("chips.open", {}, this._hass)}" title="${haListManagerShoppingCardText("chips.open", {}, this._hass)}"><ha-icon icon="mdi:gesture-tap-button"></ha-icon></button>` : ""}`;
@@ -4113,7 +4307,7 @@ class HaListManagerShoppingCard extends HTMLElement {
   _renderChips() {
     const filters = this._renderLabelFilterControls();
     const dishes = this._filteredDishes();
-    const showNormalChips = !(this._config.show_chips === false) && this._displayChips().length;
+    const showNormalChips = this._config.show_chips !== false && (this._displayChips().length || this._quickChipEnabled());
     if (!dishes.length && !showNormalChips) return filters ? `<aside class="quick-chips label-filter-only" aria-label="${esc(this._filterText("title"))}">${filters}</aside>` : "";
     const dishSection = dishes.length ? `<section class="dish-chips"><h3>${haListManagerShoppingCardText("recipes.dishes", {}, this._hass)} <span>${dishes.length}</span></h3><div>${dishes.map((dish) => this._renderDishButton(dish)).join("")}</div></section>` : "";
     if (!showNormalChips) {
@@ -4124,7 +4318,7 @@ class HaListManagerShoppingCard extends HTMLElement {
     if (this._categoryChipsEnabled()) {
       const content = filtered.length || dishes.length ? this._renderChipCategoryGroups(filtered, false, dishes) : `<span class="chips-empty">${haListManagerShoppingCardText("ui.no_quick_entry_matches", {}, this._hass)}</span>`;
       const allExpanded = this._allChipCategoriesExpanded(filtered, dishes);
-      return `<aside class="quick-chips category-chip-view" aria-label="${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)}">${filters}<section class="normal-chips"><h3>${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)} <button type="button" class="chip-category-toggle-all" data-toggle-chip-categories aria-expanded="${allExpanded}" aria-label="${haListManagerShoppingCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerShoppingCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerShoppingCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}" title="${haListManagerShoppingCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerShoppingCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerShoppingCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}">${filtered.length + dishes.length}</button></h3>${content}</section></aside>`;
+      return `<aside class="quick-chips category-chip-view" aria-label="${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)}">${filters}<section class="normal-chips"><h3>${this._quickChipHeading()} <button type="button" class="chip-category-toggle-all" data-toggle-chip-categories aria-expanded="${allExpanded}" aria-label="${haListManagerShoppingCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerShoppingCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerShoppingCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}" title="${haListManagerShoppingCardText("ui.all_categories_count", {p0:(allExpanded ? haListManagerShoppingCardText("ui.collapse_lowercase", {}, this._hass) : haListManagerShoppingCardText("ui.expand_lowercase", {}, this._hass))}, this._hass)}">${filtered.length + dishes.length}</button></h3>${content}</section></aside>`;
     }
     const limit = this._config.chips_limit;
     const visible = this._chipsExpanded ? filtered : filtered.slice(0, limit);
@@ -4134,7 +4328,7 @@ class HaListManagerShoppingCard extends HTMLElement {
       ? `<button type="button" class="chips-toggle" data-toggle-chips aria-expanded="${this._chipsExpanded}"><ha-icon icon="mdi:chevron-${this._chipsExpanded ? "up" : "down"}"></ha-icon>${this._chipsExpanded ? haListManagerShoppingCardText("ui.show_less", {}, this._hass) : limit === 0 ? haListManagerShoppingCardText("ui.show_chip_count", {p0:(remaining)}, this._hass) : haListManagerShoppingCardText("ui.show_more_count", {p0:(remaining)}, this._hass)}</button>`
       : "";
     const content = filtered.length ? buttons : `<span class="chips-empty">${haListManagerShoppingCardText("ui.no_quick_entry_matches", {}, this._hass)}</span>`;
-    return `<aside class="quick-chips" aria-label="${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)}">${filters}<section class="normal-chips"><h3>${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)} <span>${filtered.length}</span></h3><div>${content}</div>${toggle}</section>${dishSection}</aside>`;
+    return `<aside class="quick-chips" aria-label="${haListManagerShoppingCardText("ui.quick_entries", {}, this._hass)}">${filters}<section class="normal-chips"><h3>${this._quickChipHeading()} <span>${filtered.length}</span></h3><div>${content}</div>${toggle}</section>${dishSection}</aside>`;
   }
 
   _filteredDishes() {
@@ -4385,6 +4579,8 @@ class HaListManagerShoppingCard extends HTMLElement {
       .backdrop.selection-backdrop[data-chip-product-selection]{z-index:1250}
       .chip-product-name,.chip-product-meta{display:block;overflow-wrap:anywhere}.chip-product-meta{margin-top:2px;color:var(--secondary-text-color);font-size:.82em;font-weight:400;line-height:1.35}
       .chip-default-preview:empty{margin:0}
+      .quick-chips h3 .quick-chip-heading,.quick-chip-heading{display:inline;padding:0;min-height:0;border:0;border-radius:0;background:none;color:inherit;font:inherit;cursor:pointer;touch-action:manipulation}.chip-dialog header>.chip-dialog-title{display:flex;align-items:center;gap:8px}.chip-dialog .chip-dialog-title>h2{flex:0 1 auto;min-width:0}.chip-dialog-title>[data-open-quick-chip]{flex:none}
+      .dialog .quick-chip-category-field{margin-block-start:22px}.quick-chip-category-field .selection-field-heading{min-height:0;color:var(--primary-text-color);font-weight:600}.quick-chip-category-field #quick-chip-category-example{margin:6px 0 12px}
       .chip-product-scope{display:grid;gap:4px;margin-top:16px;padding:12px 14px;border:1px solid var(--divider-color);border-inline-start:3px solid var(--primary-color);border-radius:8px;background:var(--secondary-background-color);overflow-wrap:anywhere}.chip-product-scope>strong{color:var(--primary-color);font-size:13px}.chip-product-scope>span{font-weight:600}.chip-product-scope>p{margin:2px 0 0;color:var(--secondary-text-color);font-size:13px;line-height:1.45}
       .chip-product-details{display:grid;gap:12px;margin:16px 0}.chip-product-details dt{color:var(--secondary-text-color);font-size:13px}.chip-product-details dd{margin:2px 0 0;font-weight:600;overflow-wrap:anywhere}.dialog .chip-product-category{padding-right:44px!important;cursor:pointer}
       .quick-chips{margin:14px 0 0;padding-top:12px;border-top:1px solid var(--divider-color)}.quick-chips h3{display:flex;align-items:center;gap:6px;margin:0 0 8px;color:var(--secondary-text-color);font-size:13px;font-weight:500}.quick-chips h3 span,.quick-chips h3 .chip-category-toggle-all{display:inline-grid;place-items:center;min-width:22px;height:22px;min-height:22px;padding:0 6px;border:0;border-radius:11px;color:inherit;background:var(--secondary-background-color);font-size:12px}.quick-chips h3 .chip-category-toggle-all:hover,.quick-chips h3 .chip-category-toggle-all:focus-visible{color:var(--primary-color);outline:1px solid var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--secondary-background-color))}.quick-chips>div{display:flex;flex-wrap:wrap;gap:7px}.quick-chips button{min-height:32px;padding:4px 11px;border:1px solid var(--divider-color);border-radius:17px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.quick-chips button.colored{border-color:color-mix(in srgb,var(--chip-border-color,var(--chip-color)) 70%,var(--divider-color));background:color-mix(in srgb,var(--chip-color) 20%,var(--card-background-color))}.quick-chips button:hover{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))}.quick-chips button.colored:hover{border-color:var(--chip-border-color,var(--chip-color));background:color-mix(in srgb,var(--chip-color) 30%,var(--card-background-color))}.quick-chips .chips-toggle{display:inline-flex;align-items:center;gap:4px;margin-top:9px;padding:3px 9px;color:var(--primary-color);background:transparent}.chips-toggle ha-icon{--mdc-icon-size:18px}.chips-empty{color:var(--secondary-text-color);font-size:13px}.chip-category-groups,.quick-chips>.chip-category-groups{display:grid;gap:7px;width:100%}.chip-category-group,.chip-category-expanded{min-width:0;overflow:hidden;border:1px solid var(--divider-color);border-radius:9px}.quick-chips .chip-category-header,.chip-category-header{display:grid;grid-template-columns:24px minmax(0,1fr) auto 22px;align-items:center;gap:7px;width:100%;min-height:40px;padding:6px 8px;border:0;border-radius:0;color:var(--primary-text-color);background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 15%,var(--card-background-color));text-align:left;cursor:pointer}.quick-chips .chip-category-header:hover,.chip-category-header:hover{border:0;background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 23%,var(--card-background-color))}.chip-category-header>ha-icon:first-child{--mdc-icon-size:20px;color:var(--category-chip-color,var(--primary-color))}.chip-category-header strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.chip-category-header>span{display:grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border-radius:11px;color:var(--secondary-text-color);background:color-mix(in srgb,var(--primary-text-color) 8%,transparent);font-size:12px}.chip-category-chevron{--mdc-icon-size:19px;color:var(--secondary-text-color)}.chip-category-items{display:flex;flex-wrap:wrap;gap:7px;padding:8px;border-top:1px solid var(--divider-color);background:color-mix(in srgb,var(--secondary-background-color) 40%,transparent)}.chip-category-expanded .chip-category-items{border-top:0}.chip-category-flow{display:flex;flex-wrap:wrap;gap:7px;width:100%}.chip-category-flow>.chip-category-expanded{flex:0 0 100%;width:100%}.quick-chips .chip-category-selector,.chip-category-selector{display:grid;grid-template-columns:22px minmax(0,auto) auto 19px;align-items:center;gap:6px;max-width:100%;min-height:40px;padding:6px 9px;border:1px solid color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 52%,var(--divider-color));border-radius:9px;color:var(--primary-text-color);background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 15%,var(--card-background-color));text-align:left}.quick-chips .chip-category-selector:hover,.chip-category-selector:hover,.quick-chips .chip-category-selector.active,.chip-category-selector.active{border-color:var(--category-chip-color,var(--primary-color));background:color-mix(in srgb,var(--category-chip-color,var(--primary-color)) 27%,var(--card-background-color))}.chip-category-selector>ha-icon:first-child{--mdc-icon-size:19px;color:var(--category-chip-color,var(--primary-color))}.chip-category-selector strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.chip-category-selector>span{display:grid;place-items:center;min-width:21px;height:21px;padding:0 6px;border-radius:11px;color:var(--secondary-text-color);background:color-mix(in srgb,var(--primary-text-color) 8%,transparent);font-size:12px}.layout-compact .chip-category-selector{grid-template-columns:20px minmax(0,auto);min-height:34px;padding:4px 9px;border-radius:18px}.dialog-chip-categories{display:grid;gap:9px;margin-top:18px}.dialog-chip-categories .chip-category-header{min-height:46px;padding:7px 11px}.dialog-chip-categories .chip-category-items{padding:10px}.view-panel.chips-position-auto .card-layout,.chips-position-right .card-layout,:host([data-expanded-view]) .chips-position-auto .card-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,300px);align-items:start;gap:16px}.view-panel.chips-position-auto .card-layout>.quick-chips,.chips-position-right .card-layout>.quick-chips,:host([data-expanded-view]) .chips-position-auto .card-layout>.quick-chips{grid-column:2;grid-row:1;margin:0;padding:0 0 0 16px;border-top:0;border-left:1px solid var(--divider-color)}.view-panel.chips-position-auto .card-layout>.list-column,.chips-position-right .card-layout>.list-column,:host([data-expanded-view]) .chips-position-auto .card-layout>.list-column{grid-column:1;grid-row:1;min-width:0}
@@ -4399,6 +4595,31 @@ class HaListManagerShoppingCard extends HTMLElement {
       .product-category-move label{display:flex;flex-direction:row;align-items:flex-start;gap:9px;margin:0;color:var(--primary-text-color);cursor:pointer}
       .product-category-move input{flex:0 0 auto;width:19px;height:19px;min-height:0;margin:1px 0 0;accent-color:var(--primary-color)}.dialog-status{display:flex;align-items:center;gap:7px;margin-top:12px;font-size:14px}.dialog-status.success{color:var(--success-color,#43a047)}.dialog-status.warning{color:var(--warning-color,#f0a000)}.dialog-status.error{color:var(--error-color)}.dialog footer{display:flex;flex-wrap:wrap;gap:9px;margin-top:20px}.dialog footer button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:42px;padding:0 16px;border:1px solid var(--divider-color);border-radius:21px;color:var(--primary-text-color);background:var(--card-background-color);cursor:pointer}.dialog footer .primary{color:#fff;border-color:var(--primary-color);background:var(--primary-color)}.dialog footer .danger{color:var(--error-color);border-color:var(--error-color)}.dialog footer .danger.filled{color:#fff;background:var(--error-color)}.confirmation-backdrop{z-index:1200}.confirmation-dialog{width:min(460px,100%);text-align:center}.confirmation-dialog h2{display:block}.confirmation-dialog p{color:var(--secondary-text-color);line-height:1.5}.confirmation-dialog footer{justify-content:center}.share-confirmation .confirmation-icon{color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,transparent)}.share-targets{display:flex;flex-direction:column;gap:7px;margin:10px 0}.share-targets label{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:10px;margin:0;padding:9px 12px;border-radius:8px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.share-targets input{width:20px;height:20px;accent-color:var(--primary-color)}.chip-dialog-backdrop{z-index:1150}.chip-dialog{width:min(620px,100%)}.chip-dialog header{align-items:flex-start}.chip-dialog header>div{flex:1;min-width:0}.chip-dialog header p{margin:4px 0 0;color:var(--secondary-text-color)}.dialog-chip-grid{display:flex;flex-wrap:wrap;gap:9px;margin-top:18px}.dialog-chip{min-height:38px;padding:6px 13px;border:1px solid var(--divider-color);border-radius:20px;color:var(--primary-text-color);background:var(--secondary-background-color);cursor:pointer}.dialog-chip.colored{border-color:color-mix(in srgb,var(--chip-border-color,var(--chip-color)) 70%,var(--divider-color));background:color-mix(in srgb,var(--chip-color) 20%,var(--card-background-color))}.dialog-chip:hover{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,var(--card-background-color))}.dialog-chip.colored:hover{border-color:var(--chip-border-color,var(--chip-color));background:color-mix(in srgb,var(--chip-color) 30%,var(--card-background-color))}.browser-chip{touch-action:manipulation}.browser-chip-backdrop{z-index:1175}.browser-chip-menu{width:min(560px,100%)}.browser-chip-menu header{align-items:flex-start}.browser-chip-menu header>div{flex:1;min-width:0}.browser-chip-menu header p{margin:4px 0 0;color:var(--secondary-text-color)}${globalThis.HaListManagerDialogSections.menuActionStyles(".browser-chip-actions")}.image-backdrop{z-index:1300}.image-dialog{width:min(900px,100%)}.image-dialog>img{display:block;width:100%;height:auto;max-height:calc(100vh - 130px);margin:14px auto 0;object-fit:contain}
       .title-actions-wide{display:flex;gap:6px}.compact-header-actions{display:none;position:relative}.compact-actions-menu{position:absolute;z-index:30;top:calc(100% + 6px);right:0;display:grid;width:max-content;min-width:190px;overflow:hidden;border:1px solid var(--divider-color);border-radius:10px;background:var(--card-background-color);box-shadow:0 8px 26px rgba(0,0,0,.38)}.compact-actions-menu button{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 14px;border:0;border-bottom:1px solid var(--divider-color);color:var(--primary-text-color);background:transparent;text-align:left;cursor:pointer}.compact-actions-menu button:last-child{border-bottom:0}.compact-actions-menu button:hover{background:var(--secondary-background-color)}.compact-actions-menu ha-icon{--mdc-icon-size:20px;color:var(--primary-color)}
+      .compact-header-actions.debug-header-actions{display:block}
+      [data-shopping-debug-indicator]{color:var(--secondary-text-color);white-space:nowrap}
+      .shopping-debug-dialog{width:min(920px,100%)}
+      .shopping-debug-dialog h3{margin:18px 0 8px;font-size:16px}
+      .shopping-debug-table{overflow:auto;border:1px solid var(--divider-color);border-radius:8px}
+      .shopping-debug-table table{width:100%;border-collapse:collapse;font-size:13px;text-align:left}
+      .shopping-debug-table th,.shopping-debug-table td{padding:9px 10px;border-bottom:1px solid var(--divider-color);vertical-align:middle}
+      .shopping-debug-table th{color:var(--secondary-text-color);white-space:nowrap}
+      .shopping-debug-table tr:last-child td{border-bottom:0}
+      .shopping-debug-table td:first-child{text-align:center}
+      .shopping-debug-table td:nth-child(2),.shopping-debug-table td:nth-child(3){white-space:nowrap}
+      .shopping-debug-table td small{display:block;color:var(--secondary-text-color)}
+      .shopping-debug-table tr[data-shopping-debug-row]{cursor:pointer}
+      .shopping-debug-table tr[data-shopping-debug-row]:hover{background:var(--secondary-background-color)}
+      .shopping-debug-table input[type=checkbox],.shopping-debug-option input[type=checkbox]{width:18px;height:18px;min-height:0;margin:0;padding:0;accent-color:var(--primary-color)}
+      .shopping-debug-details{display:inline-flex;align-items:center;gap:4px;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
+      .shopping-debug-details ha-icon{--mdc-icon-size:16px}
+      .shopping-debug-detail-text{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;text-align:left;color:var(--secondary-text-color)}
+      .shopping-debug-actions span{align-self:center;color:var(--secondary-text-color)}
+      .shopping-debug-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+      .shopping-debug-actions button{min-height:40px;padding:0 12px;border:1px solid var(--divider-color);border-radius:8px;color:var(--primary-text-color);background:var(--secondary-background-color);font:inherit;cursor:pointer}
+      .shopping-debug-actions button:disabled{opacity:.55;cursor:default}
+      .shopping-debug-dialog select,.shopping-debug-dialog textarea{width:100%;min-height:42px;padding:8px;border:1px solid var(--divider-color);border-radius:8px;color:var(--primary-text-color);background:var(--secondary-background-color);font:inherit}
+      .dialog .shopping-debug-option{flex-direction:row;align-items:center;gap:8px}
+      @container(min-width:601px){.debug-header-actions .compact-actions-menu button:not([data-shopping-debug-open]){display:none}}
       @container(max-width:600px){ha-card,.list-collapsed{padding:10px}.card-title{height:54px;min-height:54px;margin:0 0 4px}.list-collapsed .card-title{margin:0}.option-row button{display:grid;place-items:center;flex:0 0 38px;width:38px;height:38px;min-height:38px;padding:0;gap:0;border-radius:9px}.option-row button>span{display:none}.option-row [data-shopping-scan-queue]{position:relative}.option-row .scan-queue-count{display:block;position:absolute;top:0;right:1px;font-size:10px;line-height:12px;color:var(--primary-color)}.card-title-copy>span{font-size:21px}.title-actions-wide{display:none}.compact-header-actions{display:block}.compact-actions-toggle{width:38px;padding:0}.input-row{grid-template-columns:76px minmax(0,1fr)}.input-row .submit-button{grid-column:1/-1;min-height:42px}.input-row:not(:has(.quantity-input)){grid-template-columns:1fr}.item.with-image{grid-template-columns:34px 42px minmax(0,1fr) auto}.item.without-image{grid-template-columns:34px minmax(0,1fr) auto}.quantity-actions button{width:32px}.view-panel.chips-position-auto .card-layout,.chips-position-right .card-layout,:host([data-expanded-view]) .chips-position-auto .card-layout{display:block}.view-panel.chips-position-auto .card-layout>.quick-chips,.chips-position-right .card-layout>.quick-chips,:host([data-expanded-view]) .chips-position-auto .card-layout>.quick-chips{margin:14px 0 0;padding:12px 0 0;border-top:1px solid var(--divider-color);border-left:0}}
       @media(max-width:600px){.product-dialog .name-field,.increment-product{padding-right:0}.increment-summary{grid-template-columns:1fr 48px minmax(90px,1fr)}.increment-equals,.increment-new{display:none!important}.dialog-image-button{position:static;float:right;margin:12px 0 8px 12px}.dialog{padding:18px}.chip-dialog-backdrop{place-items:end center;padding:0}.chip-dialog{width:100%;max-height:75vh;border-radius:18px 18px 0 0}}
       .fixed-product-amount{align-self:start;display:grid;gap:6px;margin-top:14px}.fixed-product-amount>span,.fixed-product-amount>small{color:var(--secondary-text-color);font-size:13px}.fixed-product-amount>strong{display:flex;align-items:center;min-height:45px;padding:9px 11px;border-left:3px solid var(--primary-color);border-radius:7px;color:var(--primary-text-color);background:color-mix(in srgb,var(--primary-color) 9%,var(--secondary-background-color));font-size:16px;font-weight:500}.view-mobile .input-row{grid-template-columns:76px minmax(0,1fr)}.view-mobile .input-row .submit-button{grid-column:1/-1;min-height:42px}
@@ -4413,6 +4634,7 @@ class HaListManagerShoppingCard extends HTMLElement {
     globalThis.HaListManagerItemSort.cancel(this);
     if (!this._hass || this._nativeTranslationState?.ready === false) return;
     if (!this.shadowRoot) return;
+    const debug = this._config.allow_debugging === true ? globalThis.HaListManagerShoppingDebug : null;
     const pageAnchor = this._capturePageScrollAnchor();
     const previousCard = this.shadowRoot.querySelector("ha-card");
     if (this._expandedView && previousCard?.scrollTop > 0) this._expandedScrollTop = previousCard.scrollTop;
@@ -4435,7 +4657,8 @@ class HaListManagerShoppingCard extends HTMLElement {
     const pdfButton = this._config.show_pdf_export_button === true ? `<button class="title-action" type="button" data-export-pdf title="${haListManagerShoppingCardText("ui.export_list_pdf", {}, this._hass)}" ${this._pdfExporting ? "disabled" : ""}><ha-icon icon="mdi:file-pdf-box"></ha-icon><span>${this._pdfExporting ? "PDF …" : "PDF"}</span></button>` : "";
     const tandoorButton = this._list?.use_tandoor ? `<button class="title-action" type="button" data-open-tandoor title="${haListManagerShoppingCardText("recipes.search_tandoor", {}, this._hass)}" ${this._busy ? "disabled" : ""}><ha-icon icon="mdi:chef-hat"></ha-icon><span>${haListManagerShoppingCardText("recipes.recipes", {}, this._hass)}</span></button>` : "";
     const compactMenuItems = `${tandoorButton ? `<button type="button" data-open-tandoor><ha-icon icon="mdi:chef-hat"></ha-icon><span>${haListManagerShoppingCardText("recipes.search_tandoor", {}, this._hass)}</span></button>` : ""}${notifyButton ? `<button type="button" data-send-list><ha-icon icon="mdi:share-variant-outline"></ha-icon><span>${haListManagerShoppingCardText("ui.share_list", {}, this._hass)}</span></button>` : ""}${pdfButton ? `<button type="button" data-export-pdf ${this._pdfExporting ? "disabled" : ""}><ha-icon icon="mdi:file-pdf-box"></ha-icon><span>${this._pdfExporting ? haListManagerShoppingCardText("ui.pdf_creating", {}, this._hass) : haListManagerShoppingCardText("ui.export_pdf", {}, this._hass)}</span></button>` : ""}`;
-    const titleActions = notifyButton || pdfButton || tandoorButton ? `<div class="title-actions"><div class="title-actions-wide">${tandoorButton}${notifyButton}${pdfButton}</div><div class="compact-header-actions"><button type="button" class="title-action compact-actions-toggle" data-toggle-header-menu aria-expanded="${this._headerMenuOpen}" title="${haListManagerShoppingCardText("ui.actions", {}, this._hass)}"><ha-icon icon="mdi:dots-horizontal"></ha-icon></button>${this._headerMenuOpen ? `<div class="compact-actions-menu">${compactMenuItems}</div>` : ""}</div></div>` : "";
+    const debugButton = debug && this._hass.user?.is_admin ? `<button type="button" data-shopping-debug-open><ha-icon icon="mdi:bug-outline"></ha-icon><span>${haListManagerShoppingCardText("shopping_debug.title", {}, this._hass)}</span></button>` : "";
+    const titleActions = notifyButton || pdfButton || tandoorButton || debugButton ? `<div class="title-actions"><div class="title-actions-wide">${tandoorButton}${notifyButton}${pdfButton}</div><div class="compact-header-actions${debugButton ? " debug-header-actions" : ""}"><button type="button" class="title-action compact-actions-toggle" data-toggle-header-menu aria-expanded="${this._headerMenuOpen}" title="${haListManagerShoppingCardText("ui.actions", {}, this._hass)}"><ha-icon icon="mdi:dots-horizontal"></ha-icon></button>${this._headerMenuOpen ? `<div class="compact-actions-menu">${compactMenuItems}${debugButton}</div>` : ""}</div></div>` : "";
     const contentDisplay = this._config.content_display || "card_and_large";
     const largeViewEnabled = contentDisplay !== "card_only";
     const largeOnly = contentDisplay === "large_only";
@@ -4456,7 +4679,7 @@ class HaListManagerShoppingCard extends HTMLElement {
     const expandedToggle = largeViewEnabled
       ? `<button type="button" class="title-icon title-expand-toggle" style="${titleIconStyle}" data-toggle-expanded-view aria-pressed="${this._expandedView}" aria-label="${expandedLabel}" title="${expandedLabel}"><ha-icon icon="${titleIcon}"></ha-icon></button>`
       : `<span class="title-icon title-static-icon" style="${titleIconStyle}" aria-hidden="true"><ha-icon icon="${titleIcon}"></ha-icon></span>`;
-    const titleContent = `<span>${esc(title)}</span><small>${haListManagerShoppingCardText("ui.open_total_items", {p0:(openItems), p1:(this._items.length)}, this._hass)}</small>`;
+    const titleContent = `<span>${esc(title)}</span><small>${haListManagerShoppingCardText("ui.open_total_items", {p0:(openItems), p1:(this._items.length)}, this._hass)}</small>${debug?.indicator(this) || ""}`;
     const titleCopy = largeOnly
       ? `<button type="button" class="card-title-copy" data-toggle-expanded-view aria-expanded="${this._expandedView}">${titleContent}</button>`
       : collapsible ? `<button type="button" class="card-title-copy" data-toggle-list aria-expanded="${collapsed ? "false" : "true"}">${titleContent}</button>` : `<div class="card-title-copy">${titleContent}</div>`;
@@ -4464,7 +4687,7 @@ class HaListManagerShoppingCard extends HTMLElement {
     const options = this._optionRowHtml();
     const listBody = `${this._config.input_row_position === "top" ? input : ""}${this._config.option_row_position === "top" ? options : ""}<div class="status-region" data-status-region>${this._notice(this._notificationStatus, "notification", "send-status", "check-circle-outline")}</div>${this._notice(this._error, "error", "error")}<main>${content}</main>${this._config.option_row_position === "bottom" ? options : ""}${this._config.input_row_position === "bottom" ? input : ""}`;
     const cardBody = collapsed ? "" : `<div class="card-layout"><div class="list-column">${listBody}</div>${this._renderChips()}</div>`;
-    const markup = `<style>${this._styles()}</style><ha-card class="view-${view} chips-position-${esc(this._config.chips_position)} ${dividerClass} ${collapsed ? "list-collapsed" : ""}" style="${appearanceStyle}"><div class="card-title">${titleToggle}${titleActions}</div>${cardBody}${this._renderDialog()}${this._renderProductPicker()}${this._renderConfirmation()}${this._renderChipDialog()}${this._renderDishDialog()}${this._renderTandoorDialog()}${this._renderBrowserChipMenu()}${this._renderImageDialog()}${this._renderSelectionPopup()}${this._renderLabelFilterDialog()}</ha-card>`;
+    const markup = `<style>${this._styles()}</style><ha-card class="view-${view} chips-position-${esc(this._config.chips_position)} ${dividerClass} ${collapsed ? "list-collapsed" : ""}" style="${appearanceStyle}"><div class="card-title">${titleToggle}${titleActions}</div>${cardBody}${this._renderDialog()}${this._renderProductPicker()}${this._renderConfirmation()}${this._renderChipDialog()}${this._renderDishDialog()}${this._renderTandoorDialog()}${this._renderBrowserChipMenu()}${this._renderImageDialog()}${this._renderSelectionPopup()}${this._renderLabelFilterDialog()}${debug?.dialog(this) || ""}</ha-card>`;
     this._clearRenderListeners();
     const template = document.createElement("template");
     template.innerHTML = markup;
@@ -4481,6 +4704,7 @@ class HaListManagerShoppingCard extends HTMLElement {
     this._restoreExpandedScroll();
     this._restorePageScrollAnchor(pageAnchor);
     if (!this._pageActionAnchor?.isConnected) this._pageActionAnchor = null;
+    debug?.rendered(this);
   }
 
   // Keep the live card, rows and chip controls mounted so HA and the browser
@@ -4659,7 +4883,9 @@ class HaListManagerShoppingCard extends HTMLElement {
     const draft = this._dialog;
     if (!input || !menu || !draft) return;
     const productMode = input.dataset.productCategory === "1";
-    const categories = this._availableCategories().filter((category) => !productMode || !category.dynamic);
+    const savedOnly = input.getAttribute("data-saved-categories-only") !== null;
+    const categories = savedOnly ? this._quickChipCategories()
+      : this._availableCategories().filter((category) => !productMode || !category.dynamic);
     const updateProductStatus = () => {
       if (!productMode) return;
       const status = this.shadowRoot.querySelector("[data-product-category-input-status]");
@@ -4678,10 +4904,10 @@ class HaListManagerShoppingCard extends HTMLElement {
       const available = matches();
       this._clearRenderListeners(menu);
       const general = {id: "", name: haListManagerShoppingCardText("ui.general", {}, this._hass), icon: "mdi:shape-outline"};
-      menu.innerHTML = [general, ...available].map((category) => globalThis.HaListManagerDialogSections.pickerOption(category, {
+      menu.innerHTML = (savedOnly ? available : [general, ...available]).map((category) => globalThis.HaListManagerDialogSections.pickerOption(category, {
         kind: "category", attributes: `data-category-option="${esc(category.id)}"`,
         scope: category.id ? this._categoryScope(category) : haListManagerShoppingCardText("ui.no_category", {}, this._hass),
-      })).join("");
+      })).join("") || `<p class="picker-empty">${haListManagerShoppingCardText("ui.no_category_match", {}, this._hass)}</p>`;
       menu.hidden = false;
       menu.querySelectorAll("[data-category-option]").forEach((button) => this._listen(button, "mousedown", (event) => {
         event.preventDefault();
@@ -4692,11 +4918,26 @@ class HaListManagerShoppingCard extends HTMLElement {
       }));
     };
     this._listen(input, "focus", () => { renderOptions(); updateProductStatus(); });
-    this._listen(input, "input", (event) => { draft.category_id = null; draft.category_name = event.target.value; renderOptions(); updateProductStatus(); this._updateCategoryPreference(); this._updateDialogDirtyState(); });
+    this._listen(input, "input", (event) => {
+      draft.category_id = null;
+      draft.category_name = event.target.value;
+      renderOptions();
+      if (savedOnly) {
+        const categoryUnselected = Boolean(draft.category_name.trim());
+        this.shadowRoot.querySelector("[data-save-quick-chip]").disabled = !draft.name.trim() || categoryUnselected;
+        input.setAttribute("aria-invalid", String(categoryUnselected));
+        this.shadowRoot.querySelector("[data-quick-chip-category-hint]").classList.toggle("warning", categoryUnselected);
+      } else {
+        updateProductStatus();
+        this._updateCategoryPreference();
+        this._updateDialogDirtyState();
+      }
+    });
     this._listen(input, "keydown", (event) => {
       if (event.key !== "Enter") return;
       event.preventDefault();
-      const exact = categories.find((category) => category.name.localeCompare(input.value.trim(), haListManagerShoppingCardTextLocale(this._hass), { sensitivity: "base" }) === 0);
+      const sensitivity = savedOnly ? "accent" : "base";
+      const exact = categories.find((category) => category.name.localeCompare(input.value.trim(), haListManagerShoppingCardTextLocale(this._hass), { sensitivity }) === 0);
       if (!exact) return;
       draft.category_id = exact.id;
       draft.category_name = exact.name;
@@ -4866,7 +5107,10 @@ class HaListManagerShoppingCard extends HTMLElement {
       this._useRuleEntry(entry);
     }));
     root.querySelectorAll("[data-product-choice]").forEach((button) => this._listen(button, "click", () => this._chooseProduct(button.dataset.productChoice)));
-    if (bindCategories) root.querySelectorAll("[data-category]").forEach((button) => this._listen(button, "click", () => this._toggleCategory(button.dataset.category, button)));
+    if (bindCategories) root.querySelectorAll("[data-category]").forEach((button) => {
+      this._bindQuickChipHold(button, button.dataset.category);
+      this._listen(button, "click", () => this._toggleCategory(button.dataset.category, button));
+    });
     root.querySelectorAll("[data-edit-item]").forEach((button) => this._listen(button, "click", () => { const item = this._items.find((entry) => entry.id === button.dataset.editItem); if (item) this._openDialog(item, this._products.find((product) => product.id === item.product_id)); }));
     root.querySelectorAll("[data-complete]").forEach((button) => this._listen(button, "click", () => { const row = button.closest("[data-item-id]"); const item = this._items.find((entry) => entry.id === row?.dataset.itemId); if (item) this._complete(item, !item.completed, row); }));
     root.querySelectorAll("[data-quantity-change]").forEach((button) => this._listen(button, "click", () => { const [id, delta] = button.dataset.quantityChange.split(":"); const item = this._items.find((entry) => entry.id === id); if (item) this._changeQuantity(item, Number(delta)); }));
@@ -4909,7 +5153,12 @@ class HaListManagerShoppingCard extends HTMLElement {
   _bindChipActions(root = this.shadowRoot) {
     const chips = this._displayChips();
     this._listen(root.querySelector("[data-toggle-chip-categories]"), "click", () => this._toggleAllChipCategories());
-    root.querySelectorAll("[data-chip-category]").forEach((button) => this._listen(button, "click", () => this._toggleChipCategory(button.dataset.chipCategory, button.dataset.chipCategoryDialog === "1")));
+    root.querySelectorAll("[data-quick-chip-heading]").forEach(heading => this._bindQuickChipHold(heading, "", true));
+    root.querySelectorAll("[data-chip-category]").forEach((button) => {
+      const { chipCategory, chipCategoryDialog } = button.dataset;
+      this._bindQuickChipHold(button, chipCategory === "__general__" ? "" : chipCategory);
+      this._listen(button, "click", () => this._toggleChipCategory(chipCategory, chipCategoryDialog === "1"));
+    });
     root.querySelectorAll("[data-quick-chip]").forEach((button) => {
       const chip = chips.find((entry) => entry.id === button.dataset.quickChip);
       this._bindChipButton(button, chip, () => this._useChip(chip));
@@ -5117,6 +5366,7 @@ class HaListManagerShoppingCard extends HTMLElement {
     }, 120));
     this._listen(productInput, "keydown", (event) => { globalThis.HaListManagerDialogSections.handleEnter(this, event, async () => { if (this._dialog || this._productPicker) return; await this._useInput(); }); });
     this._listen(root.querySelector("[data-clear-input]"), "click", () => this._clearInput());
+    this._bindQuickChipHold(root.querySelector("[data-open-chip-dialog]"));
     this._listen(root.querySelector("[data-open-chip-dialog]"), "click", () => {
       this._chipDialog = true;
       this._lockScroll();
@@ -5124,7 +5374,16 @@ class HaListManagerShoppingCard extends HTMLElement {
     });
     this._listen(root.querySelector("[data-add]"), "click", async () => { if (this._dialog || this._productPicker) return; await this._useInput(); });
     this._bindChipActions(root);
+    this._listen(root.querySelector("[data-quick-chip-name]"), "input", event => {
+      if (this._dialog?.mode !== "quick-chip") return;
+      this._dialog.name = event.target.value;
+      root.querySelector("[data-save-quick-chip]").disabled = !this._dialog.name.trim()
+        || Boolean(this._dialog.category_name.trim() && !this._dialog.category_id);
+    });
+    this._listen(root.querySelector("[data-save-quick-chip]"), "click", () => this._saveQuickChip());
+    this._listen(root.querySelector("[data-open-quick-chip]"), "click", () => this._openQuickChip());
     this._listen(root.querySelector("[data-toggle-header-menu]"), "click", () => { this._headerMenuOpen = !this._headerMenuOpen; this._render(); });
+    if (this._config.allow_debugging === true) globalThis.HaListManagerShoppingDebug.bind(this);
     root.querySelectorAll("[data-send-list]").forEach((button) => this._listen(button, "click", () => { this._headerMenuOpen = false; this._requestShare(); }));
     root.querySelectorAll("[data-export-pdf]").forEach((button) => this._listen(button, "click", () => { this._headerMenuOpen = false; this._exportPdf(); }));
     root.querySelectorAll("[data-open-tandoor]").forEach((button) => this._listen(button, "click", () => this._openTandoorDialog()));

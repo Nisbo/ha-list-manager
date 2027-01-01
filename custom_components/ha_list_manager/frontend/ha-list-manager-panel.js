@@ -1,3 +1,4 @@
+import "./ha-list-manager-watchlist-streaming.js";
 import "./ha-list-manager-qr-encoder.js";
 import "./ha-list-manager-link-check.js";
 import "./ha-list-manager-link-target.js";
@@ -88,7 +89,7 @@ function haListManagerPanelTextRequest(hass, message) {
   return hass.callWS(message.type?.startsWith("ha_list_manager/") ? { ...message, language: haListManagerPanelTextLanguage(hass) } : message);
 }
 
-const PANEL_VERSION = "1.2.0b3";
+const PANEL_VERSION = "1.2.0b4";
 const GROUP_PICKER_RESULT_LIMIT = 100;
 const API = "ha_list_manager";
 const ITEMS_EVENT = "ha_list_manager_items_changed";
@@ -3942,6 +3943,7 @@ class HaListManagerPanel extends HTMLElement {
     const active = this._watchlistAdminTab;
     const tabs = [
       ["settings", "mdi:cog-outline", haListManagerPanelText("ui.settings", {}, this._hass)],
+      ["providers", "mdi:television-play", haListManagerPanelText("streaming.providers", {}, this._hass)],
       ["updates", "mdi:update", t("updates_tab")],
       ["log", "mdi:clipboard-text-clock-outline", t("sync_log")],
     ];
@@ -3950,7 +3952,7 @@ class HaListManagerPanel extends HTMLElement {
         class="${active === tab ? "active" : ""}" role="tab" aria-selected="${active === tab}" aria-controls="watchlist-admin-content">
         <ha-icon icon="${glyph}"></ha-icon>${label}</button>`).join("")}</div>`;
     return `${headline}${tabBar}<section id="watchlist-admin-content" role="tabpanel" aria-labelledby="watchlist-admin-${active}">
-      ${active === "log" ? this._renderWatchlistLog() : `<form data-watchlist-management>
+      ${active === "providers" ? `<div data-stream-admin></div>` : active === "log" ? this._renderWatchlistLog() : `<form data-watchlist-management>
         ${active === "updates" ? this._renderWatchlistSchedule() : this._renderWatchlistSettings()}
         <div class="settings-actions"><button class="ha-button primary" type="submit" ${this._busy ? "disabled" : ""}>
           ${haListManagerPanelText("ui.save_settings", {}, this._hass)}</button></div>
@@ -4080,6 +4082,11 @@ class HaListManagerPanel extends HTMLElement {
         this.shadowRoot.querySelector(`[data-watchlist-admin-tab="${next}"]`)?.focus({ preventScroll: true });
       });
     }
+    const providers = this.shadowRoot.querySelector("[data-stream-admin]");
+    if (providers) {
+      globalThis.HaListManagerWatchlistStreaming.bindAdmin(providers, this._hass);
+      return;
+    }
     if (this._watchlistAdminTab !== "settings") {
       this._paintWatchlistStatus();
       if (!this._watchlistStatusTimer && !this._watchlistStatusRequest) {
@@ -4121,6 +4128,8 @@ class HaListManagerPanel extends HTMLElement {
       input.addEventListener("input", () => { playback[field] = input.value.split("\n"); });
     }
     this._bindWatchlistRegions(this.shadowRoot.querySelector("[data-watchlist-region]"));
+    const metadataLanguage = this.shadowRoot.querySelector("[data-stream-language]");
+    metadataLanguage?.addEventListener("input", () => { this._settings.watchlistMetadataLanguageDraft = metadataLanguage.value; });
     const shareSubscriptions = this.shadowRoot.querySelector("[data-watchlist-share-subscriptions]");
     if (shareSubscriptions) {
       shareSubscriptions.checked = Boolean(this._settings.watchlist_share_subscriptions);
@@ -4153,6 +4162,7 @@ class HaListManagerPanel extends HTMLElement {
     if (this._busy) return;
     await this._runDialogAction(async () => {
       const { settings, playback } = this._watchlistManagement;
+      const languageDraft = this._settings.watchlistMetadataLanguageDraft;
       const data = await haListManagerPanelTextRequest(this._hass, {
         type: `${API}/watchlist/manage/save`,
         settings, script: playback.script, players: playback.players.join("\n"),
@@ -4161,10 +4171,12 @@ class HaListManagerPanel extends HTMLElement {
           ...this._settings.watchlist_preferences },
         share_subscriptions: Boolean(this._settings.watchlist_share_subscriptions),
         region: this._settings.watchlist_region || null,
+        metadata_language: languageDraft?.trim() ?? this._watchlistManagement.metadata_language ?? "",
         ...(this._settings.tmdbTokenRemove ? { tmdb_token: null }
           : this._settings.tmdbTokenDraft?.trim() ? { tmdb_token: this._settings.tmdbTokenDraft.trim() } : {}),
       });
       this._watchlistManagement = data;
+      if (this._settings.watchlistMetadataLanguageDraft === languageDraft) delete this._settings.watchlistMetadataLanguageDraft;
       this._settings.tmdb_token_configured = data.configured;
       this._settings.tmdbTokenDraft = "";
       this._settings.tmdbTokenRemove = false;
@@ -4374,7 +4386,7 @@ class HaListManagerPanel extends HTMLElement {
   _renderTvTargetControls(draft, t) {
     const power = draft.power || {};
     const actions = this._tvExtraActions(draft.id) || [];
-    return `<details class="tv-guide-feed" data-tv-power-settings ${power.mode || draft.powerSettingsOpen ? "open" : ""}>
+    return `<details class="tv-guide-feed" data-tv-power-settings ${draft.powerSettingsOpen ? "open" : ""}>
       <summary>${t("power_title")}</summary>
       <p class="field-help">${t("power_help")}</p>
       <label class="field"><span>${t("power_mode")}</span><select name="power_mode">
@@ -4383,13 +4395,18 @@ class HaListManagerPanel extends HTMLElement {
       </select></label>
       <div data-tv-power-fields>${this._renderTvPowerFields(power, t)}</div>
     </details>
-    <details class="tv-guide-feed" data-tv-extra-settings ${actions.length || draft.extraSettingsOpen ? "open" : ""}>
+    <details class="tv-guide-feed" data-tv-extra-settings ${draft.extraSettingsOpen ? "open" : ""}>
       <summary>${t("extra_title")}</summary>
       <p class="field-help">${t(draft.id ? "extra_help" : "extra_save_target_first")}</p>
       <div data-tv-extra-list>${this._renderTvExtraRows(actions)}</div>
       <div class="tv-extra-actions"><button type="button" class="ha-button" data-tv-extra-add aria-haspopup="dialog" ${!draft.id || actions.length >= 12 ? "disabled" : ""}>
         <ha-icon icon="mdi:plus"></ha-icon>${t("extra_add")}
       </button></div>
+    </details>
+    <details class="tv-guide-feed" data-tv-app-settings ${draft.appsSettingsOpen ? "open" : ""}>
+      <summary>${t("apps_title")}</summary>
+      <p class="field-help">${t("apps_help")}</p>
+      <div data-tv-app-fields aria-live="polite"></div>
     </details>`;
   }
 
@@ -4884,7 +4901,9 @@ class HaListManagerPanel extends HTMLElement {
       if (this._busy) return;
       const id = button.dataset.tvTargetOpen;
       const record = this._tvGuide.playback?.targets?.[id] || {};
-      this._setTvPlaybackDraft("targets", this._tvPlaybackEditsFor("targets").get(id) || { id, ...structuredClone(record) });
+      const draft = this._tvPlaybackEditsFor("targets").get(id) || { id, ...structuredClone(record) };
+      draft.powerSettingsOpen = draft.extraSettingsOpen = draft.appsSettingsOpen = false;
+      this._setTvPlaybackDraft("targets", draft);
       this._tvPlaybackSaved = "";
       this._render();
       const back = root.querySelector("[data-tv-target-back]");
@@ -4925,15 +4944,22 @@ class HaListManagerPanel extends HTMLElement {
       status.classList.add("success");
       status.textContent = "";
     };
+    const refreshApps = this._bindTvTargetApps(form, draft, keep);
     picker.addEventListener("value-changed", event => {
-      draft.entity = event.detail?.value || "";
+      const entity = event.detail?.value || "";
+      if (entity === draft.entity) return;
+      const saved = this._tvGuide.playback?.targets?.[draft.id];
+      draft.entity = entity;
+      draft.apps = entity === saved?.entity ? structuredClone(saved.apps || []) : [];
       keep();
+      refreshApps();
     });
     form.addEventListener("input", keep);
     mode.addEventListener("change", () => {
       keep();
       draft.mode = mode.value;
       draft.entity = "";
+      draft.apps = [];
       this._render();
       this.shadowRoot.querySelector("[data-tv-target-editor] select[name=mode]")?.focus({ preventScroll: true });
     });
@@ -4949,7 +4975,7 @@ class HaListManagerPanel extends HTMLElement {
       const power = readPower();
       if (!power) return null;
       return { name: draft.name, mode: mode.value, entity, pattern: draft.pattern || "", source: draft.source || "",
-        mapping: draft.mapping, power };
+        mapping: draft.mapping, power, apps: draft.apps || [] };
     });
   }
 
@@ -4958,6 +4984,10 @@ class HaListManagerPanel extends HTMLElement {
     const fields = form.querySelector("[data-tv-power-fields]");
     const powerDomains = ["switch", "media_player", "remote", "input_boolean"];
     const power = draft.power ??= {};
+    for (const [selector, key] of [["[data-tv-power-settings]", "powerSettingsOpen"], ["[data-tv-extra-settings]", "extraSettingsOpen"]]) {
+      const section = form.querySelector(selector);
+      section.addEventListener("toggle", () => { draft[key] = section.open; });
+    }
     const bindFields = () => {
       for (const picker of fields.querySelectorAll("[data-tv-power-entity]")) {
         const key = picker.dataset.tvPowerEntity;
@@ -5005,6 +5035,213 @@ class HaListManagerPanel extends HTMLElement {
       }
       return power;
     };
+  }
+
+  _bindTvTargetApps(form, draft, keep) {
+    const section = form.querySelector("[data-tv-app-settings]");
+    const fields = section.querySelector("[data-tv-app-fields]");
+    const t = (key, values) => this._escape(this._tvPlaybackText(key, values));
+    const value = input => this._escape(input || "");
+    let request = 0;
+    let sources = [];
+    let providers = [];
+    let logos = [];
+    let libraryReady = false;
+    let libraryBusy = false;
+    let libraryStatus = "";
+    let sourceStatus = "";
+    const normalizeName = name => String(name || "").normalize("NFKC").toLowerCase()
+      .replace(/\+/g, "plus").replace(/[^\p{L}\p{N}]+/gu, "");
+    const preview = (logo, custom) => {
+      const source = custom ? `data:image/png;base64,${custom}` :
+        /^\/[a-zA-Z0-9_.-]+$/.test(logo || "") ? `https://image.tmdb.org/t/p/w45${logo}` : "";
+      return source ? `<img src="${value(source)}" alt="" loading="lazy"
+          referrerpolicy="no-referrer"><ha-icon icon="mdi:apps" hidden aria-hidden="true"></ha-icon>`
+        : '<ha-icon icon="mdi:apps" aria-hidden="true"></ha-icon>';
+    };
+    const appPreview = app => preview(app.logo, logos.find(logo => logo.id === app.custom_logo)?.data);
+    const logoOptions = app => {
+      const selectedProvider = app.custom_logo ? "" : app.provider;
+      const customOptions = (app.custom_logo && !logos.some(logo => logo.id === app.custom_logo)
+        ? `<option value="custom:${value(app.custom_logo)}" selected>${t("app_saved_custom_logo")}</option>` : "")
+        + logos.map(logo => `<option value="custom:${value(logo.id)}"
+            ${logo.id === app.custom_logo ? "selected" : ""}>${value(logo.name)}</option>`).join("");
+      const providerOptions = (app.provider && !providers.some(provider => String(provider.id) === app.provider)
+        ? `<option value="provider:${value(app.provider)}" data-logo="${value(app.logo)}"
+            ${selectedProvider ? "selected" : ""}>${t("app_saved_logo")}</option>` : "")
+        + providers.map(provider => `<option value="provider:${value(String(provider.id))}" data-logo="${value(provider.logo)}"
+            ${String(provider.id) === selectedProvider ? "selected" : ""}>${value(provider.name)}</option>`).join("");
+      return `<option value="" ${!app.custom_logo && !app.provider ? "selected" : ""}>${t("app_no_logo")}</option>
+        ${customOptions ? `<optgroup label="${t("app_custom_logo_group")}">${customOptions}</optgroup>` : ""}
+        ${providerOptions ? `<optgroup label="${t("app_provider_logo_group")}">${providerOptions}</optgroup>` : ""}`;
+    };
+    const render = () => {
+      const apps = draft.apps || [];
+      const unselected = sources.filter(source => !apps.some(app => app.source === source));
+      const libraryOpen = fields.querySelector("[data-tv-app-library]")?.open;
+      fields.innerHTML = `${apps.length ? `<p class="field-help">${t("app_logo")}</p>` : `<p class="field-help">${t("apps_empty")}</p>`}
+        ${apps.map((app, index) => `<div class="tv-app-row" data-tv-app-row="${index}">
+          <div class="tv-app-name"><span class="tv-app-logo">${appPreview(app)}</span><strong>${value(app.source)}</strong></div>
+          <div class="field"><select data-tv-app-logo-choice aria-label="${t("app_logo_for", { name: app.source })}">
+            ${logoOptions(app)}</select></div>
+          <div class="tv-app-actions">
+            <button type="button" class="ha-button" data-tv-app-move="-1" aria-label="${t("app_move_up", { name: app.source })}" ${index ? "" : "disabled"}>
+              <ha-icon icon="mdi:arrow-up" aria-hidden="true"></ha-icon></button>
+            <button type="button" class="ha-button" data-tv-app-move="1" aria-label="${t("app_move_down", { name: app.source })}" ${index < apps.length - 1 ? "" : "disabled"}>
+              <ha-icon icon="mdi:arrow-down" aria-hidden="true"></ha-icon></button>
+            <button type="button" class="ha-button" data-tv-app-remove aria-label="${t("app_remove", { name: app.source })}">
+              <ha-icon icon="mdi:close" aria-hidden="true"></ha-icon></button>
+          </div></div>`).join("")}
+        ${apps.length < 24 && unselected.length ? `<label class="field"><span>${t("app_add")}</span><select data-tv-app-add>
+          <option value="">${t("app_choose")}</option>${unselected.map(source => `<option value="${value(source)}">${value(source)}</option>`).join("")}
+        </select></label>` : ""}
+        ${sourceStatus ? `<p class="field-help">${t(sourceStatus)}</p>` : ""}
+        ${libraryReady ? `<details class="tv-guide-feed" data-tv-app-library ${libraryOpen ? "open" : ""}>
+          <summary>${t("app_custom_logos")}</summary>
+          <p class="field-help">${t("app_custom_logos_help")}</p>
+          <label class="field"><span>${t("app_logo_upload")}</span><input type="file" accept="image/png,image/jpeg,image/webp"
+            data-tv-app-logo-file ${libraryBusy ? "disabled" : ""}></label>
+          <p class="field-help" role="status">${libraryStatus ? t(libraryStatus) : ""}</p>
+          ${logos.map(logo => {
+            const used = logo.used_by?.length || apps.some(app => app.custom_logo === logo.id);
+            return `<div class="tv-app-row"><div class="tv-app-name"><span class="tv-app-logo">${preview("", logo.data)}</span>
+              <strong>${value(logo.name)}</strong></div><small>${logo.used_by?.length ? value(logo.used_by.join(", ")) :
+                t(used ? "app_logo_draft" : "app_logo_unused")}</small>
+              <button type="button" class="ha-button" data-tv-app-logo-delete="${value(logo.id)}"
+                aria-label="${t("app_logo_delete_for", { name: logo.name })}" ${used || libraryBusy ? "disabled" : ""}>${t("app_logo_delete")}</button></div>`;
+          }).join("")}</details>` : libraryStatus ? `<p class="field-help" role="status">${t(libraryStatus)}</p>` : ""}`;
+    };
+    const load = async () => {
+      const token = ++request;
+      const entity = draft.entity;
+      if (!section.open) return;
+      if (draft.mode === "script" || !entity) {
+        fields.innerHTML = `<p class="field-help">${t("apps_apple_tv_required")}</p>`;
+        return;
+      }
+      sources = [];
+      providers = [];
+      sourceStatus = "apps_loading";
+      render();
+      try {
+        const data = await haListManagerPanelTextRequest(this._hass, { type: `${API}/tv_guide/app_sources`, entity });
+        if (token !== request || !section.isConnected || !section.open) return;
+        if (!data.supported) {
+          fields.innerHTML = `<p class="field-help">${t("apps_apple_tv_required")}</p>`;
+          return;
+        }
+        const [catalog, library] = await Promise.all([
+          haListManagerPanelTextRequest(this._hass, { type: `${API}/watchlist/streaming/catalog` }).catch(() => null),
+          haListManagerPanelTextRequest(this._hass, { type: `${API}/tv_guide/app_logos` }).catch(() => null),
+        ]);
+        if (token !== request || !section.isConnected || !section.open) return;
+        sources = data.sources || [];
+        providers = (catalog?.providers || []).filter(provider => provider.logo);
+        logos = library?.logos || [];
+        libraryReady = Boolean(library);
+        libraryStatus = libraryReady ? "" : "app_logos_failed";
+        sourceStatus = sources.length ? "" : "apps_sources_empty";
+        render();
+      } catch {
+        if (token === request && section.isConnected && section.open) {
+          sourceStatus = "apps_failed";
+          render();
+        }
+      }
+    };
+    section.addEventListener("toggle", () => {
+      draft.appsSettingsOpen = section.open;
+      void load();
+    });
+    const changeLogo = async (logo_id, file) => {
+      if (libraryBusy) return;
+      libraryBusy = true;
+      libraryStatus = "app_logo_saving";
+      render();
+      try {
+        const record = file ? await this._prepareTvAppLogo(file) : null;
+        const result = await haListManagerPanelTextRequest(this._hass, {
+          type: `${API}/tv_guide/app_logo_change`, ...(record ? { record } : { logo_id }),
+        });
+        logos = result.logos;
+        libraryStatus = record ? "app_logo_uploaded" : "app_logo_deleted";
+      } catch {
+        libraryStatus = "app_logos_failed";
+      } finally {
+        libraryBusy = false;
+        if (section.isConnected) render();
+      }
+    };
+    fields.addEventListener("change", ({ target }) => {
+      if (this._busy) return;
+      if (target.matches("[data-tv-app-logo-file]")) {
+        if (target.files[0]) void changeLogo("", target.files[0]);
+        return;
+      }
+      const apps = draft.apps ??= [];
+      if (target.matches("[data-tv-app-add]") && target.value) {
+        const source = target.value;
+        const normalizedSource = normalizeName(source);
+        const matches = providers.filter(provider => normalizedSource && normalizeName(provider.name) === normalizedSource);
+        const match = matches.length === 1 ? matches[0] : null;
+        apps.push({ source, provider: match ? String(match.id) : "", logo: match?.logo || "" });
+        render();
+        fields.querySelector("[data-tv-app-add]")?.focus();
+      } else if (target.matches("[data-tv-app-logo-choice]")) {
+        const index = Number(target.closest("[data-tv-app-row]").dataset.tvAppRow);
+        const app = apps[index];
+        const [kind, id] = target.value.split(":");
+        app.custom_logo = kind === "custom" ? id : "";
+        if (kind !== "custom") {
+          app.provider = id || "";
+          app.logo = target.selectedOptions[0]?.dataset.logo || "";
+        }
+        render();
+        fields.querySelector(`[data-tv-app-row="${index}"] [data-tv-app-logo-choice]`)?.focus();
+      } else return;
+      keep();
+    });
+    fields.addEventListener("error", ({ target }) => {
+      if (!target.matches(".tv-app-logo img")) return;
+      target.hidden = true;
+      target.nextElementSibling.hidden = false;
+    }, true);
+    fields.addEventListener("click", ({ target }) => {
+      const deleteLogo = target.closest("[data-tv-app-logo-delete]");
+      if (deleteLogo && !deleteLogo.disabled && !this._busy) {
+        void changeLogo(deleteLogo.dataset.tvAppLogoDelete);
+        return;
+      }
+      const button = target.closest("[data-tv-app-remove], [data-tv-app-move]");
+      if (!button || this._busy) return;
+      const apps = draft.apps;
+      const index = Number(button.closest("[data-tv-app-row]").dataset.tvAppRow);
+      const next = index + Number(button.dataset.tvAppMove);
+      if (button.hasAttribute("data-tv-app-remove")) apps.splice(index, 1);
+      else [apps[index], apps[next]] = [apps[next], apps[index]];
+      render();
+      keep();
+    });
+    if (section.open) void load();
+    return () => void load();
+  }
+
+  async _prepareTvAppLogo(file) {
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      throw new Error("Unsupported app logo");
+    }
+    const image = await createImageBitmap(file);
+    try {
+      const scale = Math.min(1, 128 / Math.max(image.width, image.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(image.width * scale));
+      canvas.height = Math.max(1, Math.round(image.height * scale));
+      canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+      return { name: file.name.replace(/\.[^.]+$/, "").trim().slice(0, 100) || "Logo",
+        data: canvas.toDataURL("image/png").split(",", 2)[1] };
+    } finally {
+      image.close();
+    }
   }
 
   _bindTvExtraList(form, draft, keep) {
@@ -5963,6 +6200,13 @@ class HaListManagerPanel extends HTMLElement {
         value="${this._escape(this._settings.tmdbTokenDraft || "")}" placeholder="${saved ? t("token_saved") : ""}" autocomplete="new-password"></label>
       ${this._settings.tmdb_token_configured ? `<label class="setting-row"><input type="checkbox" data-setting-tmdb-remove
         ${this._settings.tmdbTokenRemove ? "checked" : ""}> ${t("remove_token")}</label>` : ""}
+      <label class="field"><span>${haListManagerPanelText("streaming.metadata_language", {}, this._hass)}</span>
+        <input data-stream-language list="watchlist-metadata-languages" maxlength="5" autocomplete="off"
+          value="${this._escape(this._settings.watchlistMetadataLanguageDraft ?? this._watchlistManagement.metadata_language ?? "")}"
+          placeholder="${haListManagerPanelText("streaming.language_default", {}, this._hass)}">
+        <datalist id="watchlist-metadata-languages"><option value="de"><option value="en"><option value="fr">
+          <option value="es"><option value="it"><option value="ja"><option value="pt"></datalist>
+      </label>
       <label class="field"><span>${t("streaming_region")}</span><select data-watchlist-region></select>
         <small class="field-help" data-watchlist-region-status>${t(this._settings.tmdb_token_configured ? "region_help" : "region_save_token_first")}</small></label>
       <div class="setting-row"><div><strong>${t("share_subscriptions")}</strong><p class="field-help">${t("share_subscriptions_help")}</p></div>
@@ -7095,7 +7339,10 @@ class HaListManagerPanel extends HTMLElement {
       ${isLink ? globalThis.HaListManagerLinkTarget.markup(key => haListManagerPanelText(`links.${key}`, {}, this._hass),
         draft.url || "", "data-item-url") : hasDue ? `<label class="field"><span>${haListManagerPanelText("todo.url_optional", {}, this._hass)}</span><input type="url" inputmode="url" maxlength="2048" placeholder="https://" data-item-url value="${this._escape(draft.url || "")}"></label>` : ""}
       ${hasStockFields ? `${isBring ? `<div class="field-grid bring-detail-fields"><label class="field quantity-field"><span>${haListManagerPanelText("ui.count", {}, this._hass)}</span><input type="number" min="1" max="1000000" step="1" data-item-quantity value="${draft.quantity}"></label><label class="field"><span>${haListManagerPanelText("ui.quantity_description_optional", {}, this._hass)}</span><input type="text" maxlength="2000" data-item-description value="${this._escape(draft.description)}" placeholder="${haListManagerPanelText("ui.package_description_example", {}, this._hass)}"></label></div><p class="field-help bring-format-help">${haListManagerPanelText("help.bring_quantity_parsing", {}, this._hass)}</p><div class="bring-live-preview"><span>${haListManagerPanelText("bring.preview", {}, this._hass)}</span><strong data-bring-preview-name>${this._escape(draft.name.trim() || haListManagerPanelText("ui.item_name", {}, this._hass))}</strong><small data-bring-preview-value ${this._bringPreviewValue(draft.quantity, draft.description) ? "" : "hidden"}>${this._escape(this._bringPreviewValue(draft.quantity, draft.description))}</small></div>` : `<label class="field quantity-field"><span>${haListManagerPanelText("ui.count", {}, this._hass)}</span><input type="number" min="0" max="1000000" step="1" data-item-quantity value="${draft.quantity}"></label>`}` : ""}
-      ${isLink ? `<div data-link-web-check>${this._renderLinkCheckFields(list, draft)}</div><ha-selector class="selector-field" data-link-item-icon></ha-selector>
+      ${isLink ? `<label class="setting-row" data-link-entity-option ${globalThis.HaListManagerLinkTarget.entity(draft.url) ? "" : "hidden"}>
+        <input type="checkbox" data-link-entity-value ${draft.show_entity_value ? "checked" : ""}>
+        <span>${haListManagerPanelText("links.show_entity_value", {}, this._hass)}</span></label>
+        <div data-link-web-check>${this._renderLinkCheckFields(list, draft)}</div><ha-selector class="selector-field" data-link-item-icon></ha-selector>
         <div class="link-color-row"><label class="field"><span>${haListManagerPanelText("links.icon_color", {}, this._hass)}</span>
         <input type="color" data-link-item-color value="${this._escape(draft.color || "#000000")}"></label>
         <button class="ha-button" type="button" data-link-reset-color ${draft.color ? "" : "disabled"}>${haListManagerPanelText("links.reset_color", {}, this._hass)}</button></div>` : ""}
@@ -7930,6 +8177,8 @@ class HaListManagerPanel extends HTMLElement {
         suggestions:this._dialog.record?.search_suggestions,
         onChange:(url, isWeb) => {
           this._dialog.draft.url = url;
+          const entityOption = this.shadowRoot.querySelector("[data-link-entity-option]");
+          if (entityOption) entityOption.hidden = !globalThis.HaListManagerLinkTarget.entity(url);
           this.shadowRoot.querySelector("[data-link-web-check]").hidden = !isWeb;
           if (this._dialog.duplicate_url && this._dialog.duplicate_url !== url.trim()) {
             this._dialog.duplicate_url = null;
@@ -7942,6 +8191,9 @@ class HaListManagerPanel extends HTMLElement {
         },
       });
     }
+    this.shadowRoot.querySelector("[data-link-entity-value]")?.addEventListener("change", (event) => {
+      if (this._dialog?.draft) this._dialog.draft.show_entity_value = event.target.checked;
+    });
     const linkIcon = this.shadowRoot.querySelector("[data-link-item-icon]");
     if (linkIcon) {
       linkIcon.hass = this._hass;
@@ -8539,6 +8791,7 @@ class HaListManagerPanel extends HTMLElement {
     this._dialog = { kind: "item-editor", record, draft: {
       name: record?.name || "",
       check_mode: record?.check_mode || "default",
+      show_entity_value: record?.show_entity_value === true,
       description: record?.description || "", url: record?.url || "", icon: record?.icon || "", color: record?.color || "", offer_only: record?.offer_only === true,
       quantity: record?.quantity ?? (list.list_type === "inventory" ? 0 : 1),
       category_id: categoryId,
@@ -10626,6 +10879,7 @@ class HaListManagerPanel extends HTMLElement {
           allow_duplicate: currentDialog.duplicate_url === url,
           entry: {title: draft.name, note: draft.description, url,
             ...(currentDialog.linkDestination?.search ? {search_suggestions:currentDialog.linkDestination.suggestions} : {}),
+            show_entity_value: Boolean(globalThis.HaListManagerLinkTarget.entity(url) && draft.show_entity_value),
             icon: draft.icon, color: draft.color, check_mode: draft.check_mode, category_id: draft.category_id || null, category: draft.dynamic_category.trim(), label_ids: draft.label_ids},
         };
         try {
@@ -12206,6 +12460,14 @@ class HaListManagerPanel extends HTMLElement {
     .tv-extra-row,.tv-target-row{display:grid;grid-template-columns:24px minmax(0,1fr) auto;gap:8px;align-items:center;
       padding:6px 0;border-bottom:1px solid var(--divider-color)}
     .tv-extra-row{grid-template-columns:24px minmax(0,1fr) auto auto}
+    .tv-app-row{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;padding:8px 0;border-bottom:1px solid var(--divider-color)}
+    .tv-app-name{display:flex;align-items:center;gap:8px;flex:1 1 120px;min-width:0;overflow-wrap:anywhere}
+    .tv-app-logo{display:grid;place-items:center;flex:none;width:26px;height:26px;color:var(--secondary-text-color)}
+    .tv-app-logo img{width:26px;height:26px;border-radius:4px;object-fit:contain}
+    .tv-app-logo [hidden]{display:none}
+    .tv-app-row .field{flex:2 1 180px;margin:0;min-width:0}
+    .tv-app-actions{display:flex;gap:4px;margin-inline-start:auto}
+    .tv-app-actions button{min-width:40px;padding:8px}
     .tv-target-row .icon-button{width:44px;height:44px}
     .tv-extra-label{display:grid;gap:4px;overflow-wrap:anywhere}
     .tv-extra-label small{color:var(--secondary-text-color)}

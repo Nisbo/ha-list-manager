@@ -64,18 +64,19 @@
     z-index: 9998; padding: 16px; background: var(--primary-background-color, #111); max-width: none !important; }
   :host([data-fullscreen]) { position: fixed !important; inset: 0 !important; z-index: 9999; box-sizing:border-box; width: 100vw; height: 100dvh;
     padding: ${safeAreaPadding}; background: var(--primary-background-color, #111); }
+  :host([data-fullscreen]:popover-open) { margin:0; border:0; max-width:none; max-height:none; overflow:visible; color:inherit; }
   :host([data-large]) ha-card, :host([data-fullscreen]) ha-card { height: 100%; }
   :host([data-fullscreen]) ha-card { border: 0; border-radius: 0; }
   :host([data-panel]) .frame, :host([data-large]) .frame, :host([data-fullscreen]) .frame {
     height:100%; max-height:none; overscroll-behavior:contain; }
-  :host([data-collapsed]) ha-card { height: 76px; }
+  :host([data-collapsed]) ha-card:not(:has(.halm-group-header)) { height: 76px; }
   :host([data-collapsed]) .frame { scrollbar-gutter:auto; }
-  :host([data-collapsed]) header { height: 74px; padding: 12px 14px; border-bottom: 0; }
+  :host([data-collapsed]) header:not(.halm-group-header) { height: 74px; padding: 12px 14px; border-bottom: 0; }
   :host([data-collapsed]) .notice { display: none; }
   header, .brand, .actions, .section-heading, .search, .filters, nav { display: flex; align-items: center; gap: 10px; }
   header { justify-content: space-between; min-height: 74px; padding: 12px 14px; border-bottom: 1px solid var(--wl-line); }
-  :host([data-hide-header][data-panel]:not([data-collapsed], [data-large])) .frame > header,
-  :host([data-hide-header][data-fullscreen]:not([data-collapsed])) .frame > header { display:none; }
+  :host([data-hide-header][data-panel]:not([data-collapsed], [data-large])) .frame > header:not(.halm-group-header),
+  :host([data-hide-header][data-fullscreen]:not([data-collapsed])) .frame > header:not(.halm-group-header) { display:none; }
   .brand { min-width: 0; flex:1; gap:8px; }
   .brand > .brand-icon { display:grid; place-items:center; width:35px; height:35px; min-height:0;
     flex:0 0 35px; padding:5px; border:0; border-radius:50%; color:var(--wl-header-accent, var(--wl-accent)); background:transparent; }
@@ -189,7 +190,19 @@
       return document.fullscreenElement === this || this.getRootNode()?.fullscreenElement === this;
     }
 
-    async setFullscreen(active) {
+    showFullscreenPopover() {
+      if (!this.isConnected || !this.fullscreen || this.fullscreenPopover || !this.showPopover) return;
+      // The top layer cannot be clipped by the dashboard layout.
+      this.setAttribute("popover", "manual");
+      try {
+        this.showPopover();
+        this.fullscreenPopover = true;
+      } catch {
+        this.removeAttribute("popover");
+      }
+    }
+
+    async setFullscreen(active, { native = true, topLayer = false } = {}) {
       const run = this.fullscreenRun = (this.fullscreenRun || 0) + 1;
       const pageScroll = this.fullscreenScroll;
       this.fullscreenScroll = active ? captureScroll(this) : null;
@@ -198,20 +211,25 @@
       const scrollTop = this.view[scrollKey];
       this.fullscreen = active;
       this.toggleAttribute("data-fullscreen", active);
-      if (active && this.requestFullscreen) {
+      if (active && native && document.fullscreenEnabled !== false && this.requestFullscreen) {
         try {
           await this.requestFullscreen();
           if (run !== this.fullscreenRun || !this.isConnected) {
             if (this.ownsFullscreen() && (!this.isConnected || !this.fullscreen)) await document.exitFullscreen?.().catch(() => {});
             return;
           }
-          this.nativeFullscreen = true;
-        } catch { /* The fixed full-viewport view remains usable if the browser refuses native fullscreen. */ }
+          this.nativeFullscreen = this.ownsFullscreen();
+        } catch { /* The browser may require a new user gesture after navigation. */ }
       } else if (!active) {
         this.nativeFullscreen = false;
+        if (this.fullscreenPopover) {
+          this.fullscreenPopover = false;
+          this.removeAttribute("popover");
+        }
         if (this.ownsFullscreen()) await document.exitFullscreen?.().catch(() => {});
       }
       if (run === this.fullscreenRun && this.isConnected) {
+        if (active && topLayer && !this.nativeFullscreen) this.showFullscreenPopover();
         // The native transition can emit a scroll event before its promise
         // settles. Restore the position captured before the viewport changed.
         this.view[scrollKey] = scrollTop;
@@ -231,11 +249,14 @@
       this.frame.scrollTop = this.view[this.scrollKey()];
     }
 
-    renderCardHeading(name, defaultIcon, collapsed, {fullscreenInHeading = false} = {}) {
+    renderCardHeading(name, defaultIcon, collapsed, {
+      fullscreenInHeading = false, allowLarge = this.config.icon_expand, allowFullscreen = this.config.show_expand,
+      renderHeading = (leading, trailing) => leading + trailing,
+    } = {}) {
       this.toggleAttribute("data-collapsed", collapsed);
       const enlarge = this.t(this.large ? "reduce" : "expand");
       const fullscreenLabel = this.t(this.fullscreen ? "exit_fullscreen" : "fullscreen");
-      const fullscreenButton = this.config.show_expand ? this.button("fullscreen", fullscreenLabel,
+      const fullscreenButton = allowFullscreen ? this.button("fullscreen", fullscreenLabel,
         this.fullscreen ? "fullscreen-exit" : "fullscreen",
         `aria-pressed="${Boolean(this.fullscreen)}" title="${escape(fullscreenLabel)}" data-compact`, "icon-button fullscreen-button") : "";
       const header = this.frame.querySelector("header");
@@ -244,14 +265,14 @@
         this.frame.style.setProperty("--wl-header-accent", `rgb(${rgb.join(", ")})`);
       } else this.frame.style.removeProperty("--wl-header-accent");
       const brandIcon = `<ha-icon icon="${escape(this.config.title_icon || defaultIcon)}" aria-hidden="true"></ha-icon>`;
-      header.innerHTML = `<div class="brand">
-        ${this.config.icon_expand ? `<button class="brand-icon" type="button" data-action="large" title="${escape(enlarge)}"
+      const leading = `<div class="brand">
+        ${allowLarge ? `<button class="brand-icon" type="button" data-action="large" title="${escape(enlarge)}"
           aria-label="${escape(enlarge)}" aria-pressed="${Boolean(this.large)}">${brandIcon}</button>`
           : `<span class="brand-icon">${brandIcon}</span>`}
         <h2 class="brand-heading">${!this.config.collapsible || this.large || this.fullscreen ? escape(name) : `<button type="button" class="brand-title" data-action="collapse"
           aria-expanded="${!collapsed}" title="${escape(this.t(collapsed ? "open_card" : "collapse_card"))}">${escape(name)}</button>`}</h2>
-        </div>
-        ${collapsed || fullscreenInHeading ? fullscreenButton : ""}`;
+        </div>`;
+      header.innerHTML = renderHeading(leading, collapsed || fullscreenInHeading ? fullscreenButton : "");
       return fullscreenButton;
     }
   };

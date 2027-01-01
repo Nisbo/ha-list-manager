@@ -43,6 +43,13 @@
     };
   }
   function detach(host) {
+    listLoads.delete(host);
+    cancelListRefresh(host);
+    unsubscribeListEvents(host);
+    detachMonitor(host);
+  }
+
+  function detachMonitor(host) {
     const monitor = owners.get(host);
     if (!monitor) return;
     owners.delete(host); monitor.hosts.delete(host);
@@ -59,7 +66,7 @@
     const connection = host._hass.connection;
     const previous = owners.get(host);
     if (previous?.connection === connection) { paint(); return; }
-    detach(host);
+    detachMonitor(host);
     let monitor = monitors.get(connection);
     if (!monitor) {
       monitor = {connection, hosts: new Set(), active: true, busy: false, updated: false, baseline: loadedRevision};
@@ -90,7 +97,101 @@
     }
     monitor.hosts.add(host); owners.set(host, monitor); monitor.check();
   }
+  const listLoads = new Map();
+
+  function beginListLoad(card, previousPeers) {
+    const path = globalThis.location?.pathname;
+    const run = { path, peers: previousPeers || new Set() };
+    for (const [other, active] of listLoads) {
+      if (other !== card && active.path === path && other.isConnected) {
+        run.peers.add(other);
+        active.peers.add(card);
+      }
+    }
+    listLoads.set(card, run);
+    return run;
+  }
+
+  function endListLoad(card, run) {
+    if (listLoads.get(card) === run) listLoads.delete(card);
+  }
+
+  const listRefreshes = new WeakMap();
+  const listSubscriptions = new WeakMap();
+
+  function cancelListRefresh(card) {
+    listRefreshes.get(card)?.next?.resolve();
+    listRefreshes.delete(card);
+  }
+
+  async function refreshList(card, reason, metadata, read) {
+    const listId = card._listId();
+    const userId = card._hass?.user?.id;
+    const connection = card._hass?.connection;
+    const active = listRefreshes.get(card);
+    const sameScope = active && active.listId === listId && active.userId === userId && active.connection === connection;
+    if (!card._hass || !listId || connection?.connected === false) {
+      if (!sameScope) cancelListRefresh(card);
+      return;
+    }
+    if (sameScope && reason !== "reconnect") {
+      // Setting hass and connecting both request the initial snapshot.
+      if (reason === "open") return;
+      if (!active.next) {
+        const next = { metadata };
+        next.done = new Promise((resolve, reject) => {
+          next.resolve = resolve;
+          next.reject = reject;
+        });
+        active.next = next;
+      }
+      active.next.metadata ||= metadata;
+      return active.next.done;
+    }
+    const run = { listId, userId, connection };
+    const isCurrent = () => listRefreshes.get(card) === run;
+    listRefreshes.set(card, run);
+    if (!sameScope) active?.next?.resolve();
+    try {
+      await read(metadata, isCurrent);
+    } finally {
+      if (isCurrent()) {
+        listRefreshes.delete(card);
+        if (run.next) refreshList(card, "change", run.next.metadata, read).then(run.next.resolve, run.next.reject);
+      }
+      if (sameScope) active.next?.resolve();
+    }
+  }
+
+  function unsubscribeListEvents(card) {
+    const previous = listSubscriptions.get(card);
+    listSubscriptions.delete(card);
+    previous?.unsubscribes.forEach(unsubscribe => unsubscribe());
+  }
+
+  async function subscribeListEvents(card, handlers) {
+    const connection = card._hass?.connection;
+    if (!card.isConnected || !connection?.subscribeMessage || listSubscriptions.get(card)?.connection === connection) return;
+    unsubscribeListEvents(card);
+    const subscription = { connection, unsubscribes: [] };
+    listSubscriptions.set(card, subscription);
+    const isCurrent = () => card.isConnected && listSubscriptions.get(card) === subscription;
+    await Promise.all(Object.entries(handlers).map(async ([event_type, handler]) => {
+      try {
+        const unsubscribe = await connection.subscribeMessage(event => {
+          if (isCurrent()) handler(event.data || {});
+        }, { type: "ha_list_manager/subscribe", event_type });
+        // Release each handle as soon as it arrives for a detached view.
+        // Another subscription on this connection may still be pending.
+        if (isCurrent()) subscription.unsubscribes.push(unsubscribe);
+        else unsubscribe();
+      } catch {
+        if (listSubscriptions.get(card) === subscription) unsubscribeListEvents(card);
+      }
+    }));
+  }
+
   globalThis.HaListManagerFrontendRefresh = {
-    attach, detach, reload, assetUrl: filename => base + filename,
+    attach, detach, reload, beginListLoad, endListLoad, refreshList, subscribeListEvents, assetUrl: filename => base + filename,
   };
 })();

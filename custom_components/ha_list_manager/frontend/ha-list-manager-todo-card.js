@@ -88,7 +88,7 @@ function haListManagerTodoCardTextRequest(hass, message) {
 const HA_LM_API = "ha_list_manager";
 const HA_LM_ITEMS_EVENT = "ha_list_manager_items_changed";
 const HA_LM_LISTS_EVENT = "ha_list_manager_lists_changed";
-const CARD_VERSION = "1.2.0b3";
+const CARD_VERSION = "1.2.0b4";
 
 const esc = (value) => String(value ?? "").replace(/[&<>'"]/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;",
@@ -145,7 +145,6 @@ class HaListManagerTodoCard extends HTMLElement {
     this._notificationStatus = "";
     this._pdfExporting = false;
     this._headerMenuOpen = false;
-    this._unsubscribe = null;
     this._subscribePromise = null;
     this._refreshTimer = null;
     this._pressTimer = null;
@@ -436,26 +435,39 @@ class HaListManagerTodoCard extends HTMLElement {
     if (!["disabled", "categories", "labels"].includes(this._config.label_grouping)) this._config.label_grouping = "disabled";
     if (!["card_and_large", "card_only", "large_only"].includes(this._config.content_display)) this._config.content_display = "card_and_large";
     if (this._expandedView && this._config.content_display === "card_only") this._setExpandedView(false);
-    this._render(); this._load(); this._restartTimer();
+    this._render();
+    if (this.isConnected) this._load();
+    this._restartTimer();
   }
   set hass(value) {
+    const previous = this._hass;
+    const previousListId = this._listId();
     this._hass = value;
     globalThis.HaListManagerFrontendRefresh.attach(this);
-    if (this.isConnected) this._watchConnection();
     const translationsChanged = haListManagerTodoCardTextUpdateTranslations(this, this._hass);
-    this._subscribe();
-    if (!this._list) this._load(true);
+    if (this.isConnected) {
+      this._watchConnection();
+      this._subscribe();
+      if (previous?.connection && previous.connection !== value?.connection) this._load(true, "reconnect");
+      else if (!this._list || previousListId !== this._listId() || previous?.user?.id !== value?.user?.id) this._load();
+    }
     if (translationsChanged) this._render();
   }
-  connectedCallback() { globalThis.HaListManagerFrontendRefresh.attach(this); this._watchConnection(); this._render(); this._subscribe(); this._load(true); this._restartTimer(); }
+
+  connectedCallback() {
+    globalThis.HaListManagerFrontendRefresh.attach(this);
+    this._watchConnection();
+    this._render();
+    this._subscribe();
+    this._load();
+    this._restartTimer();
+  }
   disconnectedCallback() {
     globalThis.HaListManagerItemSort.detach(this);
     this._todoQr?.stop();
     globalThis.HaListManagerFrontendRefresh.detach(this);
     this._watchConnection(null);
     this._setExpandedView(false);
-    this._unsubscribe?.();
-    this._unsubscribe = null;
     this._loadRequestId += 1;
     this._loading = false;
     clearInterval(this._refreshTimer);
@@ -800,45 +812,39 @@ class HaListManagerTodoCard extends HTMLElement {
     this._watchedConnection?.removeEventListener?.("ready", this._onConnectionReady);
     this._watchedConnection = connection;
     this._onConnectionReady ||= () => {
-      if (this.isConnected) { this._invalidateSavedLabelFilters(); this._load(true); }
+      if (this.isConnected) {
+        this._invalidateSavedLabelFilters();
+        this._subscribe();
+        this._load(true, "reconnect");
+      }
     };
     connection?.addEventListener?.("ready", this._onConnectionReady);
   }
 
-  async _subscribe() {
-    if (!this._hass || this._unsubscribe || this._subscribePromise) return;
-    const subscriptions = [];
-    this._subscribePromise = (async () => {
-      try {
-        subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-          if (this.isConnected && event.data?.list_id === this._listId()) this._load(true);
-        }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_ITEMS_EVENT }));
-        subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-          if (!this.isConnected || (event.data?.list_id && event.data.list_id !== this._listId())) return;
-          if (event.data?.label_filters) this._loadSavedLabelFilters().catch(()=>{});
-          else this._load(true);
-        }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_LISTS_EVENT }));
-        return () => subscriptions.forEach((unsubscribe) => unsubscribe());
-      } catch (error) {
-        subscriptions.forEach((unsubscribe) => unsubscribe());
-        throw error;
-      }
-    })();
-    try {
-      const unsubscribe = await this._subscribePromise;
-      if (this.isConnected) this._unsubscribe = unsubscribe;
-      else unsubscribe();
-    } finally {
-      this._subscribePromise = null;
-    }
+  _subscribe() {
+    return globalThis.HaListManagerFrontendRefresh.subscribeListEvents(this, {
+      [HA_LM_ITEMS_EVENT]: data => {
+        if (data.list_id === this._listId()) this._load(true);
+      },
+      [HA_LM_LISTS_EVENT]: data => {
+        if (data.list_id && data.list_id !== this._listId()) return;
+        if (data.label_filters) this._loadSavedLabelFilters().catch(() => {});
+        else this._load(true);
+      },
+    });
   }
 
-  async _load(force = false) {
+  _load(force = false, reason = force ? "change" : "open") {
+    return globalThis.HaListManagerFrontendRefresh.refreshList(this, reason, false,
+      (_metadata, isCurrent) => this._readList(isCurrent));
+  }
+
+  async _readList(isCurrent) {
     const id = this._listId();
-    if (!this._hass || !id || this._hass.connection?.connected === false || (this._loading && !force)) return;
     const requestId = ++this._loadRequestId;
     this._loading = true;
     this._error = "";
+    const listLoad = globalThis.HaListManagerFrontendRefresh?.beginListLoad?.(this);
     try {
       const [lists, items, categories, labels, chips, notifications, importantChips] = await Promise.all([
         haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/lists/list` }),
@@ -850,7 +856,7 @@ class HaListManagerTodoCard extends HTMLElement {
         haListManagerTodoCardTextRequest(this._hass, { type: `${HA_LM_API}/chips/important/list`, list_id: id }),
         (this._savedFiltersStale || this._savedFilterScope !== this._filterOwnerKey()) ? this._loadSavedLabelFilters(false) : Promise.resolve(),
       ]);
-      if (requestId !== this._loadRequestId) return;
+      if (!isCurrent() || requestId !== this._loadRequestId) return;
       const nextList = lists.lists.find((entry) => entry.id === id) || null;
       if (nextList && nextList.list_type !== "todo") throw new Error(haListManagerTodoCardText("ui.todo_lists_only", {}, this._hass));
       this._list = nextList;
@@ -864,13 +870,14 @@ class HaListManagerTodoCard extends HTMLElement {
     } catch (error) {
       // HA rejects interrupted reads with its connection-lost envelope (code 3).
       // Keep the cached list; the native ready event requests fresh data.
-      if (requestId === this._loadRequestId && error !== 3 && error?.error?.code !== 3) {
+      if (isCurrent() && requestId === this._loadRequestId && error !== 3 && error?.error?.code !== 3) {
         this._error = error?.message || error?.error?.message || (typeof error === "string" ? error : haListManagerTodoCardText("errors.list_load_failed", {}, this._hass));
       }
     } finally {
+      globalThis.HaListManagerFrontendRefresh?.endListLoad?.(this, listLoad);
       if (requestId === this._loadRequestId) {
         this._loading = false;
-        this._render();
+        if (isCurrent()) this._render();
       }
     }
   }

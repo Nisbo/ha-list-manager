@@ -158,7 +158,7 @@ function inventoryState(entry) {
   return "stock-normal";
 }
 
-const CARD_VERSION = "1.2.0b3";
+const CARD_VERSION = "1.2.0b4";
 const PICKER_RESULT_LIMIT = 100;
 const MODES = (hass = null) => ({
   add: { label: haListManagerInventoryCardText("ui.stock_in", {}, hass), icon: "mdi:package-variant-plus", color: "var(--success-color,#2e7d32)", help: haListManagerInventoryCardText("inventory.stock_in_activated", {}, hass) },
@@ -238,7 +238,6 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._loadedListId = null;
     this._loading = false;
     this._loadRequestId = 0;
-    this._loadingListId = null;
     this._busy = false;
     this._error = "";
     this._actionStatus = "";
@@ -249,8 +248,6 @@ class HaListManagerInventoryCard extends HTMLElement {
     this._pdfExporting = false;
     this._headerMenuOpen = false;
     this._controlCodesOpen = false;
-    this._unsubscribes = [];
-    this._subscribing = false;
     this._cameraReader = null;
     this._modeTimer = null;
     this._modeDeadline = 0;
@@ -509,17 +506,23 @@ class HaListManagerInventoryCard extends HTMLElement {
     }
     this._restoreInventoryUndo();
     this._render();
-    this._load();
+    if (this.isConnected) this._load();
   }
 
   set hass(value) {
-    const first = !this._hass;
+    const previous = this._hass;
+    const previousListId = this._listId();
     this._hass = value;
     globalThis.HaListManagerFrontendRefresh.attach(this);
-    if (this.isConnected) this._watchConnection();
     const translationsChanged = haListManagerInventoryCardTextUpdateTranslations(this, this._hass);
     this._restoreInventoryUndo();
-    if (first) { this._subscribe(); this._load(); } else if (this._loadedListId !== this._listId()) this._load(true);
+    if (this.isConnected) {
+      this._watchConnection();
+      this._subscribe();
+      if (previous?.connection && previous.connection !== value?.connection) this._load(true, false, "reconnect");
+      else if (previousListId !== this._listId() || previous?.user?.id !== value?.user?.id) this._load(true, false, "open");
+      else if (this._loadedListId !== this._listId()) this._load();
+    }
     if (translationsChanged) this._render();
   }
   connectedCallback() {
@@ -533,7 +536,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     // Lovelace disconnects inactive views. Their cached data can therefore be
     // stale when the user returns, because they did not receive backend events
     // while detached. Always refresh the active scanner target on reconnect.
-    this._load(true);
+    this._load(true, false, "open");
     const pendingDialog = this._pendingScanDialog();
     if (pendingDialog && this._hass) {
       // HA may detach/reinsert a card during a responsive layout change while
@@ -544,7 +547,7 @@ class HaListManagerInventoryCard extends HTMLElement {
     }
   }
   disconnectedCallback() {
-    globalThis.HaListManagerFrontendRefresh.detach(this); globalThis.HaListManagerScannerUi.cancel(this); globalThis.HaListManagerProductEditor.cancelRename(this); this._clearRenderListeners(); this._unlockScroll(); this._labelFilterDialog=null;this._filterMenuOpen=false; this._invalidateSavedLabelFilters(); this._stopPendingScanView(); this._watchConnection(null); this._loadRequestId += 1; this._loading = false; this._loadingListId = null; clearTimeout(this._undoTimer); clearTimeout(this._undoCountdownTimer); clearTimeout(this._chipLongPressTimer); this._chipLongPressTimer = null; this._lastInventoryBooking = null; this._setExpandedView(false); this._unsubscribes.forEach((unsubscribe) => unsubscribe()); this._unsubscribes = []; this._clearModeTimer(); this._stopCameraScan(); }
+    globalThis.HaListManagerFrontendRefresh.detach(this); globalThis.HaListManagerScannerUi.cancel(this); globalThis.HaListManagerProductEditor.cancelRename(this); this._clearRenderListeners(); this._unlockScroll(); this._labelFilterDialog=null;this._filterMenuOpen=false; this._invalidateSavedLabelFilters(); this._stopPendingScanView(); this._watchConnection(null); this._loadRequestId += 1; this._loading = false; clearTimeout(this._undoTimer); clearTimeout(this._undoCountdownTimer); clearTimeout(this._chipLongPressTimer); this._chipLongPressTimer = null; this._lastInventoryBooking = null; this._setExpandedView(false); this._clearModeTimer(); this._stopCameraScan(); }
   getCardSize() { return this._config.content_display === "large_only" ? 1 : Math.max(3, Math.ceil(this._entries.length * 0.75) + 2); }
 
   _identity() { return this._config.card_id || this._config.entity || this._listId() || "inventory"; }
@@ -1030,53 +1033,49 @@ class HaListManagerInventoryCard extends HTMLElement {
         this._scanSessionId = this._newScanSessionId();
         const dialog = this._pendingScanDialog();
         if (dialog) { dialog.scanEditing = false; this._startPendingScanView(dialog); }
-        this._load(true);
+        this._subscribe();
+        this._load(true, false, "reconnect");
       }
     };
     connection?.addEventListener?.("ready", this._onConnectionReady);
   }
 
-  async _subscribe() {
-    if (!this._hass || this._unsubscribes.length || this._subscribing) return;
-    this._subscribing = true;
-    const subscriptions = [];
-    try {
-      subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-        if (this.isConnected && event.data?.list_id === this._listId()) this._load(true);
-      }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_INVENTORY_EVENT }));
-      subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-        if (!this.isConnected || (event.data?.list_id && event.data.list_id !== this._listId())) return;
-        if (event.data?.label_filters) {
-          this._loadSavedLabelFilters().catch(error=>{this._error=error?.message || String(error);this._refreshMetadataUi();});
+  _subscribe() {
+    return globalThis.HaListManagerFrontendRefresh.subscribeListEvents(this, {
+      [HA_LM_INVENTORY_EVENT]: data => {
+        if (data.list_id === this._listId()) this._load(true);
+      },
+      [HA_LM_LISTS_EVENT]: data => {
+        if (data.list_id && data.list_id !== this._listId()) return;
+        if (data.label_filters) {
+          this._loadSavedLabelFilters().catch(error => {
+            this._error = error?.message || String(error);
+            this._refreshMetadataUi();
+          });
         } else this._load(true, true);
-      }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_LISTS_EVENT }));
-      subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-        if (!this.isConnected) return;
-        this._scannerTarget = event.data?.target === null ? null : event.data;
+      },
+      [HA_LM_SCANNER_TARGET_EVENT]: data => {
+        this._scannerTarget = data.target === null ? null : data;
         if (this._pendingScanDialog()) this._refreshScanUi(); else this._render();
-      }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_SCANNER_TARGET_EVENT }));
-      subscriptions.push(await this._hass.connection.subscribeMessage((event) => {
-        if (this.isConnected) this._handleProcessedScan(event.data || {});
-      }, { type: `${HA_LM_API}/subscribe`, event_type: HA_LM_SCAN_PROCESSED_EVENT }));
-      if (this.isConnected) this._unsubscribes = subscriptions;
-      else subscriptions.forEach((unsubscribe) => unsubscribe());
-    } catch (error) {
-      subscriptions.forEach((unsubscribe) => unsubscribe());
-      throw error;
-    } finally {
-      this._subscribing = false;
-    }
+      },
+      [HA_LM_SCAN_PROCESSED_EVENT]: data => this._handleProcessedScan(data),
+    });
   }
 
-  async _load(force = false, metadata = false) {
+  _load(force = false, metadata = false, reason = force ? "change" : "open") {
+    if (!force && this._loadedListId && this._loadedListId === this._listId()) return;
+    return globalThis.HaListManagerFrontendRefresh.refreshList(this, reason, metadata,
+      (refreshMetadata, isCurrent) => this._readList(refreshMetadata, isCurrent));
+  }
+
+  async _readList(metadata, isCurrent) {
     const listId = this._listId();
-    if (!this._hass || !listId || this._hass.connection?.connected === false || (this._loading && !force && this._loadingListId === listId) || (!force && this._loadedListId === listId)) return;
     this._loadBrowserChips(listId);
     const requestId = ++this._loadRequestId;
-    this._loadingListId = listId;
     const alreadyLoading = this._loading;
     this._loading = true; this._error = "";
     if (!metadata && !alreadyLoading && !this._dialog) this._render();
+    const listLoad = globalThis.HaListManagerFrontendRefresh?.beginListLoad?.(this);
     try {
       const client = new HaListManagerClient(this._hass);
       const [inventory, options, groups, scannerTarget, inventoryLists, pendingScans, chips, importantChips, restockPreview] = await Promise.all([
@@ -1088,7 +1087,7 @@ class HaListManagerInventoryCard extends HTMLElement {
         client.previewRestock(listId),
         (this._savedFiltersStale || this._savedFilterScope !== this._filterOwnerKey()) ? this._loadSavedLabelFilters(false) : Promise.resolve(),
       ]);
-      if (requestId !== this._loadRequestId || listId !== this._listId()) return;
+      if (!isCurrent() || requestId !== this._loadRequestId || listId !== this._listId()) return;
       const previousLabels = this._labels;
       const previousLabelIds = new Set(previousLabels.map((label) => label.id));
       this._entries = inventory.entries || [];
@@ -1126,18 +1125,20 @@ class HaListManagerInventoryCard extends HTMLElement {
       this._importantChipKeys = new Set((importantChips.assignments || []).map((entry) => `${entry.target_type}:${entry.target_id}`));
       try { await this._loadChipCategories(requestId, listId); }
       catch (_error) { if (requestId === this._loadRequestId && listId === this._listId()) this._chipCategories = new Map(); }
-      if (requestId === this._loadRequestId && listId === this._listId()) this._loadedListId = listId;
+      if (isCurrent() && requestId === this._loadRequestId && listId === this._listId()) this._loadedListId = listId;
     } catch (error) {
       // Interrupted reads are refreshed by HA's next ready event.
-      if (requestId === this._loadRequestId && listId === this._listId() && error !== 3 && error?.error?.code !== 3) {
+      if (isCurrent() && requestId === this._loadRequestId && listId === this._listId() && error !== 3 && error?.error?.code !== 3) {
         this._error = error?.message || error?.error?.message || (typeof error === "string" ? error : haListManagerInventoryCardText("errors.inventory_load_failed", {}, this._hass));
       }
     } finally {
+      globalThis.HaListManagerFrontendRefresh?.endListLoad?.(this, listLoad);
       if (requestId === this._loadRequestId) {
         this._loading = false;
-        this._loadingListId = null;
-        if (metadata) this._refreshMetadataUi();
-        else this._refreshScanUi();
+        if (isCurrent()) {
+          if (metadata) this._refreshMetadataUi();
+          else this._refreshScanUi();
+        }
       }
     }
   }

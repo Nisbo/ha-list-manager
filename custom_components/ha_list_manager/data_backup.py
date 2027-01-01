@@ -18,9 +18,11 @@ from .const import DATABASE_SCHEMA_VERSION, DOMAIN
 from .watchlist import LABEL_TABLES, PREFERENCE_TABLES, TABLES as WATCHLIST_TABLES
 from .database import HaListManagerDatabase, HaListManagerDatabaseError
 from .localization import async_use_language, text
+from .tv_playback import clean_tv_apps_backup, restore_tv_apps, tv_apps_backup
 
 MANAGER_KEY = f"{DOMAIN}_data_backup"
 MAX_UPLOAD_SIZE = 512 * 1024 * 1024
+TV_APPS_BACKUP_KEY = "backup_tv_apps_v1"
 
 
 class BackupError(HaListManagerDatabaseError):
@@ -65,6 +67,8 @@ def apply_snapshot(source: Path, destination: Path) -> None:
     """Restore through SQLite, never replace a file underneath its WAL."""
     with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(destination, timeout=30)) as dst:
         src.backup(dst)
+        dst.execute("DELETE FROM schema_metadata WHERE key = ?", (TV_APPS_BACKUP_KEY,))
+        dst.commit()
         if dst.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
             raise BackupError(text('backup.invalid'))
         if dst.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]:
@@ -75,6 +79,19 @@ def checkpoint(database) -> None:
     with database._connect() as connection:
         if connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]:
             raise BackupError(text('backup.busy'))
+
+
+def read_tv_apps(connection):
+    row = connection.execute(
+        "SELECT CASE WHEN length(value) <= 8_000_000 THEN value END FROM schema_metadata WHERE key = ?",
+        (TV_APPS_BACKUP_KEY,),
+    ).fetchone()
+    return clean_tv_apps_backup(json.loads(row[0])) if row else None
+
+
+def read_backup_tv_apps(path):
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as connection:
+        return read_tv_apps(connection)
 
 
 def validate(path: Path) -> dict:
@@ -98,6 +115,11 @@ def validate(path: Path) -> dict:
                     version = int(connection.execute("SELECT value FROM schema_metadata WHERE key='schema_version'").fetchone()[0])
                     if version not in range(1, DATABASE_SCHEMA_VERSION + 1):
                         raise BackupError(text('backup.version'))
+                    if version < 27:
+                        expected.execute("DROP TABLE shopping_debug_entries")
+                        expected.execute("DROP TABLE shopping_debug_sessions")
+                    if version < 26:
+                        expected.execute("ALTER TABLE link_item_details DROP COLUMN show_entity_value")
                     if version < 25:
                         expected.execute("ALTER TABLE lists DROP COLUMN link_check_disabled")
                     if version < 24:
@@ -183,6 +205,7 @@ def validate(path: Path) -> dict:
                             raise BackupError(text('backup.invalid'))
                     if dict(connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'")) != allowed_triggers or connection.execute('PRAGMA foreign_key_check').fetchone():
                         raise BackupError(text('backup.invalid'))
+                    read_tv_apps(connection)
                     summary = {key: connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for key, table in (
                         ('lists', 'lists'), ('products', 'products'), ('inventory', 'inventory_entries'), ('items', 'list_items'))}
                     summary.update(schema_version=version)
@@ -240,13 +263,17 @@ class DataBackupManager:
             'size': path.stat().st_size, 'summary': record.get('summary') or {},
         }
 
-    def _store(self, source, origin, name, summary):
+    def _store(self, source, origin, name, summary, tv_apps=None):
         self.archive.mkdir(mode=0o700, parents=True, exist_ok=True)
         backup_id = secrets.token_hex(16)
         path = self.archive / f'{backup_id}.db'
         work = self.directory / f'{secrets.token_hex(16)}.db'
         try:
             snapshot(source, work)
+            if tv_apps is not None:
+                with closing(sqlite3.connect(work)) as connection, connection:
+                    connection.execute("INSERT OR REPLACE INTO schema_metadata(key, value) VALUES (?, ?)",
+                                       (TV_APPS_BACKUP_KEY, json.dumps(tv_apps, ensure_ascii=False)))
             summary = summary or validate(work)
             snapshot(work, path)
         finally:
@@ -291,14 +318,20 @@ class DataBackupManager:
 
     async def create_locked(self, *, origin='created', name=None):
         """Snapshot while the caller holds operation_lock through a following write."""
-        database = self.runtime().database
+        runtime = self.runtime()
+        database = runtime.database
+        guide = getattr(runtime, "tv_guide", None)
+        tv_apps = None
+        if guide is not None:
+            async with guide.playback_lock:
+                tv_apps = tv_apps_backup(guide.playback_config)
         path = self.directory / f'{secrets.token_hex(16)}.db'
         try:
             async with database._lock:
                 database._check_available()
                 await atomic_executor(self.hass, snapshot, database.path, path)
             summary = await atomic_executor(self.hass, validate, path)
-            return await atomic_executor(self.hass, self._store, path, origin, name or text('backup.created_name'), summary)
+            return await atomic_executor(self.hass, self._store, path, origin, name or text('backup.created_name'), summary, tv_apps)
         finally:
             remove_temporary(path)
 
@@ -322,10 +355,16 @@ class DataBackupManager:
             try:
                 await atomic_executor(self.hass, snapshot, source, path)
                 await atomic_executor(self.hass, validate, path)
+                tv_apps = await atomic_executor(self.hass, read_backup_tv_apps, path)
                 runtime = self.runtime()
                 database, config_entry = runtime.database, runtime.config_entry
+                guide = getattr(runtime, "tv_guide", None)
+                previous_playback = None
                 self.hass.data[f'{DOMAIN}_restore_in_progress'] = True
                 try:
+                    if guide is not None:
+                        async with guide.playback_lock:
+                            previous_playback = guide.playback_config
                     async with database._lock:
                         database._check_available()
                         database._retired = True
@@ -336,10 +375,14 @@ class DataBackupManager:
                         database._retired = False
                         raise
                     recovery = None
+                    restore_playback = tv_apps is not None and previous_playback is not None
                     try:
-                        record = await atomic_executor(self.hass, self._store, database.path, 'safety', text('backup.safety_name'), {})
+                        safety_apps = tv_apps_backup(previous_playback) if previous_playback is not None else None
+                        record = await atomic_executor(self.hass, self._store, database.path, 'safety', text('backup.safety_name'), {}, safety_apps)
                         recovery = self._path(record['id'])
                         await atomic_executor(self.hass, apply_snapshot, path, database.path)
+                        if restore_playback:
+                            await guide.playback_store.async_save(restore_tv_apps(previous_playback, tv_apps))
                         if not await self.hass.config_entries.async_setup(config_entry.entry_id):
                             raise BackupError(text('backup.reload_failed'))
                     except Exception as err:
@@ -347,6 +390,8 @@ class DataBackupManager:
                             await self.hass.config_entries.async_unload(config_entry.entry_id)
                         if recovery is not None:
                             await atomic_executor(self.hass, apply_snapshot, recovery, database.path)
+                            if restore_playback:
+                                await guide.playback_store.async_save(previous_playback)
                         if not await self.hass.config_entries.async_setup(config_entry.entry_id):
                             raise BackupError(text('backup.recovery_failed')) from err
                         raise BackupError(text('backup.restore_rolled_back')) from err

@@ -293,15 +293,32 @@ def _collection_title(collection):
     }
 
 
-def catalog(database):
+CATALOG_PAGE_SIZE = 24
+
+
+def catalog(database, query=None, page=1):
+    sql = """
+        SELECT kind, tmdb_id AS id, json_extract(metadata, '$.title') AS title,
+               json_extract(metadata, '$.original_title') AS original_title,
+               json_extract(metadata, '$.date') AS date,
+               json_extract(metadata, '$.poster') AS poster
+    """
+    if query is not None:
+        sql += ", json_extract(metadata, '$.overview') AS overview"
+    sql += " FROM watchlist_titles"
     with database._connect() as connection:
-        return [dict(row) for row in connection.execute("""
-            SELECT kind, tmdb_id AS id, json_extract(metadata, '$.title') AS title,
-                   json_extract(metadata, '$.original_title') AS original_title,
-                   json_extract(metadata, '$.date') AS date,
-                   json_extract(metadata, '$.poster') AS poster
-            FROM watchlist_titles
-        """)]
+        if query is None:
+            return [dict(row) for row in connection.execute(sql)]
+        connection.create_function("fold_title", 1, lambda title: (title or "").casefold(), deterministic=True)
+        words = query.casefold().split()
+        if words:
+            sql += " WHERE " + " AND ".join(
+                "instr(fold_title(title || ' ' || coalesce(original_title, '')), ?) > 0" for _ in words
+            )
+        sql += " ORDER BY fold_title(title), kind, id LIMIT ? OFFSET ?"
+        return [dict(row) for row in connection.execute(
+            sql, (*words, CATALOG_PAGE_SIZE + 1, (page - 1) * CATALOG_PAGE_SIZE),
+        )]
 
 
 def state(database, user_id=None):

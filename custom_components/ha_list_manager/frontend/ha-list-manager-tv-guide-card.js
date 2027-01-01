@@ -1,6 +1,9 @@
 import "./ha-list-manager-frontend-refresh.js";
+import "./ha-list-manager-tv-card-group.js";
+import "./ha-list-manager-card-viewport.js";
 import "./ha-list-manager-dialog-sections.js?v=1.1.0b3-labels";
 import "./ha-list-manager-watchlist-providers.js";
+import "./ha-list-manager-watchlist-streaming.js";
 import "./ha-list-manager-tv-startup.js";
 
 // Text is loaded and formatted by Home Assistant from translations/*.json.
@@ -78,6 +81,7 @@ function haListManagerTvGuideCardTextUpdateMetadata(hass) {
   }
 }
 
+const tvCardGroup = globalThis.HaListManagerTvCardGroup;
 const ELEMENT = "ha-list-manager-tv-guide-card";
 const API = "ha_list_manager";
 const ICON = "mdi:television-guide";
@@ -106,6 +110,7 @@ const searchName = title => String(title || "").normalize("NFKC").trim().toLower
 const titleYear = title => /^\d{4}/.exec(title.date || "")?.[0];
 const liveDestination = (value, destinations) =>
   destinations.find(item => item.id === value) || destinations.find(item => item.name === value);
+const isProgrammeLive = (programme, now = Date.now() / 1000) => programme.start <= now && now < programme.end;
 const fixedStationTarget = (config, destinations) => {
   if (config.target_mode !== "fixed" || !config.default_player) return;
   const target = liveDestination(config.default_player, destinations);
@@ -128,6 +133,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     } catch { /* The guide can also run with browser storage disabled. */ }
     this.pendingJump = true;
     this.onVisible = () => { if (!document.hidden) this.tick(); };
+    this.onGuideLocation = () => this.applyGuideLink();
     this.onReconnect = () => {
       void this.load();
       void this.loadRequestedStation();
@@ -135,7 +141,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
     this.onResize = () => this.updatePanelHeight();
     this.onLargeViewportScroll = () => { if (this.large) this.updatePanelHeight(); };
     this.onKeydown = event => {
-      if (event.key !== "Escape" || this.dialog.open || this.searchDialog.open || this.favoritesDialog.open || this.favoriteConfirmDialog.open) return;
+      if (event.key !== "Escape" || this.dialog.open || this.searchDialog.open || this.favoritesDialog.open || this.favoriteConfirmDialog.open
+          || this.shadowRoot.querySelector("dialog.halm-group-dialog[open], dialog.halm-stream[open]")) return;
       if (this.expanded && !this.nativeFullscreen) this.closeFullscreen();
       else if (this.large && !this.expanded) this.setLarge(false);
     };
@@ -197,6 +204,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
         { name: "close_details", default: DEFAULTS.close_details, selector: { select: {
           mode: "dropdown", options: closeModes(),
         } } },
+        tvCardGroup.fields([{ name: "tv_guide_id", selector: { text: {} } }]),
       ],
       computeLabel: (field, localize) => {
         // The native form provides its current localizer when it renders the field.
@@ -208,9 +216,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
         if (field.name === "target_mode") field.selector.select.options = targetModes(localize);
         if (field.name === "close_details") field.selector.select.options = closeModes(localize);
         if (field.name === "default_player" && field.selector.select) field.selector.select.options = destinationOptions(localize);
-        return text(`option_${field.name}`, localize);
+        return tvCardGroup.formText(field, localize, hass, "option") || text(`option_${field.name}`, localize);
       },
-      computeHelper: (field, localize) => text(`help_${field.name}`, localize),
+      computeHelper: (field, localize) => field.type === "expandable" ? undefined :
+        tvCardGroup.formText(field, localize, hass, "help") || text(`help_${field.name}`, localize),
     };
   }
 
@@ -221,18 +230,23 @@ class HaListManagerTvGuideCard extends HTMLElement {
       || Boolean(config.start_collapsed) !== this.config.start_collapsed;
     const closeDetails = config.close_details ?? (config.close_after_tune === true ? "tune" : DEFAULTS.close_details);
     this.config = { ...DEFAULTS, ...config, close_details: closeDetails };
+    tvCardGroup.update(this);
     this.toggleAttribute("data-hide-header", this.config.hide_header_in_panel_and_fullscreen === true);
     this.toggleAttribute("data-striped-rows", this.config.alternate_row_colors !== false);
     this.toggleAttribute("data-highlight-favorites", this.config.highlight_favorites !== false);
     if (restoreCollapse) this.restoreCollapse();
-    if (this.large && !this.config.icon_expand) this.setLarge(false, false);
+    if (this.large && !this.config.icon_expand && this.linkedGuideMode !== "large") this.setLarge(false, false);
+    if (previous.tv_guide_id !== this.config.tv_guide_id) this.applyGuideLink();
     this._render();
     if (this.isConnected && (previous.target_mode !== this.config.target_mode ||
         previous.default_player !== this.config.default_player ||
         previous.show_last_requested !== this.config.show_last_requested)) void this.loadRequestedStation();
   }
 
-  set preview(active) { this.toggleAttribute("data-edit-preview", Boolean(active)); }
+  set preview(active) {
+    this.toggleAttribute("data-edit-preview", Boolean(active));
+    tvCardGroup.update(this);
+  }
 
   get collapseKey() {
     return `${ELEMENT}:${this._hass?.user?.id || ""}:${location.pathname}:${this.config.title || ""}:collapsed`;
@@ -252,7 +266,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const previous = this._hass;
     this._hass = hass;
     const userChanged = !previous || previous.user?.id !== hass.user?.id;
-    if (userChanged) this.restoreCollapse();
+    if (userChanged && this.linkedGuideMode !== "normal") this.restoreCollapse();
     if (previous && (previous.connection !== hass.connection || previous.user?.id !== hass.user?.id)) {
       this.programmeWatchlist?.startup?.controller.abort();
       this.liveDestinations = [];
@@ -273,8 +287,26 @@ class HaListManagerTvGuideCard extends HTMLElement {
     } else if (translated || userChanged) this._render();
   }
 
-  connectedCallback() {
-    if (this.textSize !== DEFAULT_TEXT_SIZE) this.style.setProperty("--tv-text-scale", TEXT_SCALES[this.textSize]);
+  get connectedWhileHidden() { return tvCardGroup.hidesInDashboard(this); }
+
+  // The remote mounts the same guide dialogs without starting a second timeline.
+  openStandaloneProgramme(root, picker, hass, hit, trigger, target, canTune) {
+    const lifetime = new AbortController();
+    this.standaloneProgramme = { lifetime, trigger, destination: target ? `target:${target.id}` : "", canTune };
+    this._hass = hass;
+    this.style.display = "contents";
+    picker.addEventListener("close", () => this.remove(), { once: true, signal: lifetime.signal });
+    root.append(this);
+    this.showProgramme(hit.station, hit.programme, trigger);
+  }
+
+  closeStandaloneWhenIdle() {
+    if (!this.standaloneProgramme || !this.isConnected || this.dialog.open || this.searchDialog.open || this.favoriteConfirmDialog.open) return;
+    this.remove();
+    this.standaloneProgramme.trigger?.focus({ preventScroll: true });
+  }
+
+  initDialogs() {
     if (!this.frame) {
       const dialogs = globalThis.HaListManagerDialogSections;
       this.shadowRoot.innerHTML = `<style>${dialogs.confirmationIconStyles()}${STYLE}${dialogs.confirmationDialogStyles(".guide-favorite-confirm")}</style><ha-card><div class="frame"></div></ha-card><dialog></dialog><dialog class="guide-search-dialog"></dialog><dialog class="guide-favorites-dialog"></dialog><dialog class="guide-favorite-confirm" role="alertdialog" aria-labelledby="tv-favorite-confirm-heading" aria-describedby="tv-favorite-confirm-message"></dialog>`;
@@ -317,6 +349,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
           target?.focus({ preventScroll: true });
         }
         this.unlockModalScroll();
+        this.closeStandaloneWhenIdle();
       });
       this.favoritesDialog.addEventListener("close", () => {
         if (this.favoritesDialog.open) return;
@@ -336,6 +369,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
           confirmation.trigger.focus({ preventScroll: true });
         }
         confirmation?.resolve(returnValue === "remove");
+        this.closeStandaloneWhenIdle();
       });
       for (const type of ["pointerover", "pointerout", "focusin", "focusout"]) {
         this.frame.addEventListener(type, event => this.trackProgrammeHighlight(event));
@@ -356,8 +390,28 @@ class HaListManagerTvGuideCard extends HTMLElement {
         this.guideTrigger?.focus({ preventScroll: true });
         this.unlockModalScroll();
         if (this.favoritesDialog.open && this.guideFavorites?.dirty) void this.loadGuideFavorites(this.guideFavorites);
+        this.closeStandaloneWhenIdle();
       });
     }
+  }
+
+  connectedCallback() {
+    this.initDialogs();
+    if (this.standaloneProgramme) {
+      this.frame.closest("ha-card").hidden = true;
+      this.clockTimer = setInterval(() => {
+        if (document.hidden) return;
+        const now = Date.now() / 1000;
+        this.updateProgrammeTiming(now);
+        if (this.searchDialog.open && this.guideSearch?.timingUntil <= now) this.updateSearchTiming(now);
+      }, 1_000);
+      return;
+    }
+    tvCardGroup.update(this);
+    this.guideViewPath = location.pathname;
+    window.addEventListener("location-changed", this.onGuideLocation);
+    window.addEventListener("popstate", this.onGuideLocation);
+    if (this.textSize !== DEFAULT_TEXT_SIZE) this.style.setProperty("--tv-text-scale", TEXT_SCALES[this.textSize]);
     document.addEventListener("visibilitychange", this.onVisible);
     document.addEventListener("fullscreenchange", this.onFullscreen);
     document.addEventListener("keydown", this.onKeydown);
@@ -369,9 +423,21 @@ class HaListManagerTvGuideCard extends HTMLElement {
     this.updatePanelHeight();
     this.clockTimer = setInterval(() => { if (!document.hidden) this.tick(); }, 1_000);
     if (this._hass) this.start();
+    this.applyGuideLink();
   }
 
   disconnectedCallback() {
+    if (this.standaloneProgramme) {
+      this.standaloneProgramme.lifetime.abort();
+      this.programmeWatchlist?.startup?.controller.abort();
+      clearInterval(this.clockTimer);
+      this.dialog?.close();
+      this.searchDialog?.close();
+      this.favoriteConfirmDialog?.close();
+      this.unlockModalScroll();
+      return;
+    }
+    tvCardGroup.disconnect(this);
     this.programmeWatchlist?.startup?.controller.abort();
     ++this.request;
     this.day = null;
@@ -385,6 +451,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
     document.removeEventListener("visibilitychange", this.onVisible);
     document.removeEventListener("fullscreenchange", this.onFullscreen);
     document.removeEventListener("keydown", this.onKeydown);
+    window.removeEventListener("location-changed", this.onGuideLocation);
+    window.removeEventListener("popstate", this.onGuideLocation);
     window.removeEventListener("resize", this.onResize);
     window.visualViewport?.removeEventListener("resize", this.onResize);
     window.visualViewport?.removeEventListener("scroll", this.onLargeViewportScroll);
@@ -395,6 +463,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     this.favoritesDialog?.close();
     this.favoriteConfirmDialog?.close();
     this.unlockModalScroll();
+    this.linkedGuideMode = this.linkedGuideScroll = this.linkedGuideCollapsed = null;
     this.closeFullscreen(false);
     this.setLarge(false, false);
     globalThis.HaListManagerFrontendRefresh?.detach(this);
@@ -433,6 +502,13 @@ class HaListManagerTvGuideCard extends HTMLElement {
 
   updatePanelHeight() {
     const timeline = this.frame?.querySelector(".timeline");
+    if (this.position?.pending && timeline?.clientWidth) {
+      timeline.scrollLeft = this.position.left;
+      timeline.scrollTop = this.position.top;
+      // The old day's grid stays visible while new listings load. Keep the
+      // original offsets pending until the new grid can restore them too.
+      this.position.pending = this.dataDay !== this.day;
+    }
     if (this.pendingJump && this.dataDay === this.day && this.data && timeline?.clientWidth) {
       const timeOffset = (this.anchorTime() - this.data.start) * this.hourWidth / 3600;
       const centerOffset = this.view === "now" ? this.timelineCenterOffset(timeline) : 0;
@@ -625,6 +701,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
   }
 
   click(event) {
+    if (tvCardGroup.handleClick(this, event)) return;
     if (event.target === this.dialog) { this.dialog.close(); return; }
     if (event.target === this.searchDialog) { this.searchDialog.close(); return; }
     if (event.target === this.favoritesDialog) { this.favoritesDialog.close(); return; }
@@ -773,8 +850,48 @@ class HaListManagerTvGuideCard extends HTMLElement {
     this.modalTimelinePosition = null;
   }
 
+  applyGuideLink() {
+    if (!this.isConnected || this.guideViewPath !== location.pathname || this.hasAttribute("data-edit-preview")) return;
+    const requested = globalThis.HaListManagerWatchlistStreaming.guideMode(this.config.tv_guide_id);
+    const next = requested === "normal" && tvCardGroup.hidesInDashboard(this) ? "large" : requested;
+    const previous = this.linkedGuideMode;
+    if (next === previous) return;
+    this.linkedGuideMode = null;
+    this.linkedGuideScroll = false;
+    if (previous === "large") this.setLarge(false);
+    if (previous === "fullscreen") void this.closeFullscreen();
+    if (previous === "normal") {
+      this.collapsed = this.linkedGuideCollapsed;
+      this._render();
+    }
+    if (!next) return;
+    this.linkedGuideMode = next;
+    if (next === "fullscreen") {
+      if (this.large) this.setLarge(false);
+      if (!this.expanded) void this.openFullscreen({ native: false });
+    } else {
+      if (this.expanded) void this.closeFullscreen();
+      if (next === "large") this.setLarge(true);
+      else {
+        this.setLarge(false);
+        this.linkedGuideCollapsed = this.collapsed;
+        this.collapsed = false;
+        this.linkedGuideScroll = true;
+        this._render();
+      }
+    }
+  }
+
+  closeGuideLink(mode) {
+    if (this.linkedGuideMode !== mode) return;
+    this.linkedGuideMode = null;
+    globalThis.HaListManagerWatchlistStreaming.clearGuideLink(this.config.tv_guide_id);
+  }
+
   setLarge(active, render = true) {
     if (Boolean(this.large) === active) return;
+    this.preserveTimelinePosition();
+    if (!active) this.closeGuideLink("large");
     this.large = active;
     if (active) {
       this.largeScrollPositions = this.dashboardScrollers().map(element =>
@@ -802,6 +919,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
       document.removeEventListener("transitionend", this.onResize, true);
     }
     this.toggleAttribute("data-large", active);
+    tvCardGroup.syncVisibility(this);
     if (render) this._render();
     if (!active) {
       for (const { element, left, top } of this.largeScrollPositions || []) {
@@ -812,13 +930,19 @@ class HaListManagerTvGuideCard extends HTMLElement {
     }
   }
 
-  async openFullscreen() {
+  async openFullscreen({ grouped = false, native = true } = {}) {
+    if (!grouped) {
+      const transition = tvCardGroup.fullscreen(this, true, { native });
+      if (transition) return transition;
+    }
+    this.preserveTimelinePosition();
     this.fullscreenScrollPositions = this.dashboardScrollers().map(element =>
       ({ element, left: element.scrollLeft, top: element.scrollTop }));
     this.expanded = true;
     this.toggleAttribute("data-fullscreen", true);
+    tvCardGroup.syncVisibility(this);
     this._render();
-    if (!this.requestFullscreen) return;
+    if (grouped || !native || !this.requestFullscreen) return;
     try {
       await this.requestFullscreen();
       if (!this.isConnected || !this.expanded) {
@@ -827,12 +951,19 @@ class HaListManagerTvGuideCard extends HTMLElement {
     } catch { /* The card can still fill the viewport inside Home Assistant. */ }
   }
 
-  async closeFullscreen(render = true) {
+  async closeFullscreen(render = true, { grouped = false } = {}) {
+    if (!grouped) {
+      const transition = tvCardGroup.fullscreen(this, false, { render });
+      if (transition) return transition;
+    }
     if (!this.expanded) return;
+    this.preserveTimelinePosition();
+    this.closeGuideLink("fullscreen");
     const positions = this.fullscreenScrollPositions;
     const nativeExit = this.ownsFullscreen() ? document.exitFullscreen().catch(() => {}) : null;
     this.expanded = this.nativeFullscreen = false;
     this.removeAttribute("data-fullscreen");
+    tvCardGroup.syncVisibility(this);
     if (!render) {
       this.fullscreenScrollPositions = null;
       return;
@@ -883,6 +1014,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
     this.guideTrigger = trigger;
     const t = key => escape(this.t(key));
     const w = key => escape(this.wt(key));
+    const standalone = this.standaloneProgramme;
+    const liveAction = channel.feed && (standalone
+      ? (standalone.canTune?.(channel) ?? true)
+      : this.liveDestinations?.length || this.config.target_mode === "fixed");
     const countries = this.programmeCountries(programme.countries);
     const metadata = [programme.year, programme.genres?.join(", "), countries].filter(Boolean).join(" · ");
     const airDate = this.formatDate(programme.start);
@@ -901,7 +1036,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
       </div></div></div>
       <button type="button" data-action="watchlist-back" class="square" aria-label="${w("back")}" title="${w("back")}" hidden>${icon("mdi:arrow-left")}</button>
       <h3 id="tv-watchlist-page" tabindex="-1" hidden></h3>
-      <div class="programme-actions">${channel.feed && (this.liveDestinations?.length || this.config.target_mode === "fixed") ? `<button type="button" data-action="guide-live"
+      <div class="programme-actions">${liveAction ? `<button type="button" data-action="guide-live"
         aria-label="${escape(this.t("live_station", { station: channel.name }))}" title="${escape(this.t("live_station", { station: channel.name }))}">
         ${icon("mdi:television-play")}<span>${t("live_open")}</span></button>` : ""}
       <button type="button" data-action="close-details" class="square" aria-label="${t("close")}">${icon("mdi:close")}</button></div></header>
@@ -917,7 +1052,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
         ${programme.image ? `<img class="programme-preview" src="${escape(programme.image)}" alt="" referrerpolicy="no-referrer">` : ""}
         ${programme.subtitle ? `<strong>${escape(programme.subtitle)}</strong>` : ""}
         ${programme.description ? `<p>${escape(programme.description)}</p>` : `<p class="meta">${t("no_description")}</p>`}
-        ${searchHit ? `<button type="button" data-action="guide-search-jump" data-from-details>${t("show_in_programme")}</button>` : ""}</div>
+        ${searchHit && !standalone ? `<button type="button" data-action="guide-search-jump" data-from-details>${t("show_in_programme")}</button>` : ""}</div>
         <section class="programme-watchlist" aria-label="${w("title")}">
           <h3>${w("title")}</h3>
           <form class="watchlist-search">
@@ -945,6 +1080,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
     if (!state || state.page !== "programme" || state.loadingLive || state.tuning) return;
     const status = this.dialog.querySelector(".guide-live-status");
     const button = this.dialog.querySelector("[data-action=guide-live]");
+    if (this.standaloneProgramme && !isProgrammeLive(this.detailProgramme)) {
+      button.hidden = true;
+      return;
+    }
     state.loadingLive = true;
     button.setAttribute("aria-busy", "true");
     let destinations = this.liveDestinations || [];
@@ -957,7 +1096,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
     }
     if (!this.activeWatchlist(state) || state.page !== "programme") return;
     state.liveChoices = destinations.filter(item => item.available !== false);
-    const configured = liveDestination(this.config.default_player, state.liveChoices);
+    const standalone = this.standaloneProgramme;
+    const configured = liveDestination(standalone?.destination || this.config.default_player, state.liveChoices);
     if (this.config.target_mode === "fixed") {
       if (!configured) {
         this.setLiveStatus(status, this.t("live_target_unavailable"), true);
@@ -973,7 +1113,8 @@ class HaListManagerTvGuideCard extends HTMLElement {
     }
     let remembered;
     try { remembered = localStorage.getItem(LIVE_PLAYER_KEY); } catch { /* Storage is optional. */ }
-    const player = configured || liveDestination(remembered, available) || (available.length === 1 ? available[0] : null);
+    const player = standalone ? configured
+      : configured || liveDestination(remembered, available) || (available.length === 1 ? available[0] : null);
     const w = key => escape(this.wt(key));
     const section = this.dialog.querySelector(".guide-live");
     section.innerHTML = `<form class="guide-live-form">
@@ -1005,6 +1146,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
     if (this.programmeWatchlist?.page !== "live") return;
     const player = this.programmeWatchlist.liveChoices?.find(item => item.id === form.elements.player.value);
     const status = form.querySelector("[role=status]");
+    if (this.standaloneProgramme && !isProgrammeLive(this.detailProgramme)) {
+      this.setLiveStatus(status, this.t("live_programme_ended"), true);
+      return;
+    }
     if (!player) {
       this.setLiveStatus(status, this.t("live_target_unavailable"), true);
       return;
@@ -1059,7 +1204,9 @@ class HaListManagerTvGuideCard extends HTMLElement {
         this.setLiveStatus(status, this.t("startup_cancelled"));
         return;
       }
-      try { localStorage.setItem(LIVE_PLAYER_KEY, player.id); } catch { /* Storage is optional. */ }
+      if (!this.standaloneProgramme) {
+        try { localStorage.setItem(LIVE_PLAYER_KEY, player.id); } catch { /* Storage is optional. */ }
+      }
       this.setLiveStatus(status);
       if (state.page !== page) return;
       const { action, source } = result || {};
@@ -1102,6 +1249,10 @@ class HaListManagerTvGuideCard extends HTMLElement {
 
   updateProgrammeTiming(now = Date.now() / 1000) {
     if (!this.detailProgramme || !this.dialog.open) return;
+    const liveButton = this.standaloneProgramme && this.dialog.querySelector("[data-action=guide-live]");
+    if (liveButton) {
+      liveButton.hidden = this.programmeWatchlist.page !== "programme" || !isProgrammeLive(this.detailProgramme, now);
+    }
     const { start, end } = this.detailProgramme;
     const label = this.dialog.querySelector(".programme-timing");
     const key = now < start ? "starts_in" : "time_remaining";
@@ -1575,7 +1726,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
           ${programme.subtitle ? `<span>${escape(programme.subtitle)}</span>` : ""}
           <small>${escape(`${station.name} · ${date} · ${this.range(programme)}`)}<span class="guide-search-timing"></span></small></span>
       </button>
-      <button type="button" data-action="guide-search-jump" data-index="${index}">${escape(this.t("show_in_programme"))}</button>
+      ${this.standaloneProgramme ? "" : `<button type="button" data-action="guide-search-jump" data-index="${index}">${escape(this.t("show_in_programme"))}</button>`}
     </article>`;
   }
 
@@ -1877,7 +2028,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
     this.dialog.querySelector("[data-action=watchlist-back]").hidden = programme;
     this.dialog.querySelector("[data-action=watchlist-back]").disabled = state.saving || Boolean(state.tuning);
     const liveButton = this.dialog.querySelector("[data-action=guide-live]");
-    if (liveButton) liveButton.hidden = !programme;
+    if (liveButton) liveButton.hidden = !programme || Boolean(this.standaloneProgramme && !isProgrammeLive(this.detailProgramme));
     const heading = this.dialog.querySelector("#tv-watchlist-page");
     heading.hidden = programme;
     heading.textContent = programme ? "" : results ? this.wt("title")
@@ -2108,15 +2259,21 @@ class HaListManagerTvGuideCard extends HTMLElement {
         }).join("")}</div></div>`).join("")}</div></div>${empty}`;
   }
 
+  preserveTimelinePosition() {
+    // A hidden dashboard wrapper can reset the timeline's offsets to zero.
+    // Preserve the last visible offsets until a visible timeline restores them.
+    if (this.position?.pending) return;
+    const timeline = this.frame?.querySelector(".timeline");
+    if (timeline?.clientWidth) {
+      this.position = { left: timeline.scrollLeft, top: timeline.scrollTop, pending: true };
+    }
+  }
+
   _render(reset = false, keepDashboardScroll = false) {
     if (!this.frame || !this._hass || !this.day) return;
     const t = key => escape(this.t(key));
-    const old = this.frame.querySelector(".timeline");
     if (reset) this.position = null;
-    else if (old) this.position = {
-      left: old.clientWidth ? old.scrollLeft : this.position?.left ?? 0,
-      top: old.clientWidth ? old.scrollTop : this.position?.top ?? 0,
-    };
+    else this.preserveTimelinePosition();
     const dashboard = keepDashboardScroll ? this.dashboardScrollers().map(element =>
       ({ element, top: element.scrollTop, left: element.scrollLeft })) : [];
     const active = this.shadowRoot.activeElement;
@@ -2127,9 +2284,12 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const collapsed = collapsible && this.collapsed;
     this.toggleAttribute("data-collapsed", Boolean(collapsed));
     const full = this.expanded ? "close_fullscreen" : "fullscreen";
-    const fullscreenButton = this.config.show_expand ? `<button type="button" class="square fullscreen-button" data-action="fullscreen"
+    const fullscreenButton = this.config.show_expand || this.expanded ? `<button type="button" class="square fullscreen-button" data-action="fullscreen"
         title="${t(full)}" aria-label="${t(full)}" aria-pressed="${Boolean(this.expanded)}">${icon(this.expanded ? "mdi:fullscreen-exit" : "mdi:fullscreen")}</button>` : "";
     const large = this.large ? "close_large" : "open_large";
+    const switcher = tvCardGroup.controls(this, collapsed);
+    const hiddenHeading = !collapsed && this.config.hide_header_in_panel_and_fullscreen
+      && (this.expanded || (this.hasAttribute("data-panel") && !this.large));
     const firstDay = this.dateRange?.first || this.dateAtOffset(-2);
     const lastDay = this.dateRange?.last || this.dateAtOffset(7);
     const minDay = this.day < firstDay ? this.day : firstDay;
@@ -2145,12 +2305,12 @@ class HaListManagerTvGuideCard extends HTMLElement {
     const brandIcon = icon(this.config.title_icon || ICON);
     this.toggleAttribute("data-logo-only", this.config.station_display === "logo");
     this.hoveredProgramme = this.focusedProgramme = this.highlightedRow = null;
-    this.frame.innerHTML = `<header class="card-header">
-      <div class="brand">${this.config.icon_expand
+    const leading = `<div class="brand">${this.config.icon_expand || this.large
         ? `<button type="button" class="brand-icon" data-action="large" title="${t(large)}" aria-label="${t(large)}" aria-pressed="${Boolean(this.large)}">${brandIcon}</button>`
         : `<span class="brand-icon">${brandIcon}</span>`}
-        <h2 class="brand-heading">${collapsible ? `<button type="button" class="brand-title" data-action="collapse" aria-expanded="${!collapsed}">${title}</button>` : title}</h2></div>
-      ${fullscreenButton}
+        <h2 class="brand-heading">${collapsible ? `<button type="button" class="brand-title" data-action="collapse" aria-expanded="${!collapsed}">${title}</button>` : title}</h2></div>`;
+    this.frame.innerHTML = `<header class="card-header${switcher ? " halm-group-header" : ""}" ${hiddenHeading ? "data-halm-group-hide-title" : ""}>
+      ${tvCardGroup.header(leading, switcher, fullscreenButton)}
     </header>${collapsed ? "" : `<div class="controls">
       <div class="quick-controls">
         <button type="button" data-view="now" aria-pressed="${this.view === "now"}">${t("now")}</button>
@@ -2161,7 +2321,7 @@ class HaListManagerTvGuideCard extends HTMLElement {
           <button type="button" class="square" data-action="zoom-out" title="${t("zoom_out")}" aria-label="${t("zoom_out")}" ${this.zoom === 0 || !canZoom ? "disabled" : ""}>${icon("mdi:magnify-minus-outline")}</button>
           <button type="button" class="square" data-action="zoom-in" title="${t("zoom_in")}" aria-label="${t("zoom_in")}" ${this.zoom === HOUR_WIDTHS.length - 1 || !canZoom ? "disabled" : ""}>${icon("mdi:magnify-plus-outline")}</button>
         </div>
-        ${fullscreenButton ? `<div class="toolbar-fullscreen">${fullscreenButton}</div>` : ""}
+        ${!switcher && fullscreenButton ? `<div class="toolbar-fullscreen">${fullscreenButton}</div>` : ""}
       </div>
       <div class="date-controls">
         <div class="date-nav">
@@ -2178,10 +2338,6 @@ class HaListManagerTvGuideCard extends HTMLElement {
     </div><div class="body"><p class="guide-jump-status" role="status"></p>${this.renderProgramme()}</div>`}`;
     this.nowLine = this.frame.querySelector(".now-line");
     this.updateClock(Date.now() / 1000, true);
-    if (this.position) {
-      const current = this.frame.querySelector(".timeline");
-      if (current) { current.scrollLeft = this.position.left; current.scrollTop = this.position.top; }
-    }
     const button = buttonKey && [...this.frame.querySelectorAll("button")].find(node =>
       (node.dataset.action === buttonKey || node.dataset.view === buttonKey) && node.getClientRects().length);
     const focus = (active?.matches("[data-day]") || (button?.disabled && button.closest(".date-nav")))
@@ -2193,10 +2349,19 @@ class HaListManagerTvGuideCard extends HTMLElement {
     }
     this.updatePanelHeight();
     this.locateProgramme();
+    if (this.linkedGuideScroll) {
+      this.linkedGuideScroll = false;
+      const previous = this.style.scrollMarginTop;
+      const header = globalThis.HaListManagerCardViewport.largeView(this).header;
+      this.style.scrollMarginTop = `${Math.max(0, header?.getBoundingClientRect().bottom || 0)}px`;
+      this.scrollIntoView({ block: "start" });
+      this.style.scrollMarginTop = previous;
+    }
   }
 }
 
 const STYLE = `
+  ${tvCardGroup.styles}
   :host{display:block;--tv-accent:var(--primary-color,#03a9f4);--tv-muted:var(--secondary-text-color);
     --tv-safe-top:max(env(safe-area-inset-top,0px),var(--safe-area-inset-top,0px));
     --tv-safe-right:max(env(safe-area-inset-right,0px),var(--safe-area-inset-right,0px));
@@ -2213,6 +2378,7 @@ const STYLE = `
   :host([data-fullscreen]){position:fixed;inset:0;z-index:1000;box-sizing:border-box;background:var(--tv-surface);
     padding:var(--tv-safe-top) var(--tv-safe-right) var(--tv-safe-bottom) var(--tv-safe-left)}
   :host([data-fullscreen]) ha-card{height:100%;border-radius:0}
+  :host([data-fullscreen]) ha-card:has(.halm-group-header){border:0}
   :host([data-large]) ha-card,:host([data-large]) .frame,:host([data-fullscreen]) .frame{height:100%}
   /* Firefox can miss a :has() style update when the panel body first renders. */
   :host([data-panel]:not([data-fullscreen],[data-large],[data-collapsed])) .frame{height:var(--tv-panel-height,auto)}
@@ -2226,9 +2392,9 @@ const STYLE = `
   button:focus-visible,input:focus-visible,.timeline:focus-visible{outline:2px solid var(--tv-accent);outline-offset:2px}
   header,.brand,.controls{display:flex;align-items:center;gap:10px}
   .card-header{justify-content:space-between;min-height:74px;padding:12px 14px;border-bottom:1px solid var(--tv-border)}
-  :host([data-collapsed]) .card-header{height:74px;border-bottom:0}
+  :host([data-collapsed]) .card-header:not(.halm-group-header){height:74px;border-bottom:0}
   .toolbar-fullscreen{display:none}
-  :host([data-hide-header]:is([data-fullscreen],[data-panel]:not([data-large])):not([data-collapsed])) .card-header{display:none}
+  :host([data-hide-header]:is([data-fullscreen],[data-panel]:not([data-large])):not([data-collapsed])) .card-header:not(.halm-group-header){display:none}
   :host([data-hide-header]:is([data-fullscreen],[data-panel]:not([data-large])):not([data-collapsed])) .toolbar-fullscreen{display:flex}
   .brand{min-width:0;flex:1;gap:8px}
   .brand>.brand-icon{display:grid;place-items:center;width:35px;height:35px;min-height:0;flex:0 0 35px;

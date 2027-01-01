@@ -82,7 +82,7 @@ class Tmdb:
     def __init__(self, hass, token, language):
         self.session = async_get_clientsession(hass)
         self.token = token
-        self.language = "de-DE" if language == "de" else "en-US"
+        self.language = {"de": "de-DE", "en": "en-US"}.get(language, language or "en-US")
 
     async def get(self, path, *, missing_ok=False, **params):
         if not self.token:

@@ -147,6 +147,11 @@ def upgrade_search_suggestions(connection):
         connection.execute("ALTER TABLE link_item_details ADD COLUMN search_suggestions_json TEXT NOT NULL DEFAULT '[]'")
 
 
+def upgrade_entity_value(connection):
+    if not any(row[1] == "show_entity_value" for row in connection.execute("PRAGMA table_info(link_item_details)")):
+        connection.execute("ALTER TABLE link_item_details ADD COLUMN show_entity_value INTEGER NOT NULL DEFAULT 0 CHECK(show_entity_value IN (0,1))")
+
+
 def upgrade_check_policy(connection):
     if not any(row[1] == "link_check_disabled" for row in connection.execute("PRAGMA table_info(lists)")):
         connection.execute("ALTER TABLE lists ADD COLUMN link_check_disabled "
@@ -240,7 +245,7 @@ def _require_list(connection, list_id):
 ENTRY_SELECT = """
     SELECT i.id, i.list_id, i.name AS title, i.description AS note, i.url,
            i.category_id, i.category AS stored_category, i.position, i.created_at, d.url_key, d.icon, d.color, d.pinned,
-           d.check_mode, d.check_result, d.search_suggestions_json
+           d.check_mode, d.check_result, d.search_suggestions_json, d.show_entity_value
     FROM list_items i JOIN link_item_details d ON d.item_id = i.id
 """
 
@@ -272,6 +277,7 @@ def library(connection, database, list_id):
         entry.pop("url_key")
         entry["check_result"] = json.loads(row["check_result"]) if row["check_result"] else None
         entry["search_suggestions"] = json.loads(entry.pop("search_suggestions_json"))
+        entry["show_entity_value"] = bool(entry["show_entity_value"])
         stored_name = entry.pop("stored_category") or ""
         category_id = entry["category_id"]
         category = categories_by_name.get(category_names.get(category_id) if category_id else stored_name.casefold())
@@ -393,13 +399,14 @@ def save_entry(connection, database, list_id, entry_id, draft, allow_duplicate, 
         """, (*values, entry_id, list_id, stamp, list_id))
     check_mode = "no" if internal else draft.get("check_mode", previous["check_mode"] if previous else "default")
     check_result = previous["check_result"] if previous and previous["url"] == url else None
+    show_value = bool(draft.get("show_entity_value", previous["show_entity_value"] if previous else False))
     connection.execute("""
-        INSERT INTO link_item_details(item_id, url_key, icon, color, check_mode, check_result, search_suggestions_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO link_item_details(item_id, url_key, icon, color, check_mode, check_result, search_suggestions_json, show_entity_value)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(item_id) DO UPDATE SET url_key=excluded.url_key, icon=excluded.icon, color=excluded.color,
             check_mode=excluded.check_mode, check_result=excluded.check_result,
-            search_suggestions_json=excluded.search_suggestions_json
-    """, (entry_id, key, icon, color, check_mode, check_result, suggestions))
+            search_suggestions_json=excluded.search_suggestions_json, show_entity_value=excluded.show_entity_value
+    """, (entry_id, key, icon, color, check_mode, check_result, suggestions, int(show_value)))
     label_ids = database._list_context_label_ids(
         connection, "list_item_labels", "item_id", entry_id, draft["label_ids"], list_id
     )

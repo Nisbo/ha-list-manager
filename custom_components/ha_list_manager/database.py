@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from . import links, watchlist
+from . import links, shopping_debug, watchlist
 from .localization import async_use_language, text as localized_text
 from .const import (
     DATABASE_SCHEMA_VERSION,
@@ -224,6 +224,29 @@ class HaListManagerDatabase:
     async def async_overview_statistics(self) -> dict[str, int]:
         """Return aggregate values used by the administration overview."""
         return await self._async_run(self._overview_statistics)
+
+    async def async_shopping_debug_token(self, list_id: str) -> str | None:
+        return await self._async_run(self._shopping_debug_token, list_id)
+
+    def _shopping_debug_token(self, list_id: str) -> str | None:
+        with self._connect() as connection:
+            return shopping_debug.token(connection, list_id)
+
+    async def async_shopping_debug_record(self, list_id, user_id, token, entry):
+        return await self._async_run(self._shopping_debug_record, list_id, user_id, token, entry)
+
+    def _shopping_debug_record(self, list_id, user_id, token, entry):
+        with self._connect() as connection:
+            return shopping_debug.record(connection, list_id, user_id, token, entry, self._now())
+
+    async def async_shopping_debug_manage(self, list_id, action, entry_id, offset, entry_ids=None):
+        return await self._async_run(self._shopping_debug_manage, list_id, action, entry_id, offset, entry_ids)
+
+    def _shopping_debug_manage(self, list_id, action, entry_id, offset, entry_ids=None):
+        with self._connect() as connection:
+            if not connection.execute("SELECT id FROM lists WHERE id = ? AND list_type = 'shopping'", (list_id,)).fetchone():
+                raise ListNotFoundError(list_id)
+            return shopping_debug.manage(connection, list_id, action, entry_id, offset, entry_ids)
 
     async def async_list_label_filters(self, user_id, list_id):
         """Return only the current user's saved filters for this list."""
@@ -878,10 +901,29 @@ class HaListManagerDatabase:
         return record, before, True
 
     async def async_create_item_action_chip(
-        self, list_id: str, name: str, product_id: str | None = None,
+        self, list_id: str, name: str, product_id: str | None = None, category_id: str | None = None,
+        *, create_only: bool = False,
     ) -> tuple[ChipRecord, bool]:
         """Create a list-local quick chip without replacing an existing one."""
-        return await self._async_run(self._create_item_action_chip, list_id, name, product_id)
+        if category_id is not None:
+            return await self._async_run(self._create_categorized_item_chip, list_id, name, product_id, category_id, create_only)
+        return await self._async_run(self._create_item_action_chip, list_id, name, product_id, create_only)
+
+    def _create_categorized_item_chip(self, list_id, name, product_id, category_id, create_only):
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if product_id is None:
+                # This shortcut uses an exact name rule, with no product catalog entry.
+                chip, created = self._create_item_action_chip(list_id, name, None, connection=connection, create_only=True)
+                self._create_item_action_rule(list_id, name, category_id, connection=connection)
+                return chip, created
+            self._require_product(connection, product_id)
+            product = connection.execute("SELECT name FROM products WHERE id = ?", (product_id,)).fetchone()
+            chip, created = self._create_item_action_chip(list_id, product["name"][:100], product_id, create_only, connection=connection)
+            if chip.product_id != product_id:
+                raise ValueError(localized_text("actions.chip_product_conflict"))
+            self._remember_item_product_category(connection, list_id, product_id, category_id)
+            return chip, created
 
     async def async_create_item_action_rule(
         self, list_id: str, name: str, category_id: str,
@@ -911,7 +953,7 @@ class HaListManagerDatabase:
         return row
 
     def _create_item_action_chip(
-        self, list_id: str, name: str, product_id: str | None,
+        self, list_id: str, name: str, product_id: str | None, create_only: bool = False,
         *, connection: sqlite3.Connection | None = None,
     ) -> tuple[ChipRecord, bool]:
         name = " ".join(name.strip().split())
@@ -933,6 +975,8 @@ class HaListManagerDatabase:
                 (list_id, key),
             ).fetchone()
             if row is not None:
+                if create_only:
+                    raise ValueError(localized_text("actions.chip_name_exists"))
                 return self._chip_record_from_row(row), False
             now, chip_id = self._now(), str(uuid4())
             connection.execute(
@@ -950,14 +994,17 @@ class HaListManagerDatabase:
 
     def _create_item_action_rule(
         self, list_id: str, name: str, category_id: str,
+        *, connection: sqlite3.Connection | None = None,
     ) -> tuple[CategoryRecord, bool]:
         name = " ".join(name.strip().split())
         if not name or len(name) > 100:
             raise ValueError(localized_text("actions.rule_name_length"))
         if "*" in name:
             raise ValueError(localized_text("actions.exact_rule_required"))
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        owns_connection = connection is None
+        with (self._connect() if owns_connection else nullcontext(connection)) as connection:
+            if owns_connection:
+                connection.execute("BEGIN IMMEDIATE")
             target = self._item_action_list(connection, list_id)
             category = connection.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
             if category is None or not (
@@ -2429,7 +2476,10 @@ class HaListManagerDatabase:
                     links.migrate(connection, "link_lists" in tables)
                 links.upgrade_check_fields(connection)
                 links.upgrade_search_suggestions(connection)
+                links.upgrade_entity_value(connection)
                 links.upgrade_check_policy(connection)
+                if version < 27:
+                    shopping_debug.create_schema(connection)
                 violations = connection.execute("PRAGMA foreign_key_check").fetchall()
                 if violations:
                     raise sqlite3.IntegrityError("Database migration produced invalid foreign keys")
@@ -3093,7 +3143,9 @@ CREATE UNIQUE INDEX chips_list_name_unique ON chips(list_id, priority_name) WHER
         links.create_entry_metadata(connection)
         links.upgrade_check_fields(connection)
         links.upgrade_search_suggestions(connection)
+        links.upgrade_entity_value(connection)
         links.upgrade_check_policy(connection)
+        shopping_debug.create_schema(connection)
         self._create_alexa_outbox_schema(connection)
         self._create_label_filters_schema(connection)
         self._create_completed_cleanup_schema(connection)

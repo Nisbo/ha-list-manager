@@ -1,5 +1,7 @@
 """TV destination settings and Home Assistant service requests."""
+import base64
 import re
+import struct
 from unicodedata import normalize
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -14,6 +16,67 @@ ACTION_SERVICES = {
     "cover_stop": ({"cover"}, "stop_cover"),
 }
 MAX_ACTIONS = 12
+MAX_APPS = 24
+MAX_APP_LOGOS = 60
+MAX_APP_LOGO_DATA = 100_000
+APP_LOGO_ID = re.compile(r"[a-f0-9]{32}")
+
+
+def clean_app_logo(record):
+    name = _text(record, "name", 100, True)
+    encoded = _text(record, "data", MAX_APP_LOGO_DATA, True)
+    image = base64.b64decode(encoded, validate=True)
+    if len(image) < 33 or not image.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"):
+        raise ValueError("app_logo")
+    if not all(1 <= size <= 128 for size in struct.unpack_from(">II", image, 16)):
+        raise ValueError("app_logo")
+    return {"name": name, "data": base64.b64encode(image).decode("ascii")}
+
+
+def tv_apps_backup(playback):
+    return {"logos": playback.get("app_logos", {}), "targets": {
+        key: {"entity": target["entity"], "apps": target.get("apps", [])}
+        for key, target in playback["targets"].items()
+    }}
+
+
+def clean_tv_apps_backup(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("apps")
+    logos, targets = payload.get("logos"), payload.get("targets")
+    if (not isinstance(logos, dict) or len(logos) > MAX_APP_LOGOS
+            or not isinstance(targets, dict) or len(targets) > 50):
+        raise ValueError("apps")
+    clean_logos, clean_targets = {}, {}
+    for key, logo in logos.items():
+        if not APP_LOGO_ID.fullmatch(key) or not isinstance(logo, dict):
+            raise ValueError("app_logo")
+        clean_logos[key] = clean_app_logo(logo)
+    for key, target in targets.items():
+        if not APP_LOGO_ID.fullmatch(key) or not isinstance(target, dict):
+            raise ValueError("apps")
+        apps = clean_apps(target.get("apps"))
+        if any(app.get("custom_logo") and app["custom_logo"] not in clean_logos for app in apps):
+            raise ValueError("app_logo")
+        clean_targets[key] = {"entity": _text(target, "entity", 255, True), "apps": apps}
+    return {"logos": clean_logos, "targets": clean_targets}
+
+
+def restore_tv_apps(playback, payload):
+    logos = payload["logos"]
+    targets = {}
+    for key, target in playback["targets"].items():
+        saved = payload["targets"].get(key)
+        if saved and saved["entity"] == target["entity"]:
+            targets[key] = {**target, "apps": saved["apps"]} if saved["apps"] or "apps" in target else target
+        elif "apps" in target:
+            targets[key] = {**target, "apps": [
+                app if app.get("custom_logo") in logos else {k: v for k, v in app.items() if k != "custom_logo"}
+                for app in target["apps"]
+            ]}
+        else:
+            targets[key] = target
+    return {**playback, "targets": targets, "app_logos": logos}
 
 
 def _text(record, key, limit, required=False):
@@ -52,7 +115,34 @@ def clean_target(record, mappings):
             or url.scheme not in {"https", "http"} or not url.hostname or url.username is not None or port == 0
             or "{sender}" in url.netloc or any(char.isspace() or char == "\\" for char in pattern)):
         raise ValueError("pattern")
-    return {**target, "pattern": pattern, "source": _text(record, "source", 255)}
+    apps = clean_apps(record.get("apps", []))
+    return {**target, "pattern": pattern, "source": _text(record, "source", 255), **({"apps": apps} if apps else {})}
+
+
+def clean_apps(rows):
+    if not isinstance(rows, list) or len(rows) > MAX_APPS:
+        raise ValueError("apps")
+    apps = []
+    sources = set()
+    identifiers = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("apps")
+        source = _text(row, "source", 255, True)
+        identifier = _text(row, "id", 32) or uuid4().hex
+        provider = _text(row, "provider", 80)
+        logo = _text(row, "logo", 255)
+        custom_logo = _text(row, "custom_logo", 32)
+        if (source in sources or identifier in identifiers or not re.fullmatch(r"[a-f0-9]{32}", identifier)
+                or (provider and not re.fullmatch(r"(?:[0-9]+|custom-[a-zA-Z0-9_-]+)", provider))
+                or (logo and (not provider or not re.fullmatch(r"/[a-zA-Z0-9_.-]+", logo)))
+                or (custom_logo and not APP_LOGO_ID.fullmatch(custom_logo))):
+            raise ValueError("apps")
+        sources.add(source)
+        identifiers.add(identifier)
+        apps.append({"id": identifier, "source": source, "provider": provider, "logo": logo,
+                     **({"custom_logo": custom_logo} if custom_logo else {})})
+    return apps
 
 
 def _entity(record, key, domains, required=True):

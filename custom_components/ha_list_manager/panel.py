@@ -42,7 +42,7 @@ CARD_FILES = (
     "ha-list-manager-todo-card.js", "ha-list-manager-history-card.js",
     "ha-list-manager-tandoor-card.js", "ha-list-manager-watchlist-card.js",
     "ha-list-manager-tv-guide-card.js", "ha-list-manager-tv-remote-card.js",
-    "ha-list-manager-link-card.js",
+    "ha-list-manager-link-card.js", "ha-list-manager-tv-launcher-card.js",
 )
 
 

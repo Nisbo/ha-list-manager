@@ -1,10 +1,13 @@
+import "./ha-list-manager-watchlist-streaming.js";
 import "./ha-list-manager-frontend-refresh.js";
+import "./ha-list-manager-tv-card-group.js";
 import "./ha-list-manager-dialog-sections.js?v=1.1.0b3-labels";
 import "./ha-list-manager-watchlist-providers.js";
 import "./ha-list-manager-card-viewport.js";
 
 const watchlistViewport = globalThis.HaListManagerCardViewport;
 const API = "ha_list_manager";
+const tvCardGroup = globalThis.HaListManagerTvCardGroup;
 const ELEMENT = "ha-list-manager-watchlist-card";
 const CHANGE_EVENT = "ha_list_manager_watchlist_changed";
 const DEFAULT_CARD_ICON = "mdi:filmstrip-box-multiple";
@@ -59,6 +62,7 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
       else if (this.ready) void this.loadLibrary();
     };
     this.onPageHide = () => this.saveView();
+    this.onWatchlistLocation = () => this.applyWatchlistLink();
     this.onReconnect = () => { if (this.ready) void this.loadLibrary(true); };
     this.onResize = () => {
       this.queueLayout();
@@ -66,7 +70,17 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
     };
     this.onViewportScroll = () => { if (this.large) this.queueLayout(); };
     this.onFullscreenChange = () => {
-      if (this.nativeFullscreen && !this.ownsFullscreen()) this.setFullscreen(false);
+      if (!this.nativeFullscreen || this.ownsFullscreen()) return;
+      if (this.linkedWatchlistMode === "fullscreen") {
+        this.nativeFullscreen = false;
+        this.showFullscreenPopover();
+      } else void this.setFullscreen(false);
+    };
+    this.onFullscreenPopoverToggle = event => {
+      if (event.target !== this || event.newState !== "closed" || !this.fullscreenPopover) return;
+      this.fullscreenPopover = false;
+      if (this.linkedWatchlistMode === "fullscreen") this.showFullscreenPopover();
+      else void this.setFullscreen(false);
     };
     this.onOutsideDropdown = event => {
       for (const dropdown of this.openDropdowns()) {
@@ -114,28 +128,93 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
         { name: "tv_playback", type: "expandable", flatten: true, icon: "mdi:cast", schema: [
           { name: "default_player", selector: { text: {} } },
         ] },
+        tvCardGroup.fields([{ name: "watchlist_id", selector: { text: {} } }]),
       ],
-      computeLabel: (field, localize) => text(field.name === "tv_playback" ? "play_title" : `option_${field.name}`, localize),
-      computeHelper: (field, localize) => field.type === "expandable" ? undefined : text(`help_${field.name}`, localize),
+      computeLabel: (field, localize) => tvCardGroup.formText(field, localize, hass, "option")
+        || text(field.name === "tv_playback" ? "play_title" : `option_${field.name}`, localize),
+      computeHelper: (field, localize) => field.type === "expandable" ? undefined :
+        tvCardGroup.formText(field, localize, hass, "help") || text(`help_${field.name}`, localize),
     };
   }
 
   getCardSize() { return this.isCollapsed() ? 1 : 7; }
   getGridOptions() { return { columns: 12, rows: "auto", min_columns: 6, min_rows: 1 }; }
 
-  set preview(active) { this.toggleAttribute("data-edit-preview", Boolean(active)); }
+  set preview(active) {
+    this.toggleAttribute("data-edit-preview", Boolean(active));
+    tvCardGroup.update(this);
+  }
 
   setConfig(config) {
     const previous = this.config;
     this.config = { ...CARD_DEFAULTS, ...config };
+    tvCardGroup.update(this);
     this.toggleAttribute("data-hide-header", this.config.hide_header_in_panel_and_fullscreen === true);
     if (!this.ready || previous.start_collapsed !== this.config.start_collapsed) {
       this.collapsed = Boolean(this.config.start_collapsed);
     }
-    if (this.large && !this.config.icon_expand) this.setLarge(false);
-    if (this.fullscreen && !this.config.show_expand) void this.setFullscreen(false);
+    if (this.large && !this.config.icon_expand && this.linkedWatchlistMode !== "large") this.setLarge(false);
+    if (this.fullscreen && !this.config.show_expand && this.linkedWatchlistMode !== "fullscreen") void this.setFullscreen(false);
+    if (previous.watchlist_id !== this.config.watchlist_id) this.applyWatchlistLink();
     this.queueLayout();
     if (this.ready) this.render();
+  }
+
+  applyWatchlistLink() {
+    if (!this.isConnected || !this.ready || this.hasAttribute("data-edit-preview")) return;
+    const mode = globalThis.HaListManagerWatchlistStreaming.watchlistMode(this.config.watchlist_id);
+    const previous = this.linkedWatchlistMode;
+    if (mode === previous) return;
+    this.linkedWatchlistMode = null;
+    if (previous === "large") this.setLarge(false);
+    if (previous === "fullscreen") void this.setFullscreen(false);
+    if (previous === "normal" && this.linkedWatchlistScroll?.path === location.pathname) {
+      watchlistViewport.restoreScroll(this.linkedWatchlistScroll.positions);
+    }
+    this.linkedWatchlistScroll = null;
+    if (!mode) return;
+    this.linkedWatchlistMode = mode;
+    if (mode === "fullscreen") {
+      if (this.large) this.setLarge(false);
+      if (!this.fullscreen) void this.setFullscreen(true);
+    } else {
+      if (this.fullscreen) void this.setFullscreen(false);
+      if (mode === "large") this.setLarge(true);
+      else {
+        this.setLarge(false);
+        this.linkedWatchlistScroll = { path: location.pathname, positions: watchlistViewport.captureScroll(this) };
+        this.collapsed = false;
+        this.render();
+        const header = watchlistViewport.largeView(this).header?.getBoundingClientRect();
+        this.style.scrollMarginTop = `${Math.max(0, header?.bottom || 0)}px`;
+        this.scrollIntoView({ block: "start" });
+        this.style.removeProperty("scroll-margin-top");
+      }
+    }
+  }
+
+  closeWatchlistLink(mode) {
+    if (this.linkedWatchlistMode !== mode) return;
+    this.linkedWatchlistMode = null;
+    globalThis.HaListManagerWatchlistStreaming.clearWatchlistLink(this.config.watchlist_id);
+  }
+
+  setLarge(active) {
+    if (!active) this.closeWatchlistLink("large");
+    super.setLarge(active);
+    tvCardGroup.syncVisibility(this);
+  }
+
+  setFullscreen(active, { grouped = false, native = globalThis.navigator?.userActivation?.isActive !== false,
+    topLayer = true } = {}) {
+    if (!grouped) {
+      const transition = tvCardGroup.fullscreen(this, active, { native });
+      if (transition) return transition;
+    }
+    if (!active) this.closeWatchlistLink("fullscreen");
+    const transition = super.setFullscreen(active, { native: !grouped && native, topLayer: !grouped && topLayer });
+    tvCardGroup.syncVisibility(this);
+    return transition;
   }
 
   set hass(hass) {
@@ -152,14 +231,20 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
     }
   }
 
+  get connectedWhileHidden() { return tvCardGroup.hidesInDashboard(this); }
+
   connectedCallback() {
+    tvCardGroup.update(this);
     if (!this.frame) this.mount();
     document.addEventListener("visibilitychange", this.onVisible);
     window.addEventListener("pagehide", this.onPageHide);
+    window.addEventListener("location-changed", this.onWatchlistLocation);
+    window.addEventListener("popstate", this.onWatchlistLocation);
     window.addEventListener("resize", this.onResize);
     window.visualViewport?.addEventListener("resize", this.onResize);
     window.visualViewport?.addEventListener("scroll", this.onViewportScroll);
     document.addEventListener("fullscreenchange", this.onFullscreenChange);
+    this.addEventListener("toggle", this.onFullscreenPopoverToggle);
     document.addEventListener("keydown", this.onEscape);
     document.addEventListener("pointerdown", this.onOutsideDropdown);
     if (typeof ResizeObserver !== "undefined") {
@@ -176,6 +261,7 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
   }
 
   disconnectedCallback() {
+    tvCardGroup.disconnect(this);
     this.saveView();
     this.ready = false;
     this.generation = (this.generation || 0) + 1;
@@ -187,17 +273,21 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
     globalThis.HaListManagerFrontendRefresh?.detach(this);
     document.removeEventListener("visibilitychange", this.onVisible);
     window.removeEventListener("pagehide", this.onPageHide);
+    window.removeEventListener("location-changed", this.onWatchlistLocation);
+    window.removeEventListener("popstate", this.onWatchlistLocation);
     clearTimeout(this.saveTimer);
     window.removeEventListener("resize", this.onResize);
     window.visualViewport?.removeEventListener("resize", this.onResize);
     window.visualViewport?.removeEventListener("scroll", this.onViewportScroll);
     document.removeEventListener("fullscreenchange", this.onFullscreenChange);
+    this.removeEventListener("toggle", this.onFullscreenPopoverToggle);
     document.removeEventListener("keydown", this.onEscape);
     document.removeEventListener("pointerdown", this.onOutsideDropdown);
     for (const dialog of this.shadowRoot.querySelectorAll("dialog[open]")) dialog.close();
     this.resizeObserver?.disconnect();
     cancelAnimationFrame(this.layoutFrame);
     this.layoutFrame = null;
+    this.linkedWatchlistMode = this.linkedWatchlistScroll = null;
     this.setLarge(false);
     void this.setFullscreen(false);
   }
@@ -247,6 +337,7 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
       this.episodes = null;
       await this.loadTranslations(hass);
       if (this.generation !== generation) return;
+      this.applyWatchlistLink();
       void this.loadLibrary(true);
       const unsubscribe = await hass.connection?.subscribeMessage?.(
         event => {
@@ -739,6 +830,8 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
       else this.openExplore({ type: "preview", title: related }, button);
     } else if (action === "appearances") {
       this.openExplore({ type: "appearances", title: title.titles[Number(index)], personId: title.id }, button);
+    } else if (action === "streaming-tv" && title) {
+      globalThis.HaListManagerWatchlistStreaming.openDialog(this.shadowRoot, this._hass, { movie: title });
     } else if (action === "refresh-availability") {
       void this.loadAvailability(title, true);
     } else if (action === "subscriptions") {
@@ -1158,6 +1251,7 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
       <details class="availability-menu" ${menuOpen ? "open" : ""}><summary data-availability-trigger
         aria-label="${escape(this.t("availability_actions"))}" title="${escape(this.t("availability_actions"))}">${icon("dots-vertical")}</summary>
         <div class="label-filter-options availability-menu-options" popover="manual">
+          ${this.button("streaming-tv", this._hass.localize?.("component.ha_list_manager.config_panel.streaming.open_player"), "cast", 'aria-haspopup="dialog"')}
           ${this.button("subscriptions", this.t("my_subscriptions"), "playlist-check", 'aria-haspopup="dialog"')}
           ${this.button("refresh-availability", this.t("refresh_availability"), "refresh", entry?.pending ? "disabled" : "")}
           ${/^https:\/\/www\.themoviedb\.org\//.test(link || "") ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">
@@ -1289,6 +1383,7 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
   }
 
   async handleClick(event) {
+    if (tvCardGroup.handleClick(this, event)) return;
     const button = event.target.closest("button[data-action]");
     const availabilityTrigger = this.closeAvailabilityMenu(event);
     if (!button) return;
@@ -1306,7 +1401,9 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
       menu.open = false;
       menu.querySelector("summary")?.focus({ preventScroll: true });
     }
-    if (action === "fullscreen") {
+    if (action === "streaming-tv" && current) {
+      globalThis.HaListManagerWatchlistStreaming.openDialog(this.shadowRoot, this._hass, { movie: current });
+    } else if (action === "fullscreen") {
       await this.setFullscreen(!this.fullscreen);
     } else if (action === "large") {
       const wasLarge = Boolean(this.large);
@@ -1524,7 +1621,19 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
     const title = this.current();
     const name = this.config.title || this.t("title");
     const collapsed = Boolean(this.isCollapsed());
-    const fullscreenButton = this.renderCardHeading(name, DEFAULT_CARD_ICON, collapsed);
+    const switcher = tvCardGroup.controls(this, collapsed);
+    const hiddenHeading = !collapsed && this.config.hide_header_in_panel_and_fullscreen
+      && (this.fullscreen || (this.hasAttribute("data-panel") && !this.large));
+    const header = this.frame.querySelector("header");
+    header.classList.toggle("halm-group-header", Boolean(switcher));
+    header.toggleAttribute("data-halm-group-hide-title", hiddenHeading);
+    const fullscreenButton = this.renderCardHeading(name, DEFAULT_CARD_ICON, collapsed, {
+      allowLarge: this.config.icon_expand || this.large,
+      allowFullscreen: this.config.show_expand || this.fullscreen,
+      fullscreenInHeading: Boolean(switcher) || !hiddenHeading,
+      renderHeading: (leading, trailing) => tvCardGroup.header(leading, switcher, trailing),
+    });
+    const toolbarFullscreen = hiddenHeading && !switcher ? fullscreenButton : "";
     const navigation = this.navigation;
     const inSeason = title?.kind === "tv" && (this.view.season !== null || this.view.orderGroup !== null);
     navigation.hidden = collapsed || !title;
@@ -1533,8 +1642,8 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
       ${this.button("back", this.t(inSeason ? "back_to_seasons" : "back"), "arrow-left")}
       ${inSeason ? this.button("home", this.t("watchlist_home"), "home-outline",
         `title="${escape(this.t("watchlist_home"))}"`, "icon-button") : ""}
-      ${fullscreenButton}`;
-    this.controls.querySelector(".toolbar-fullscreen").innerHTML = !collapsed && !title ? fullscreenButton : "";
+      ${toolbarFullscreen}`;
+    this.controls.querySelector(".toolbar-fullscreen").innerHTML = !collapsed && !title ? toolbarFullscreen : "";
     this.renderControls(title);
     this.frame.querySelector(".notice").textContent = this.actionError || this.libraryError ||
       (this.busy ? this.t("saving") : this.onlinePending ? this.t("searching") : "");
@@ -2281,6 +2390,7 @@ class HaListManagerWatchlistCard extends watchlistViewport.cardShell(HTMLElement
 }
 
 const STYLE = `
+  ${tvCardGroup.styles}
   .offer-filters, .order-choices, .play-fields { display:flex; flex-wrap:wrap; gap:8px; }
   .offer-filters { flex-basis:100%; }
   .offer-filters label { display:inline-flex; align-items:center; gap:5px; padding:4px 7px; cursor:pointer; }
@@ -2302,11 +2412,23 @@ const STYLE = `
   .series-list-heading { margin:16px 0 10px; }
 
   ${watchlistViewport.cardStyles}
+  :host([data-large]:not([data-fullscreen])) .frame > header .fullscreen-button {
+    border-color:var(--divider-color); border-radius:10px;
+  }
   .controls nav { grid-area:tabs; flex-wrap:wrap; }
   .controls { padding:8px 19px; display:grid; gap:8px 12px; align-items:center;
     grid-template-columns:minmax(0, 1fr) auto;
     grid-template-areas:"tabs tabs" "search fullscreen"; }
   .search { grid-area:search; min-width:0; }
+  :host(:is([data-large],[data-fullscreen])) .frame:has(> .halm-group-header) { scrollbar-gutter:auto; }
+  :host(:is([data-large],[data-fullscreen])) :is(.halm-group-header,.halm-group-header ~ .controls,.halm-group-header ~ .detail-navigation) {
+    position:sticky; background:var(--wl-surface);
+  }
+  :host(:is([data-large],[data-fullscreen])) .halm-group-header { top:0; z-index:3; }
+  :host(:is([data-large],[data-fullscreen])) .halm-group-header ~ :is(.controls,.detail-navigation) { top:74px; }
+  @container (max-width:440px) {
+    :host(:is([data-large],[data-fullscreen])) .halm-group-header ~ :is(.controls,.detail-navigation) { top:112px; }
+  }
   .toolbar-fullscreen { grid-area:fullscreen; justify-self:end; display:flex; }
   .controls:has(.toolbar-fullscreen:empty) .search { grid-column-end:-1; }
   .search > .online, .filter-toggle { display:inline-grid; place-items:center; flex:none; width:42px; padding:0; }

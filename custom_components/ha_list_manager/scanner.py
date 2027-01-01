@@ -166,8 +166,10 @@ class ScannerManager:
                 return
             try:
                 from homeassistant.components import mqtt
-                if not mqtt.mqtt_config_entry_enabled(self.hass):
+                if not await mqtt.async_wait_for_mqtt_client(self.hass):
                     self.mqtt_error = "mqtt.unavailable"
+                    return
+                if self._stopped:
                     return
                 for topic in topics - set(self._mqtt_subscriptions):
                     self._mqtt_subscriptions[topic] = await mqtt.async_subscribe(

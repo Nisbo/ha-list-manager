@@ -28,7 +28,16 @@ class ShoppingScanner {
       await this.refresh();
     } catch(error){if(this.generation===generation)this.stop();throw error;}
   }
-  async sync(){ await this.start(); if(this.scope !== this.listId){ this.scope=this.listId; this.scans=[]; this.close(); await this.refresh(); } }
+  async sync(reconnected = false){
+    if (!this.stopped && this.connection !== this.hass.connection) this.stop();
+    await this.start();
+    if (this.scope !== this.listId) {
+      this.scope = this.listId;
+      this.scans = [];
+      this.close();
+      await this.refresh();
+    } else if (reconnected) await this.refresh();
+  }
   stop(){ this.generation=null;this.refreshToken=null;this.scope=null;this.scans=[];this.target=null;this.stopped=true; this.unsub.splice(0).forEach(fn=>fn());clearInterval(this.heartbeat);this.heartbeat=null;this.close();this.cameraReader?.stop(); }
   async refresh(){
     const listId=this.listId,token=this.refreshToken={};

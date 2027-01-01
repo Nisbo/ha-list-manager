@@ -3,9 +3,9 @@ import "./ha-list-manager-link-check.js";
 import "./ha-list-manager-link-target.js";
 import "./ha-list-manager-qr-encoder.js";
 import "./ha-list-manager-frontend-refresh.js";
-import "./ha-list-manager-filters.js?v=1.2.0b3-links";
+import "./ha-list-manager-filters.js?v=1.2.0b4-links";
 import "./ha-list-manager-item-sort.js";
-import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
+import "./ha-list-manager-dialog-sections.js?v=1.2.0b4-action-menu";
 
 (() => {
   const viewport = globalThis.HaListManagerCardViewport;
@@ -223,6 +223,12 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
       if (this.connection !== hass.connection || previous?.user?.id !== hass.user?.id) void this.start();
       else if (previous?.language !== hass.language || previous?.locale?.language !== hass.locale?.language) void this.loadTranslations();
       else if (previous?.localize !== hass.localize) this.render();
+      else if (previous?.states !== hass.states) {
+        this.frame?.querySelectorAll("[data-link-entity-value]").forEach(node => {
+          const id = node.dataset.linkEntityValue;
+          if (previous?.states?.[id] !== hass.states?.[id]) node.textContent = this.entityValue(id);
+        });
+      }
     }
 
     connectedCallback() {
@@ -353,6 +359,7 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
       const run = this.loadRun = (this.loadRun || 0) + 1;
       const selected = this.listId;
       const batch = this.checkBatch;
+      const listLoad = globalThis.HaListManagerFrontendRefresh?.beginListLoad?.(this);
       try {
         const data = await this.ws("library", selected ? {list_id:selected} : {});
         if (!this.isConnected || this.generation !== generation || this.loadRun !== run) return;
@@ -371,6 +378,8 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
           this.loadError = error.message || String(error);
           this.render();
         }
+      } finally {
+        globalThis.HaListManagerFrontendRefresh?.endListLoad?.(this, listLoad);
       }
     }
 
@@ -1179,6 +1188,11 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
       }
     }
 
+    entityValue(id) {
+      const state = this._hass?.states?.[id];
+      return state ? this._hass.formatEntityState?.(state) || state.state : "";
+    }
+
     renderEntry(entry) {
       const url = safeUrl(entry.url);
       const path = targets.path(entry.url);
@@ -1201,13 +1215,16 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
       const address = escape(url?.host || search?.address.host || entity || runnable || entry.url);
       const addressMarkup = linkAttributes
         ? `<a class="meta entry-address" ${linkAttributes} title="${escape(entry.url)}">${address}</a>`
+        : entity ? `<button class="meta entry-address link-target link-entity" type="button" data-action="entry-open-entity"
+            title="${address}">${address}</button>`
         : `<span class="meta entry-address" title="${address}">${address}</span>`;
       return `<article class="item link-entry${manual ? " manual-sort with-image" : ""}" data-item-id="${escape(entry.id)}" data-entry-id="${escape(entry.id)}">
         ${manual ? `<button type="button" class="sort-grip" data-sort-grip="${escape(entry.id)}" aria-label="${escape(move)}" title="${escape(move)}">${icon("mdi:drag-vertical")}</button>` : ""}
         ${this.renderEntryIcon(entry, url)}
         <div class="entry-copy">
           <div class="entry-title">${title}${entry.pinned ? icon("mdi:pin-outline") : ""}</div>
-          ${this.config.show_link_address !== false ? addressMarkup : ""}
+          ${entity && entry.show_entity_value ? `<span class="meta" data-link-entity-value="${escape(entity)}">${escape(this.entityValue(entity))}</span>`
+            : this.config.show_link_address !== false ? addressMarkup : ""}
           ${this.config.show_notes !== false && entry.note ? `<p class="entry-note">${escape(entry.note)}</p>` : ""}
           ${labels.length ? `<div class="labels">${labels.map(label => sections.itemLabel(label)).join("")}</div>` : ""}
         </div>
@@ -1721,6 +1738,8 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
       </div>`;
       else fields = label("entry_title",field("title",entry?.title,`maxlength=200 placeholder="${escape(safeUrl(url)?.hostname || this.t("entry_title"))}"`))
         + targets.markup(key => this.t(key), url, 'name="url"')
+        + `<label class="inline-choice" data-link-entity-option ${targets.entity(url) ? "" : "hidden"}>
+          <input type="checkbox" name="show_entity_value" ${entry?.show_entity_value ? "checked" : ""}>${escape(this.t("show_entity_value"))}</label>`
         + (fromClipboard ? `<p class="field-help" data-clipboard-help>${escape(this.t("paste_link_help"))}</p>` : "")
         + `<div data-link-web-check>${label("check_mode",
           `<select name="check_mode">${check.options(mode, key => escape(this.t(key)), this.list)}</select>`)
@@ -1754,6 +1773,8 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
           suggestions:entry?.search_suggestions,
           suggestWebTitle:action === "entry-create",
           onChange:(nextUrl, isWeb) => {
+            const entityOption = this.dialog.querySelector("[data-link-entity-option]");
+            if (entityOption) entityOption.hidden = !targets.entity(nextUrl);
             if (this.pending.duplicateUrl && this.pending.duplicateUrl !== nextUrl.trim()) {
               this.pending.duplicateUrl = null;
               this.dialog.querySelector("[data-dialog-error]").textContent = "";
@@ -1853,6 +1874,7 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
             label_ids:pending.label_ids || [],
             ...(pending.destination.search ? {search_suggestions:pending.destination.suggestions} : {}),
             ...(fields.has("check_mode") ? {check_mode:fields.get("check_mode")} : {}),
+            show_entity_value:Boolean(targets.entity(url) && fields.has("show_entity_value")),
             icon:pending.icon || "", color:form.querySelector("[name=color]").hasAttribute("data-custom")?fields.get("color"):"",
           }});
         }
@@ -1977,7 +1999,11 @@ import "./ha-list-manager-dialog-sections.js?v=1.2.0b3-action-menu";
     [data-link-check-result]:empty,.link-check-controls:has(button[hidden]){display:none}
     .entry-title ha-icon{--mdc-icon-size:14px;color:var(--wl-accent)}
     .link-target,.link-target:hover,.link-target:focus{text-decoration:none;color:var(--wl-text)}
-    .entry-title button.link-entity{display:block;min-width:0;text-align:start;padding:0;min-height:0;border:0;background:transparent}
+    .entry-title button.link-entity,button.entry-address.link-entity{display:block;min-width:0;text-align:start;padding:0;min-height:0;border:0;background:transparent}
+    button.entry-address.link-entity{cursor:pointer}
+    .dialog-fields label.inline-choice{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;color:var(--primary-text-color)}
+    .dialog-fields label.inline-choice input[type=checkbox]{flex:0 0 18px;width:18px;height:18px;min-height:18px;margin:0;padding:0;accent-color:var(--wl-accent)}
+    .dialog-fields label.inline-choice[hidden]{display:none}
     .link-target:focus-visible{outline:2px solid var(--wl-accent);outline-offset:3px;border-radius:3px}
     .entry-copy small,.dialog-fields small{color:var(--wl-muted)}
     .link-qr{text-align:center;color:var(--secondary-text-color)}
